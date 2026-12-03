@@ -7,7 +7,7 @@
 //  c[13+3i] light i diffuse, c[14+3i] ambient, c[15+3i] = (dir or pos .xyz, type)   i < 8
 //  c[37]    = (diffuse src, ambient src, emissive src, 0)  D3DMCS_*: 0 material, 1 colour1
 //  c[38+i]  = light i (range, att0, att1, att2)
-layout(set = 0, binding = 0, std140) uniform VSConst { vec4 c[256]; } vc;
+layout(set = 0, binding = 0, std140) uniform VSConst { vec4 c[46]; } vc;
 layout(push_constant) uniform VK { layout(offset = 80) vec4 hp; } vk;
 layout(location = 0) in vec4 in_pos;
 layout(location = 1) in vec4 in_col;

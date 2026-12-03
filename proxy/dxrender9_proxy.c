@@ -384,6 +384,20 @@ void __cdecl rnd_log_call(void *self, int idx, uint32_t *args)
     if (idx == M_PRESENT) {
         g_frame++;
         if (!g_orig_wndproc) keep_active_install();
+        {   /* frame timing: every 120 frames -> render_trace.log */
+            static LARGE_INTEGER f, t0;
+            LARGE_INTEGER t;
+            if (!f.QuadPart) QueryPerformanceFrequency(&f);
+            QueryPerformanceCounter(&t);
+            if (g_frame % 120 == 0) {
+                if (t0.QuadPart && g_log) {
+                    double ms = (double)(t.QuadPart - t0.QuadPart) * 1000.0 / f.QuadPart / 120;
+                    fprintf(g_log, "# perf frame %ld: %.1f ms/frame (%.0f fps)\n", g_frame, ms, 1000.0 / ms);
+                    fflush(g_log);
+                }
+                t0 = t;
+            }
+        }
         for (int i = 0; i < g_ncur; i++)
             if (g_cur_frame[i] == g_frame) do_cursor(i);
         for (int i = 0; i < g_nmouse; i++)

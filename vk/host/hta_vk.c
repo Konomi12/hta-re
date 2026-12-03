@@ -30,6 +30,9 @@
 static int g_live;
 static SDL_Window *g_window;
 static ring_header *g_ring_hdr;
+static double now_s(void);
+static double g_t_gpu, g_t_idle;
+static double g_win_bytes; static uint32_t g_win_ops[64]; static double g_win_opbytes[64];
 static void in_push(uint32_t type, uint32_t a, uint32_t b);
 static VkSurfaceKHR g_surface;
 
@@ -262,11 +265,14 @@ static void init_vulkan(void)
 }
 
 /* ================= object tables ================= */
-#define MAXOBJ 8192
+#define MAXOBJ 65536
+#define OBJ_HASH (MAXOBJ * 2)
 typedef struct {
     uint32_t id;
     int kind; /* 1 vb, 2 ib, 3 tex, 4 vs, 5 ps, 6 decl */
     buffer_t buf;
+    uint8_t *cpu;     /* RAM copy of the buffer: never read mapped (write-combined) GPU memory */
+    uint32_t cpu_cap;
     uint32_t size, format;
     image_t img;
     int has_img, is_rt;
@@ -275,6 +281,7 @@ typedef struct {
     VkShaderModule mod;
     int in_reg[16], in_usage[16], in_index[16], nin;
     int writes_fog;
+    int ncon; /* VS constant registers declared by the translated shader (0 = 256) */
     /* surface (kind 7) */
     uint32_t sf_tex, sf_face, sf_level, sf_w, sf_h, sf_fmt, sf_usage;
     image_t own;          /* standalone render target / depth surface */
@@ -286,62 +293,80 @@ typedef struct {
 static obj_t objs[MAXOBJ];
 static int nobjs;
 
+static int32_t obj_hash[OBJ_HASH]; /* index + 1, 0 = empty; key (id, kind) */
+static uint32_t obj_slot(uint32_t id, int kind) { return ((id >> 3) * 2654435761u ^ (uint32_t)kind * 40503u) & (OBJ_HASH - 1); }
+
 static obj_t *get_obj(uint32_t id, int kind, int create)
 {
     if (!id) return NULL;
-    for (int i = 0; i < nobjs; i++)
-        if (objs[i].id == id && objs[i].kind == kind) return &objs[i];
+    uint32_t i = obj_slot(id, kind);
+    while (obj_hash[i]) {
+        obj_t *o = &objs[obj_hash[i] - 1];
+        if (o->id == id && o->kind == kind) return o;
+        i = (i + 1) & (OBJ_HASH - 1);
+    }
     if (!create) return NULL;
     if (nobjs == MAXOBJ) die("too many objects");
     obj_t *o = &objs[nobjs++];
     memset(o, 0, sizeof *o);
     o->id = id;
     o->kind = kind;
+    obj_hash[i] = nobjs;
     return o;
 }
 
 /* ---------- host-visible buffer pool ----------
  * A buffer replaced while the current frame is being recorded may still be read by earlier draws,
  * so it is retired and only reused after the frame's fence was waited on (begin_frame). */
-#define POOL_MAX 4096
-static buffer_t g_free[POOL_MAX], g_retired[POOL_MAX];
-static VkBufferUsageFlags g_free_usage[POOL_MAX], g_retired_usage[POOL_MAX];
-static int g_nfree, g_nretired;
+#define POOL_BUCKETS 32
+#define POOL_PER 512
+typedef struct { buffer_t b[POOL_PER]; VkBufferUsageFlags u[POOL_PER]; int n; } pool_bucket;
+static pool_bucket g_free_b[POOL_BUCKETS], g_ret_b[POOL_BUCKETS];
 static VkCommandBuffer fcb;
+
+static int pool_bucket_of(VkDeviceSize size) { int k = 8; while (((VkDeviceSize)1 << k) < size && k < POOL_BUCKETS - 1) k++; return k; }
 
 static buffer_t pool_get(VkDeviceSize size, VkBufferUsageFlags usage)
 {
-    int best = -1;
-    for (int i = 0; i < g_nfree; i++)
-        if (g_free_usage[i] == usage && g_free[i].size >= size && g_free[i].size <= size * 2 &&
-            (best < 0 || g_free[i].size < g_free[best].size)) best = i;
-    if (best >= 0) {
-        buffer_t b = g_free[best];
-        g_free[best] = g_free[--g_nfree];
-        g_free_usage[best] = g_free_usage[g_nfree];
-        return b;
-    }
-    VkDeviceSize rounded = 256;
-    while (rounded < size) rounded *= 2;
-    return make_buffer(rounded, usage, 1);
+    int k = pool_bucket_of(size);
+    pool_bucket *pb = &g_free_b[k];
+    for (int i = pb->n - 1; i >= 0; i--)
+        if (pb->u[i] == usage) {
+            buffer_t b = pb->b[i];
+            pb->b[i] = pb->b[pb->n - 1]; pb->u[i] = pb->u[pb->n - 1]; pb->n--;
+            return b;
+        }
+    return make_buffer((VkDeviceSize)1 << k, usage, 1);
 }
 
 static void pool_put(buffer_t *b, VkBufferUsageFlags usage, int in_flight)
 {
     if (!b->buf) return;
-    if (in_flight && g_nretired < POOL_MAX) { g_retired[g_nretired] = *b; g_retired_usage[g_nretired++] = usage; }
-    else if (!in_flight && g_nfree < POOL_MAX) { g_free[g_nfree] = *b; g_free_usage[g_nfree++] = usage; }
+    int k = pool_bucket_of(b->size);
+    pool_bucket *pb = in_flight ? &g_ret_b[k] : &g_free_b[k];
+    if (pb->n < POOL_PER) { pb->b[pb->n] = *b; pb->u[pb->n++] = usage; }
     else free_buffer(b);
     memset(b, 0, sizeof *b);
 }
 
 static void pool_frame_done(void) /* previous frame finished on the GPU */
 {
-    for (int i = 0; i < g_nretired; i++) {
-        if (g_nfree < POOL_MAX) { g_free[g_nfree] = g_retired[i]; g_free_usage[g_nfree++] = g_retired_usage[i]; }
-        else free_buffer(&g_retired[i]);
+    for (int k = 0; k < POOL_BUCKETS; k++) {
+        pool_bucket *r = &g_ret_b[k], *f = &g_free_b[k];
+        for (int i = 0; i < r->n; i++) {
+            if (f->n < POOL_PER) { f->b[f->n] = r->b[i]; f->u[f->n++] = r->u[i]; }
+            else free_buffer(&r->b[i]);
+        }
+        r->n = 0;
     }
-    g_nretired = 0;
+}
+
+static void cpu_copy_ensure(obj_t *o, uint32_t size)
+{
+    if (o->cpu_cap >= size) return;
+    free(o->cpu);
+    o->cpu = malloc(size ? size : 4);
+    o->cpu_cap = o->cpu ? size : 0;
 }
 
 static void upload_buffer(obj_t *o, const void *data, uint32_t size, VkBufferUsageFlags usage)
@@ -349,6 +374,8 @@ static void upload_buffer(obj_t *o, const void *data, uint32_t size, VkBufferUsa
     pool_put(&o->buf, usage, fcb != VK_NULL_HANDLE);
     o->buf = pool_get(size ? size : 4, usage);
     memcpy(o->buf.map, data, size);
+    cpu_copy_ensure(o, size);
+    if (o->cpu) memcpy(o->cpu, data, size);
     o->size = size;
 }
 
@@ -359,11 +386,12 @@ static void update_buffer(obj_t *o, uint32_t off, uint32_t flags, const void *da
     if (fcb && !(flags & 0x1000)) {
         /* DISCARD: fresh buffer; plain write: copy-on-write - earlier draws of this frame keep the old data */
         buffer_t nb = pool_get(o->size, usage);
-        if (!(flags & 0x2000)) memcpy(nb.map, o->buf.map, o->size);
+        if (!(flags & 0x2000) && o->cpu) memcpy(nb.map, o->cpu, o->size); /* source is the RAM copy */
         pool_put(&o->buf, usage, 1);
         o->buf = nb;
     }
     memcpy((char *)o->buf.map + off, data, n);
+    if (o->cpu) memcpy(o->cpu + off, data, n);
 }
 
 /* ---------- textures ---------- */
@@ -594,6 +622,8 @@ static void def_shader(uint32_t id, int ps, const void *code, uint32_t n)
                 o->nin++;
             } else if (sscanf(line, "fog %d", &a) == 1) {
                 o->writes_fog = a;
+            } else if (sscanf(line, "ncon %d", &a) == 1) {
+                o->ncon = a;
             }
             line = strtok(NULL, "\n");
         }
@@ -753,6 +783,8 @@ static VkPipeline get_pipeline(obj_t *vs, obj_t *ps, obj_t *decl, uint32_t primt
     VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &cba};
     VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE,
                             VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+                            VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+                            VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
                             VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY, VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE, VK_DYNAMIC_STATE_BLEND_CONSTANTS};
     VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = sizeof dyn / sizeof *dyn, .pDynamicStates = dyn};
     VkPipelineShaderStageCreateInfo st[2] = {
@@ -761,7 +793,8 @@ static VkPipeline get_pipeline(obj_t *vs, obj_t *ps, obj_t *decl, uint32_t primt
     VkFormat cfmt = g_pass_cfmt;
     VkPipelineRenderingCreateInfo pr = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1,
                                         .pColorAttachmentFormats = &cfmt,
-                                        .depthAttachmentFormat = g_pass_depth ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_UNDEFINED};
+                                        .depthAttachmentFormat = g_pass_depth ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_UNDEFINED,
+                                        .stencilAttachmentFormat = g_pass_depth ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_UNDEFINED};
     VkGraphicsPipelineCreateInfo gci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &pr, .stageCount = 2, .pStages = st,
                                         .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vps,
                                         .pRasterizationState = &rsci, .pMultisampleState = &ms, .pDepthStencilState = &ds,
@@ -887,8 +920,9 @@ static image_t *depth_target(uint32_t id)
     if (!sf) return NULL;
     if (!sf->own.img) {
         VkComponentMapping id0 = SWZ_ID;
-        sf->own = make_image(VK_FORMAT_D32_SFLOAT, sf->sf_w, sf->sf_h, 1, 0, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-                             VK_IMAGE_ASPECT_DEPTH_BIT, id0);
+        /* D3D's D24S8 -> depth + 8-bit stencil (the target contour is masked with stencil) */
+        sf->own = make_image(VK_FORMAT_D32_SFLOAT_S8_UINT, sf->sf_w, sf->sf_h, 1, 0, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                             VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, id0);
     }
     return &sf->own;
 }
@@ -910,7 +944,7 @@ static int ensure_pass(void)
     image_t *di = cur_ds ? depth_target(cur_ds) : NULL;
     if (di && (di->w < ci->w >> (0) && 0)) di = NULL;
     to_layout(fcb, ci, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-    if (di) to_layout(fcb, di, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+    if (di) to_layout(fcb, di, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     obj_t *sf = get_obj(cur_rt, 7, 0);
     uint32_t w = ci->w, h = ci->h;
     if (sf && sf->sf_tex) { w = sf->sf_w; h = sf->sf_h; }
@@ -923,10 +957,11 @@ static int ensure_pass(void)
                                     .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
                                     .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
     VkRenderingAttachmentInfo da = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = di ? di->view : VK_NULL_HANDLE,
-                                    .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                    .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
                                     .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
     VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {w, h}}, .layerCount = 1,
-                          .colorAttachmentCount = 1, .pColorAttachments = &ca, .pDepthAttachment = di ? &da : NULL};
+                          .colorAttachmentCount = 1, .pColorAttachments = &ca, .pDepthAttachment = di ? &da : NULL,
+                          .pStencilAttachment = di ? &da : NULL};
     vkCmdBeginRendering(fcb, &ri);
     rendering = 1;
     pass_rt = cur_rt;
@@ -1102,7 +1137,9 @@ static void present_frame(void)
                         .pWaitDstStageMask = &ws, .commandBufferCount = 1, .pCommandBuffers = &fcb,
                         .signalSemaphoreCount = have ? 1 : 0, .pSignalSemaphores = &g_render_sem[idx]};
     CHECK(vkQueueSubmit(queue, 1, &sub, f));
+    double tw = now_s();
     if (vkWaitForFences(dev, 1, &f, VK_TRUE, 2000000000ull) != VK_SUCCESS) die("GPU work did not finish - aborting to protect the system");
+    g_t_gpu += now_s() - tw;
     vkDestroyFence(dev, f, NULL);
     if (have) {
         VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_render_sem[idx],
@@ -1154,11 +1191,25 @@ static void end_frame(uint32_t frame)
             write_ppm(path, snap.map, bb_w, bb_h);
             free_buffer(&snap);
         }
+        /* stats over the last 60 frames: real fps, worst frame, and where the time went */
         static uint32_t nframes;
-        static time_t t0;
-        if (!t0) t0 = time(NULL);
-        if (++nframes % 60 == 0)
-            fprintf(stderr, "live: frame %u, %d draws, %.1f fps avg\n", frame, frame_draws, nframes / (double)(time(NULL) - t0 + 1));
+        static double t_win, t_last, worst, cpu0;
+        double t = now_s();
+        if (t_last > 0) { double dt = t - t_last; if (dt > worst) worst = dt; }
+        if (!t_win) { t_win = t; cpu0 = 0; }
+        t_last = t;
+        if (++nframes % 60 == 0) {
+            double span = t - t_win;
+            double cpu = span - g_t_gpu - g_t_idle;
+            fprintf(stderr, "live: frame %u, %d draws | %.0f fps, worst %.1f ms | host cpu %.1f, gpu wait %.1f, waiting for game %.1f ms/frame\n",
+                    frame, frame_draws, 60.0 / span, worst * 1000, cpu * 1000 / 60, g_t_gpu * 1000 / 60, g_t_idle * 1000 / 60);
+            fprintf(stderr, "      stream %.2f MB/frame; per frame: DEF_VB %.1f (%.2f MB), VB_UPDATE %.1f (%.2f MB), DEF_TEX %.1f, TEX_LEVEL %.1f (%.2f MB), DEF_IB %.1f\n",
+                    g_win_bytes / 60 / 1e6, g_win_ops[ST_DEF_VB] / 60.0, g_win_opbytes[ST_DEF_VB] / 60 / 1e6, g_win_ops[ST_VB_UPDATE] / 60.0,
+                    g_win_opbytes[ST_VB_UPDATE] / 60 / 1e6, g_win_ops[ST_DEF_TEX] / 60.0, g_win_ops[ST_TEX_LEVEL] / 60.0,
+                    g_win_opbytes[ST_TEX_LEVEL] / 60 / 1e6, g_win_ops[ST_DEF_IB] / 60.0);
+            g_win_bytes = 0; memset(g_win_ops, 0, sizeof g_win_ops); memset(g_win_opbytes, 0, sizeof g_win_opbytes);
+            t_win = t; worst = 0; g_t_gpu = g_t_idle = 0; (void)cpu0;
+        }
         return;
     }
     end_pass();
@@ -1314,7 +1365,9 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
         ffc[37][0] = rs[145] == 1; ffc[37][1] = rs[147] == 1; ffc[37][2] = rs[148] == 1;
         vdata = ffc;
     }
-    VkDescriptorBufferInfo vbi = {ubo_ring.buf, push_ubo(vdata, sizeof vsc), sizeof vsc};
+    VkDeviceSize vbytes = (!ffp_v && vs->ncon > 0 && vs->ncon < 256) ? (VkDeviceSize)vs->ncon * 16 : sizeof vsc;
+    if (ffp_v) vbytes = 46 * 16; /* fixed-function block uses c[0..45] */
+    VkDescriptorBufferInfo vbi = {ubo_ring.buf, push_ubo(vdata, vbytes), vbytes};
     VkDescriptorBufferInfo pbi = {ubo_ring.buf, push_ubo(psc, sizeof psc), sizeof psc};
     VkDescriptorImageInfo ii[8];
     VkWriteDescriptorSet w[10];
@@ -1389,6 +1442,21 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     vkCmdSetDepthTestEnable(fcb, rs[7] != 0 && g_pass_depth);
     vkCmdSetDepthWriteEnable(fcb, rs[14] != 0 && g_pass_depth);
     vkCmdSetDepthCompareOp(fcb, rs[23] >= 1 && rs[23] <= 8 ? (VkCompareOp)(rs[23] - 1) : VK_COMPARE_OP_LESS_OR_EQUAL);
+    /* stencil: D3DRS_STENCILENABLE 52, FAIL 53, ZFAIL 54, PASS 55, FUNC 56, REF 57, MASK 58, WRITEMASK 59,
+       TWOSIDEDSTENCILMODE 185, CCW_STENCILFAIL..FUNC 186-189. D3DSTENCILOP/D3DCMP map to Vk as (value - 1). */
+    int st_on = rs[52] && g_pass_depth;
+    vkCmdSetStencilTestEnable(fcb, st_on);
+#define SOP(v) ((v) >= 1 && (v) <= 8 ? (VkStencilOp)((v) - 1) : VK_STENCIL_OP_KEEP)
+#define SCMP(v) ((v) >= 1 && (v) <= 8 ? (VkCompareOp)((v) - 1) : VK_COMPARE_OP_ALWAYS)
+    /* D3D front = clockwise = Vulkan front face here */
+    vkCmdSetStencilOp(fcb, VK_STENCIL_FACE_FRONT_BIT, SOP(rs[53]), SOP(rs[55]), SOP(rs[54]), SCMP(rs[56]));
+    if (rs[185])
+        vkCmdSetStencilOp(fcb, VK_STENCIL_FACE_BACK_BIT, SOP(rs[186]), SOP(rs[188]), SOP(rs[187]), SCMP(rs[189]));
+    else
+        vkCmdSetStencilOp(fcb, VK_STENCIL_FACE_BACK_BIT, SOP(rs[53]), SOP(rs[55]), SOP(rs[54]), SCMP(rs[56]));
+    vkCmdSetStencilCompareMask(fcb, VK_STENCIL_FACE_FRONT_AND_BACK, rs[58] & 0xFF);
+    vkCmdSetStencilWriteMask(fcb, VK_STENCIL_FACE_FRONT_AND_BACK, rs[59] & 0xFF);
+    vkCmdSetStencilReference(fcb, VK_STENCIL_FACE_FRONT_AND_BACK, rs[57] & 0xFF);
     static const VkPrimitiveTopology tp[] = {VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
                                              VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
                                              VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN};
@@ -1410,6 +1478,7 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     frame_draws++;
 }
 
+static uint32_t stencil_clear;
 static void clear(uint32_t flags, uint32_t col, float z)
 {
     if (!fcb) return;
@@ -1420,7 +1489,8 @@ static void clear(uint32_t flags, uint32_t col, float z)
     if (flags & 1)
         at[n++] = (VkClearAttachment){VK_IMAGE_ASPECT_COLOR_BIT, 0,
                                       {.color = {{((col >> 16) & 0xFF) / 255.0f, ((col >> 8) & 0xFF) / 255.0f, (col & 0xFF) / 255.0f, (col >> 24) / 255.0f}}}};
-    if ((flags & 2) && g_pass_depth) at[n++] = (VkClearAttachment){VK_IMAGE_ASPECT_DEPTH_BIT, 0, {.depthStencil = {z, 0}}};
+    VkImageAspectFlags dsa = ((flags & 2) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | ((flags & 4) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+    if (dsa && g_pass_depth) at[n++] = (VkClearAttachment){dsa, 0, {.depthStencil = {z, stencil_clear}}};
     if (!n) return;
     uint32_t cw = (uint32_t)vp[2], ch = (uint32_t)vp[3];
     if (vp[0] + cw > pass_w) cw = pass_w - (uint32_t)vp[0];
@@ -1466,7 +1536,7 @@ static void process_record_(uint32_t op, uint32_t len, const uint8_t *pb)
             else if (p[0] == 3) memcpy(xf_proj, &p[1], 64);
             break;
         case ST_VIEWPORT: for (int i = 0; i < 4; i++) vp[i] = (float)p[i]; memcpy(&vp[4], &p[4], 8); break;
-        case ST_CLEAR: { float z; memcpy(&z, &p[2], 4); clear(p[0], p[1], z); } break;
+        case ST_CLEAR: { float z; memcpy(&z, &p[2], 4); stencil_clear = p[3] & 0xFF; clear(p[0], p[1], z); } break;
         case ST_VSCONST: if (p[0] + p[1] <= 256) memcpy(vsc[p[0]], &p[2], p[1] * 16); break;
         case ST_PSCONST: if (p[0] + p[1] <= 32) memcpy(psc[p[0]], &p[2], p[1] * 16); break;
         case ST_SET_VS: cur_vs = p[0]; break;
@@ -1694,10 +1764,12 @@ static void live_loop(void)
                 continue;
             }
             uint32_t op = *(const uint32_t *)(data + off), len = *(const uint32_t *)(data + off + 4);
+            g_win_bytes += 8 + len;
+            if (op < 64) { g_win_ops[op]++; g_win_opbytes[op] += len; }
             if (op != 0) process_record(op, len, data + off + 8);
             __atomic_store_n(&rh->rpos, r + 8 + len, __ATOMIC_RELEASE);
         }
-        if (budget > 0) { struct timespec ts = {0, 200000}; nanosleep(&ts, NULL); }
+        if (budget > 0) { double ti = now_s(); struct timespec ts = {0, 200000}; nanosleep(&ts, NULL); g_t_idle += now_s() - ti; }
     }
     rh->host_ready = 0;
     munmap(mem, RING_FILE_SIZE);

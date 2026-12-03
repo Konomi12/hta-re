@@ -422,8 +422,11 @@ class Translator:
             L.append("layout(set = 0, binding = 1, std140) uniform PSConst { vec4 c[32]; } pc;")
             L.append("vec4 C(int i) { return pc.c[i]; }")
         else:
-            L.append("layout(set = 0, binding = 0, std140) uniform VSConst { vec4 c[256]; } vc;")
-            L.append("vec4 C(int i) { return vc.c[clamp(i, 0, 255)]; }")
+            # only the registers this shader can touch (all 256 with relative addressing)
+            n = 256 if self.uses_addr else max(self.max_const + 1, 1)
+            self.ncon = n
+            L.append(f"layout(set = 0, binding = 0, std140) uniform VSConst {{ vec4 c[{n}]; }} vc;")
+            L.append(f"vec4 C(int i) {{ return vc.c[clamp(i, 0, {n - 1})]; }}")
         for n, vals in sorted(self.defs.items()):
             L.append(f"const vec4 def_c{n} = vec4({', '.join(repr(float(v)) for v in vals)});")
         L += ["float rcp_(float x) { return x == 0.0 ? 3.0e38 : 1.0 / x; }",
@@ -528,6 +531,8 @@ def convert(path, out_dir):
         for st, t in meta["samplers"].items():
             m.write(f"sampler {st} {t}\n")
         m.write(f"fog {1 if 'out_fog' in meta['outputs'] else 0}\n")
+        if not tr.is_ps:
+            m.write(f"ncon {tr.ncon}\n")
     return out
 
 

@@ -28,6 +28,11 @@ static FILE *g_out;
 static ring_header *g_ring; /* live mode */
 static uint8_t *g_ring_data;
 static int g_live;
+/* game-side profile (live): QPC ticks per category, written to stream_perf.log every 120 frames */
+static LARGE_INTEGER g_qf;
+static LONGLONG g_p_wait, g_p_ring, g_p_flush, g_p_rec;
+static LONGLONG g_p_op[64]; static LONG g_n_op[64];
+static LONGLONG qpc(void) { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
 static ring_input *g_in;
 static int g_no_d3d_draw; /* live: the Vulkan window is the only output */
 #define SKIP_D3D (g_no_d3d_draw && g_live && g_active)
@@ -99,28 +104,67 @@ typedef struct {
     void *lk_ptr; /* write-through of buffer locks: pointer/range of the current lock */
     UINT lk_off, lk_size;
     DWORD lk_flags;
+    /* The real lock pointer is write-combined GPU memory: reading it back is ~10 MB/s and made
+     * streaming crawl. The game writes into this RAM shadow instead; Unlock copies it out. */
+    uint8_t *shadow;
+    UINT shadow_size;
+    void *real_ptr;
 } objinfo;
-static objinfo *g_objs;
+static objinfo **g_objs;   /* all objects (stable pointers) */
 static int g_nobjs, g_capobjs;
+static objinfo **g_hash;  /* open-addressing table keyed by the D3D object pointer */
+static uint32_t g_hcap;
 
+static uint32_t hslot(void *p, uint32_t cap) { return (uint32_t)(((uintptr_t)p >> 3) * 2654435761u) & (cap - 1); }
+
+static void hash_insert(objinfo *o)
+{
+    uint32_t i = hslot(o->obj, g_hcap);
+    while (g_hash[i]) i = (i + 1) & (g_hcap - 1);
+    g_hash[i] = o;
+}
+
+/* constant time lookup: the linear scan made every draw O(objects) and the game crawl in big levels */
 static objinfo *find_obj(void *p, int create)
 {
-    for (int i = 0; i < g_nobjs; i++)
-        if (g_objs[i].obj == p) return &g_objs[i];
+    if (g_hcap) {
+        uint32_t i = hslot(p, g_hcap);
+        while (g_hash[i]) {
+            if (g_hash[i]->obj == p) return g_hash[i];
+            i = (i + 1) & (g_hcap - 1);
+        }
+    }
     if (!create) return NULL;
+    if ((uint32_t)(g_nobjs + 1) * 2 > g_hcap) {
+        uint32_t ncap = g_hcap ? g_hcap * 2 : 4096;
+        free(g_hash);
+        g_hash = calloc(ncap, sizeof *g_hash);
+        g_hcap = ncap;
+        for (int k = 0; k < g_nobjs; k++) hash_insert(g_objs[k]);
+    }
     if (g_nobjs == g_capobjs) {
         g_capobjs = g_capobjs ? g_capobjs * 2 : 1024;
         g_objs = realloc(g_objs, g_capobjs * sizeof *g_objs);
     }
-    objinfo *o = &g_objs[g_nobjs++];
-    memset(o, 0, sizeof *o);
+    objinfo *o = calloc(1, sizeof *o);
     o->obj = p;
+    g_objs[g_nobjs++] = o;
+    hash_insert(o);
     return o;
 }
 
 /* ---------- writer ---------- */
 /* live: wait until `need` bytes are free; gives up (and stops streaming) if the host stalls */
+static int ring_wait_(uint64_t need);
 static int ring_wait(uint64_t need)
+{
+    if (g_ring->data_size - (g_ring->wpos - g_ring->rpos) >= need) return 1;
+    LONGLONG t = qpc();
+    int r = ring_wait_(need);
+    g_p_ring += qpc() - t;
+    return r;
+}
+static int ring_wait_(uint64_t need)
 {
     DWORD start = GetTickCount();
     uint32_t hb = g_ring->host_heartbeat;
@@ -165,7 +209,12 @@ static void ring_rec(uint32_t op, const void *a, uint32_t na, const void *b, uin
 
 static void rec(uint32_t op, const void *a, uint32_t na, const void *b, uint32_t nb)
 {
-    if (g_live) { ring_rec(op, a, na, b, nb); return; }
+    if (g_live) {
+        LONGLONG t = qpc(); ring_rec(op, a, na, b, nb); LONGLONG d = qpc() - t;
+        g_p_rec += d;
+        if (op < 64) { g_p_op[op] += d; g_n_op[op]++; }
+        return;
+    }
     if (!g_out) return;
     uint32_t h[2] = {op, na + nb};
     fwrite(h, 4, 2, g_out);
@@ -211,12 +260,12 @@ static void pending_apply(void) /* call with g_scs held */
     LONG n = InterlockedExchange(&g_npending, 0);
     if (n > PENDING_MAX) {
         /* overflow: everything may be stale - resend all on next use */
-        for (int i = 0; i < g_nobjs; i++) { g_objs[i].dirty = 1; g_objs[i].lk_ptr = NULL; }
+        for (int i = 0; i < g_nobjs; i++) g_objs[i]->dirty = 1;
         return;
     }
     for (LONG i = 0; i < n; i++) {
         objinfo *o = find_obj(g_pending[i], 0);
-        if (o) { o->dirty = 1; o->lk_ptr = NULL; }
+        if (o) o->dirty = 1;
     }
 }
 static void mark_dirty(void *p)
@@ -232,46 +281,71 @@ static int g_recording(void);
 static void rec(uint32_t op, const void *a, uint32_t na, const void *b, uint32_t nb);
 static FILE *g_dbg;
 #define DBG(...) do { if (g_dbg) { fprintf(g_dbg, "%lu ", GetCurrentThreadId()); fprintf(g_dbg, __VA_ARGS__); fflush(g_dbg); } } while (0)
-static void lock_begin(void *b, UINT off, UINT size, UINT total, void *ptr, DWORD f)
+/* active shadowed locks of this thread (lock-free lookup at Unlock); objinfo pointers are stable */
+static __thread struct { void *buf; objinfo *o; } tl_locks[8];
+
+/* returns the pointer the game should write to (shadow) or the real pointer unchanged */
+static void *lock_begin(void *b, UINT off, UINT size, UINT total, void *ptr, DWORD f)
 {
-    if (f & D3DLOCK_READONLY) return;
+    if (f & D3DLOCK_READONLY) return ptr;
     DBG("lock_begin %p enter\n", b);
-    if (!TryEnterCriticalSection(&g_scs)) { pending_add(b); return; }
+    if (!TryEnterCriticalSection(&g_scs)) { pending_add(b); return ptr; }
     DBG("lock_begin %p got cs\n", b);
     objinfo *o = find_obj(b, 0);
+    void *ret = ptr;
     if (o) {
-        if (o->sent && g_recording() && ptr && off < total) {
-            o->lk_ptr = ptr;
-            o->lk_off = off;
-            o->lk_size = (size && off + size <= total) ? size : total - off;
-            o->lk_flags = f;
+        if (o->sent && g_recording() && ptr && off < total && !o->lk_ptr) {
+            if (o->shadow_size < total) {
+                free(o->shadow);
+                o->shadow = calloc(1, total);
+                o->shadow_size = o->shadow ? total : 0;
+            }
+            if (o->shadow) {
+                o->lk_off = off;
+                o->lk_size = (size && off + size <= total) ? size : total - off;
+                o->lk_flags = f;
+                o->real_ptr = ptr;
+                o->lk_ptr = o->shadow + off;
+                ret = o->lk_ptr;
+                int slot = -1;
+                for (int i = 0; i < 8; i++) if (!tl_locks[i].buf) { slot = i; break; }
+                if (slot >= 0) { tl_locks[slot].buf = b; tl_locks[slot].o = o; }
+                else { /* too many nested locks on this thread: no shadow */
+                    o->lk_ptr = NULL; o->real_ptr = NULL; o->dirty = 1; ret = ptr;
+                }
+            } else {
+                o->dirty = 1;
+            }
         } else {
             o->dirty = 1;
         }
     }
     LeaveCriticalSection(&g_scs);
+    return ret;
 }
 static void lock_end(void *b, uint32_t op)
 {
-    DBG("lock_end %p enter\n", b);
-    if (!TryEnterCriticalSection(&g_scs)) {
-        /* cannot forward now: drop the write-through, the buffer is resent in full on next use */
-        pending_add(b);
-        return;
-    }
-    DBG("lock_end %p got cs\n", b);
-    objinfo *o = find_obj(b, 0);
-    if (o && o->lk_ptr) {
+    objinfo *o = NULL;
+    for (int i = 0; i < 8; i++)
+        if (tl_locks[i].buf == b) { o = tl_locks[i].o; tl_locks[i].buf = NULL; tl_locks[i].o = NULL; break; }
+    if (!o || !o->lk_ptr) return;
+    /* always hand the game's data to the real D3D buffer (RAM -> GPU, writes only) */
+    if (o->real_ptr) memcpy(o->real_ptr, o->lk_ptr, o->lk_size);
+    if (TryEnterCriticalSection(&g_scs)) {
         if (g_recording()) {
             uint32_t h[3] = {(uint32_t)(uintptr_t)b, o->lk_off, o->lk_flags};
             rec(op, h, sizeof h, o->lk_ptr, o->lk_size);
         } else {
             o->dirty = 1;
         }
-        o->lk_ptr = NULL;
+        LeaveCriticalSection(&g_scs);
+    } else {
+        pending_add(b); /* forwarded later as a full resend */
     }
-    LeaveCriticalSection(&g_scs);
+    o->lk_ptr = NULL;
+    o->real_ptr = NULL;
 }
+
 static HRESULT WINAPI h_lockvb(IDirect3DVertexBuffer9 *b, UINT o, UINT s, void **p, DWORD f)
 {
     DBG("h_lockvb %p off %u size %u flags %lx\n", b, o, s, f);
@@ -280,7 +354,7 @@ static HRESULT WINAPI h_lockvb(IDirect3DVertexBuffer9 *b, UINT o, UINT s, void *
     if (SUCCEEDED(hr)) {
         D3DVERTEXBUFFER_DESC d;
         IDirect3DVertexBuffer9_GetDesc(b, &d);
-        lock_begin(b, o, s, d.Size, p ? (char *)*p : NULL, f);
+        if (p) *p = lock_begin(b, o, s, d.Size, *p, f);
     }
     return hr;
 }
@@ -298,7 +372,7 @@ static HRESULT WINAPI h_lockib(IDirect3DIndexBuffer9 *b, UINT o, UINT s, void **
     if (SUCCEEDED(hr)) {
         D3DINDEXBUFFER_DESC d;
         IDirect3DIndexBuffer9_GetDesc(b, &d);
-        lock_begin(b, o, s, d.Size, p ? (char *)*p : NULL, f);
+        if (p) *p = lock_begin(b, o, s, d.Size, *p, f);
     }
     return hr;
 }
@@ -523,7 +597,14 @@ static IDirect3DVertexBuffer9 *g_streams[16];
 static IDirect3DIndexBuffer9 *g_indices;
 static IDirect3DBaseTexture9 *g_textures[16];
 
+static void flush_bindings_(void);
 static void flush_bindings(void)
+{
+    LONGLONG t = qpc();
+    flush_bindings_();
+    g_p_flush += qpc() - t;
+}
+static void flush_bindings_(void)
 {
     pending_apply();
     for (int i = 0; i < 16; i++) {
@@ -695,6 +776,7 @@ static HRESULT WINAPI w_Present(IDirect3DDevice9 *d, const RECT *a, const RECT *
         /* like D3D's frame latency limit: never run more than 2 frames ahead of the Vulkan window */
         DWORD start = GetTickCount();
         uint32_t hb = g_ring->host_heartbeat;
+        LONGLONG tw = qpc();
         while ((int32_t)((uint32_t)g_frame - g_ring->host_frame) > 2) {
             if (g_ring->host_heartbeat != hb) { hb = g_ring->host_heartbeat; start = GetTickCount(); }
             if (GetTickCount() - start > 3000 || !g_ring->host_ready) {
@@ -703,6 +785,28 @@ static HRESULT WINAPI w_Present(IDirect3DDevice9 *d, const RECT *a, const RECT *
                 break;
             }
             Sleep(0);
+        }
+        g_p_wait += qpc() - tw;
+        static LONGLONG t_last;
+        static FILE *perf;
+        if (!g_qf.QuadPart) QueryPerformanceFrequency(&g_qf);
+        if (g_frame % 120 == 0) {
+            LONGLONG now = qpc();
+            if (!perf && GetEnvironmentVariableA("HTA_STREAM_PERF", NULL, 0)) perf = fopen("stream_perf.log", "w");
+            if (perf && t_last) {
+                double k = 1000.0 / g_qf.QuadPart / 120;
+                fprintf(perf, "frame %d: %.1f ms/frame | wait for window %.1f, ring full %.1f, ring writes %.1f, flush_bindings %.1f\n",
+                        g_frame, (now - t_last) * k, g_p_wait * k, g_p_ring * k, g_p_rec * k, g_p_flush * k);
+                fflush(perf);
+            }
+            if (perf && t_last) {
+                double k = 1000.0 / g_qf.QuadPart / 120;
+                for (int i = 0; i < 64; i++)
+                    if (g_n_op[i]) fprintf(perf, "   op %2d: %7.1f recs/frame %6.2f ms/frame\n", i, g_n_op[i] / 120.0, g_p_op[i] * k);
+            }
+            memset(g_p_op, 0, sizeof g_p_op); memset((void *)g_n_op, 0, sizeof g_n_op);
+            t_last = now;
+            g_p_wait = g_p_ring = g_p_rec = g_p_flush = 0;
         }
     }
     g_frame++;
@@ -903,6 +1007,7 @@ void stream_install(void **vtbl, IDirect3DDevice9 *dev)
         if (!g_ring || g_ring->magic != RING_MAGIC || g_ring->version != RING_VERSION) { g_ring = NULL; return; }
         g_ring_data = (uint8_t *)g_ring + RING_DATA_OFFSET;
         g_in = (ring_input *)((uint8_t *)g_ring + RING_INPUT_OFFSET);
+        }
         char d3d[8];
         g_no_d3d_draw = !(GetEnvironmentVariableA("HTA_D3D9_DRAW", d3d, sizeof d3d) && d3d[0] == '1');
     } else {
