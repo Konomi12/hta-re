@@ -1,8 +1,15 @@
 #!/bin/bash
 # Launch the work copy and drive it unattended into the first level (r1m1):
 # profile already exists -> New Game -> difficulty Select -> skip intro text.
+# Click positions are given for 1024x768 and scaled to r_width/r_height from config.cfg.
 # usage: to_gameplay.sh <seconds> <capture frames, e.g. "12000,16000"> [extra HTA_KEYS] [extra HTA_CURSOR] [extra HTA_MOUSE]
+CFG=/home/konomi/hta-re/game/data/config.cfg
+W=$(grep -o 'r_width="[0-9]*"' "$CFG" | grep -o '[0-9]*'); W=${W:-1024}
+H=$(grep -o 'r_height="[0-9]*"' "$CFG" | grep -o '[0-9]*'); H=${H:-768}
+sx() { echo $(( $1 * W / 1024 )); }
+sy() { echo $(( $1 * H / 768 )); }
+NGX=$(sx 838); NGY=$(sy 223); SLX=$(sx 512); SLY=$(sy 444)
 K="9000:0x01,9300:0x01,9600:0x1c${3:+,$3}"
-C="2500:838:223,2550:838:224,2590:838:223,2800:512:444,2850:512:445,2890:512:444${4:+,$4}"
+C="2500:$NGX:$NGY,2550:$NGX:$((NGY+1)),2590:$NGX:$NGY,2800:$SLX:$SLY,2850:$SLX:$((SLY+1)),2890:$SLX:$SLY${4:+,$4}"
 M="2600:0:0:1,2610:0:0:0,2900:0:0:1,2910:0:0:0${5:+,$5}"
 exec /home/konomi/hta-re/tools/run_game.sh "$1" "$2" "$K" "$M" "$C"

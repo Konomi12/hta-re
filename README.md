@@ -18,6 +18,8 @@ jest własna kopia (Steam/GOG).
 | `tools/annotate_vtable.py` | opis metod vtable na podstawie dekompilacji Ghidry |
 | `tools/run_game.sh`, `tools/to_gameplay.sh` | uruchamianie kopii roboczej gry pod Protonem z automatycznym sterowaniem |
 | `proxy/` | DLL-e pośredniczące: `dxrender9.dll` (log, zrzuty, sterowanie, widescreen), `input_di8.dll` (wstrzykiwanie wejścia) |
+| `docs/MODDING.md` | **jak modować**: loader `mods/`, gdzie są misje, skrypty, modele; plan raytracingu |
+| `proxy/htamod.c`, `tools/add_import.py` | loader modów (nakładka `mods/<mod>/data` na `data/`) |
 | `ghidra/scripts/` | skrypty Ghidry: eksport dekompilacji, tworzenie funkcji z vtable/adresów |
 
 Katalogi lokalne (poza gitem): `game/` (kopia robocza gry), `ext/` (Ghidra 12.2 + JDK 25),
