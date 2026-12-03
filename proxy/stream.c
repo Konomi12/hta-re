@@ -872,7 +872,15 @@ static void try_open_ring(void)
     MemoryBarrier();
     g_ring = r;
 }
-#define LOCK() EnterCriticalSection(&g_scs)
+static LONGLONG g_p_lock; /* time spent waiting for g_scs held by another thread */
+static void lock_timed(void)
+{
+    if (TryEnterCriticalSection(&g_scs)) return;
+    LONGLONG t = qpc();
+    EnterCriticalSection(&g_scs);
+    g_p_lock += qpc() - t;
+}
+#define LOCK() lock_timed()
 #define UNLOCK() LeaveCriticalSection(&g_scs)
 
 /* exact D3D9 reference for the recorded frame: hta_ref_<frame>.bgra (u32 w, u32 h, BGRA rows) */
@@ -905,6 +913,7 @@ static void save_reference(IDirect3DDevice9 *d, int frame)
     IDirect3DSurface9_Release(bb);
 }
 
+static LONGLONG g_hw0, g_hr0, g_hc0, g_hl0; /* accumulators at the previous Present (hitch log) */
 static HRESULT WINAPI w_Present(IDirect3DDevice9 *d, const RECT *a, const RECT *b, HWND c, const RGNDATA *e)
 {
     LOCK();
@@ -932,6 +941,21 @@ static HRESULT WINAPI w_Present(IDirect3DDevice9 *d, const RECT *a, const RECT *
         static LONGLONG t_last;
         static FILE *perf;
         if (!g_qf.QuadPart) QueryPerformanceFrequency(&g_qf);
+        {   /* every frame over 25 ms: where did the game thread spend it (HTA_STREAM_PERF) */
+            static LONGLONG f_last;
+            LONGLONG now = qpc();
+            if (f_last && perf) {
+                double ms = (now - f_last) * 1000.0 / g_qf.QuadPart;
+                if (ms > 25)
+                    fprintf(perf, "hitch frame %d (qpc %lld): %.0f ms | wait for window %.0f, ring full %.0f, recording %.0f, stream lock %.0f, game itself %.0f\n", g_frame, (long long)now, ms,
+                            (g_p_wait - g_hw0) * 1000.0 / g_qf.QuadPart, (g_p_ring - g_hr0) * 1000.0 / g_qf.QuadPart, (g_p_rec - g_hc0) * 1000.0 / g_qf.QuadPart,
+                            (g_p_lock - g_hl0) * 1000.0 / g_qf.QuadPart,
+                            ms - (g_p_wait - g_hw0 + g_p_ring - g_hr0 + g_p_rec - g_hc0 + g_p_lock - g_hl0) * 1000.0 / g_qf.QuadPart),
+                    fflush(perf);
+            }
+            f_last = now; g_hw0 = g_p_wait; g_hr0 = g_p_ring; g_hc0 = g_p_rec; g_hl0 = g_p_lock;
+            if (!perf && GetEnvironmentVariableA("HTA_STREAM_PERF", NULL, 0)) perf = fopen("stream_perf.log", "w");
+        }
         if (g_frame % 120 == 0) {
             LONGLONG now = qpc();
             if (!perf && GetEnvironmentVariableA("HTA_STREAM_PERF", NULL, 0)) perf = fopen("stream_perf.log", "w");
@@ -952,6 +976,7 @@ static HRESULT WINAPI w_Present(IDirect3DDevice9 *d, const RECT *a, const RECT *
             memset(g_p_op, 0, sizeof g_p_op); memset((void *)g_n_op, 0, sizeof g_n_op);
             t_last = now;
             g_p_wait = g_p_ring = g_p_rec = g_p_flush = 0;
+            g_hw0 = g_hr0 = g_hc0 = 0;
         }
     }
     g_frame++;

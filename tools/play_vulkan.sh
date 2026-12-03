@@ -12,7 +12,8 @@ esac
 [ -x vk/host/hta_vk ] || make -s -C vk/host shaders hta_vk || exit 1
 python3 tools/prefix_setup.py
 rm -f /dev/shm/hta_vk_ring
-HTA_VK_DEVICE=$DEV vk/host/hta_vk --live "$HTA_REPO" &
+mkdir -p out
+HTA_VK_DEVICE=$DEV vk/host/hta_vk --live "$HTA_REPO" 2> >(tee out/play_host.log >&2) &   # log: out/play_host.log
 HOST=$!
 for i in $(seq 50); do [ -e /dev/shm/hta_vk_ring ] && break; sleep 0.1; done
 sleep 0.5   # host writes game/hta_vk.cfg (render size for the chosen F1 quality) on start

@@ -77,6 +77,7 @@ static double now_s(void);
 static double g_t_pipe, g_t_shader; static int g_n_pipe, g_n_shader; /* this frame: pipeline / shader creation (hitch report) */
 static void hitch_report(uint32_t frame, double frame_s);
 static double g_t_gpu, g_t_idle;
+static double g_f_idle, g_f_gpu, g_f_events; /* this frame (hitch report) */
 static double g_win_bytes; static uint32_t g_win_ops[64]; static double g_win_opbytes[64];
 static void in_push(uint32_t type, uint32_t a, uint32_t b);
 static VkSurfaceKHR g_surface;
@@ -1953,6 +1954,7 @@ static void present_frame(void)
     double tw = now_s();
     if (vkWaitForFences(dev, 1, &f, VK_TRUE, 2000000000ull) != VK_SUCCESS) die("GPU work did not finish - aborting to protect the system");
     g_t_gpu += now_s() - tw;
+    g_f_gpu += now_s() - tw;
     vkDestroyFence(dev, f, NULL);
     if (have) {
         VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_render_sem[idx],
@@ -2445,19 +2447,22 @@ static void process_record(uint32_t op, uint32_t len, const uint8_t *pb)
 /* live: report frames that took long on the host and what they spent the time on */
 static void hitch_report(uint32_t frame, double frame_s)
 {
-    if (frame_s > 0.05) {
+    static double thr = -1;
+    if (thr < 0) thr = getenv("HTA_VK_HITCH_MS") ? atof(getenv("HTA_VK_HITCH_MS")) / 1000.0 : 0.05;
+    if (frame_s > thr) {
         int top[3] = {-1, -1, -1};
         for (int i = 0; i < 64; i++)
             for (int k = 0; k < 3; k++)
                 if (top[k] < 0 || g_fop_time[i] > g_fop_time[top[k]]) { for (int m = 2; m > k; m--) top[m] = top[m - 1]; top[k] = i; break; }
-        fprintf(stderr, "hitch: frame %u took %.0f ms | shaders %d (%.0f ms) pipelines %d (%.0f ms)", frame, frame_s * 1000, g_n_shader,
-                g_t_shader * 1000, g_n_pipe, g_t_pipe * 1000);
+        fprintf(stderr, "hitch: frame %u took %.0f ms | waiting for game %.0f, gpu %.0f, window events %.0f | shaders %d (%.0f ms) pipelines %d (%.0f ms)", frame,
+                frame_s * 1000, g_f_idle * 1000, g_f_gpu * 1000, g_f_events * 1000, g_n_shader, g_t_shader * 1000, g_n_pipe, g_t_pipe * 1000);
         for (int k = 0; k < 3; k++)
             if (top[k] >= 0 && g_fop_time[top[k]] > 0.001) fprintf(stderr, " | op %d x%u %.0f ms", top[k], g_fop_count[top[k]], g_fop_time[top[k]] * 1000);
         fprintf(stderr, "\n");
     }
     memset(g_fop_time, 0, sizeof g_fop_time); memset(g_fop_count, 0, sizeof g_fop_count);
     g_t_pipe = g_t_shader = 0; g_n_pipe = g_n_shader = 0;
+    g_f_idle = g_f_gpu = g_f_events = 0;
 }
 static void print_profile(void)
 {
@@ -2975,8 +2980,10 @@ static void live_loop(void)
         rh->host_heartbeat++;
         { double t = now_s(); pad_update(t - t_prev); t_prev = t; }
         SDL_Event ev;
+        double te = now_s();
         while (SDL_PollEvent(&ev))
             if (!handle_event(&ev)) running = 0;
+        g_f_events += now_s() - te;
         if (!attached && rh->game_attached == 1) { attached = 1; fprintf(stderr, "live: game attached\n"); }
         if (rh->game_attached == 2) { fprintf(stderr, "live: game stopped streaming\n"); break; }
         int budget = 4096; /* records per poll, keeps the window responsive */
@@ -2994,7 +3001,7 @@ static void live_loop(void)
             if (op != 0) process_record(op, len, data + off + 8);
             __atomic_store_n(&rh->rpos, r + 8 + len, __ATOMIC_RELEASE);
         }
-        if (budget > 0) { double ti = now_s(); struct timespec ts = {0, 200000}; nanosleep(&ts, NULL); g_t_idle += now_s() - ti; }
+        if (budget > 0) { double ti = now_s(); struct timespec ts = {0, 200000}; nanosleep(&ts, NULL); g_t_idle += now_s() - ti; g_f_idle += now_s() - ti; }
     }
     rh->host_ready = 0;
     munmap(mem, RING_FILE_SIZE);
