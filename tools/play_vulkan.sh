@@ -10,12 +10,13 @@ case $DEV in
   discrete)   ICD=/usr/share/vulkan/icd.d/nvidia_icd.json ;;
 esac
 make -s -C vk/host shaders hta_vk || exit 1
+python3 /home/konomi/hta-re/tools/prefix_setup.py
 rm -f /dev/shm/hta_vk_ring
 VK_ICD_FILENAMES=$ICD HTA_VK_DEVICE=$DEV vk/host/hta_vk --live . &
 HOST=$!
 for i in $(seq 50); do [ -e /dev/shm/hta_vk_ring ] && break; sleep 0.1; done
 cd game
-export WINEPREFIX=$PWD/../prefix GAMEID=umu-285500 HTA_STREAM=live
+export WINEPREFIX=$PWD/../prefix GAMEID=umu-285500 HTA_STREAM=live HTA_STREAM_PERF=1  # game-side timing -> game/stream_perf.log
 export PROTONPATH=$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton11-6-LinUwUx-Rework
 umu-run ./hta.exe
 kill $HOST 2>/dev/null

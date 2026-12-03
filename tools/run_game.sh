@@ -4,6 +4,7 @@
 cd /home/konomi/hta-re/game || exit 1
 # never interfere with a game the user is playing (tests end with pkill)
 if pgrep -x hta.exe >/dev/null; then echo "run_game.sh: hta.exe already running (user playing?) - refusing to start a test" >&2; exit 2; fi
+python3 /home/konomi/hta-re/tools/prefix_setup.py
 rm -f shot_*.bmp shot_*.png
 export WINEPREFIX=/home/konomi/hta-re/prefix GAMEID=umu-285500
 export PROTONPATH=$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton11-6-LinUwUx-Rework

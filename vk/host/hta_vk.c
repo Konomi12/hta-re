@@ -293,25 +293,37 @@ typedef struct {
 static obj_t objs[MAXOBJ];
 static int nobjs;
 
-static int32_t obj_hash[OBJ_HASH]; /* index + 1, 0 = empty; key (id, kind) */
+static int32_t obj_hash[OBJ_HASH]; /* index + 1, 0 = empty, -1 = deleted; key (id, kind) */
+static int32_t obj_free[MAXOBJ];   /* recycled object slots */
+static int nobj_free, obj_tombs;
 static uint32_t obj_slot(uint32_t id, int kind) { return ((id >> 3) * 2654435761u ^ (uint32_t)kind * 40503u) & (OBJ_HASH - 1); }
 
 static obj_t *get_obj(uint32_t id, int kind, int create)
 {
     if (!id) return NULL;
     uint32_t i = obj_slot(id, kind);
+    int64_t free_slot = -1;
     while (obj_hash[i]) {
-        obj_t *o = &objs[obj_hash[i] - 1];
-        if (o->id == id && o->kind == kind) return o;
+        if (obj_hash[i] < 0) { if (free_slot < 0) free_slot = i; }
+        else {
+            obj_t *o = &objs[obj_hash[i] - 1];
+            if (o->id == id && o->kind == kind) return o;
+        }
         i = (i + 1) & (OBJ_HASH - 1);
     }
     if (!create) return NULL;
-    if (nobjs == MAXOBJ) die("too many objects");
-    obj_t *o = &objs[nobjs++];
+    int idx;
+    if (nobj_free) idx = obj_free[--nobj_free];
+    else {
+        if (nobjs == MAXOBJ) die("too many objects");
+        idx = nobjs++;
+    }
+    obj_t *o = &objs[idx];
     memset(o, 0, sizeof *o);
     o->id = id;
     o->kind = kind;
-    obj_hash[i] = nobjs;
+    if (free_slot >= 0) { i = (uint32_t)free_slot; obj_tombs--; }
+    obj_hash[i] = idx + 1;
     return o;
 }
 
@@ -359,6 +371,30 @@ static void pool_frame_done(void) /* previous frame finished on the GPU */
         }
         r->n = 0;
     }
+}
+
+/* GPU objects of released D3D objects die only after the frame that may still use them */
+#define DEAD_MAX 16384
+static struct { VkImage img; VkImageView v1, v2; VkDeviceMemory mem; VkShaderModule mod; VkPipeline pipe; } g_dead[DEAD_MAX];
+static int g_ndead;
+static void dead_flush(void) /* call when no frame is in flight */
+{
+    for (int i = 0; i < g_ndead; i++) {
+        if (g_dead[i].pipe) vkDestroyPipeline(dev, g_dead[i].pipe, NULL);
+        if (g_dead[i].v1) vkDestroyImageView(dev, g_dead[i].v1, NULL);
+        if (g_dead[i].v2) vkDestroyImageView(dev, g_dead[i].v2, NULL);
+        if (g_dead[i].img) vkDestroyImage(dev, g_dead[i].img, NULL);
+        if (g_dead[i].mem) vkFreeMemory(dev, g_dead[i].mem, NULL);
+        if (g_dead[i].mod) vkDestroyShaderModule(dev, g_dead[i].mod, NULL);
+    }
+    g_ndead = 0;
+}
+static void dead_push(VkImage img, VkImageView v1, VkImageView v2, VkDeviceMemory mem, VkShaderModule mod, VkPipeline pipe)
+{
+    if (g_ndead == DEAD_MAX) { vkDeviceWaitIdle(dev); dead_flush(); }
+    g_dead[g_ndead].img = img; g_dead[g_ndead].v1 = v1; g_dead[g_ndead].v2 = v2;
+    g_dead[g_ndead].mem = mem; g_dead[g_ndead].mod = mod; g_dead[g_ndead].pipe = pipe;
+    g_ndead++;
 }
 
 static void cpu_copy_ensure(obj_t *o, uint32_t size)
@@ -996,6 +1032,7 @@ static void begin_frame(void)
     CHECK(vkBeginCommandBuffer(fcb, &bi));
     ubo_off = 0;
     pool_frame_done();
+    dead_flush();
     CHECK(vkResetDescriptorPool(dev, dpool, 0));
     frame_draws = frame_skipped_ffp = frame_skipped_rt = frame_skipped_other = 0;
 }
@@ -1516,6 +1553,50 @@ static void print_profile(void)
     for (int i = 0; i < 64; i++)
         if (g_op_count[i]) fprintf(stderr, "op %2d: %7u calls %8.1f ms\n", i, g_op_count[i], g_op_time[i] * 1000);
 }
+static void destroy_obj(uint32_t id, uint32_t kind)
+{
+    uint32_t i = obj_slot(id, (int)kind);
+    while (obj_hash[i]) {
+        if (obj_hash[i] > 0) {
+            int idx = obj_hash[i] - 1;
+            obj_t *o = &objs[idx];
+            if (o->id == id && o->kind == (int)kind) {
+                if (o->buf.buf) pool_put(&o->buf, kind == 2 ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT : VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, fcb != VK_NULL_HANDLE);
+                free(o->cpu);
+                if (o->has_img) dead_push(o->img.img, o->img.view, VK_NULL_HANDLE, o->img.mem, VK_NULL_HANDLE, VK_NULL_HANDLE);
+                if (o->own.img) dead_push(o->own.img, o->own.view, o->att_view, o->own.mem, VK_NULL_HANDLE, VK_NULL_HANDLE);
+                else if (o->att_view) dead_push(VK_NULL_HANDLE, o->att_view, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
+                if (o->mod) dead_push(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, o->mod, VK_NULL_HANDLE);
+                if (kind >= 4 && kind <= 6) { /* pipelines are keyed by these ids: a new object may reuse the address */
+                    int w = 0;
+                    for (int k = 0; k < npipes; k++) {
+                        int hit = (kind == 4 && pipes[k].k.vs == id) || (kind == 5 && pipes[k].k.ps == id) || (kind == 6 && pipes[k].k.decl == id);
+                        if (hit) dead_push(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, pipes[k].p);
+                        else pipes[w++] = pipes[k];
+                    }
+                    npipes = w;
+                }
+                memset(o, 0, sizeof *o);
+                obj_hash[i] = -1;
+                obj_tombs++;
+                obj_free[nobj_free++] = idx;
+                if (obj_tombs > OBJ_HASH / 4) { /* rebuild without tombstones */
+                    memset(obj_hash, 0, sizeof obj_hash);
+                    obj_tombs = 0;
+                    for (int k = 0; k < nobjs; k++) {
+                        if (!objs[k].id) continue;
+                        uint32_t j = obj_slot(objs[k].id, objs[k].kind);
+                        while (obj_hash[j]) j = (j + 1) & (OBJ_HASH - 1);
+                        obj_hash[j] = k + 1;
+                    }
+                }
+                return;
+            }
+        }
+        i = (i + 1) & (OBJ_HASH - 1);
+    }
+}
+
 static void process_record_(uint32_t op, uint32_t len, const uint8_t *pb)
 {
     const uint32_t *p = (const uint32_t *)pb;
@@ -1564,6 +1645,7 @@ static void process_record_(uint32_t op, uint32_t len, const uint8_t *pb)
             upload_buffer(o, pb + 16, p[1], VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
             o->format = p[2];
         } break;
+        case ST_DESTROY: destroy_obj(p[0], p[1]); break;
         case ST_VB_UPDATE: update_buffer(get_obj(p[0], 1, 0), p[1], p[2], pb + 12, len - 12, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT); break;
         case ST_IB_UPDATE: update_buffer(get_obj(p[0], 2, 0), p[1], p[2], pb + 12, len - 12, VK_BUFFER_USAGE_INDEX_BUFFER_BIT); break;
         case ST_DEF_TEX: def_tex(p); break;

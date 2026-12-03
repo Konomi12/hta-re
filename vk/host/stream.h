@@ -42,4 +42,5 @@ enum {
     ST_STRETCH,          /* src, dst, src rect valid, l,t,r,b, dst rect valid, l,t,r,b, filter */
     ST_VB_UPDATE,        /* id, offset, lock flags, data (written by the game between Lock and Unlock) */
     ST_IB_UPDATE,        /* id, offset, lock flags, data */
+    ST_DESTROY,          /* id, kind (1 vb, 2 ib, 3 texture, 4 vs, 5 ps, 6 decl, 7 surface) - the game released it */
 };

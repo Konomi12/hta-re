@@ -5,7 +5,9 @@
  * hta_stream.bin. At the first recorded frame the full device state is dumped through the
  * Get* methods; resources (buffers, textures, shaders, declarations) are sent lazily the first
  * time they are bound, and re-sent when the game locked them since (dynamic buffers/textures).
- * Every object that was sent gets an extra AddRef so its address stays a unique id.
+ * Objects are not kept alive: Release is hooked per class and a released object is removed from the
+ * table and announced with ST_DESTROY (keeping everything alive leaked memory until the 32-bit game
+ * slowed to a crawl after a while).
  *
  * Record: u32 op, u32 payload_bytes, payload. Ops: see vk/host/stream.h.
  */
@@ -109,6 +111,9 @@ typedef struct {
     uint8_t *shadow;
     UINT shadow_size;
     void *real_ptr;
+    int idx;            /* position in g_objs */
+    uint32_t kind;      /* host object kind, 0 = unknown yet */
+    void *container;    /* surfaces: owning texture */
 } objinfo;
 static objinfo **g_objs;   /* all objects (stable pointers) */
 static int g_nobjs, g_capobjs;
@@ -116,11 +121,14 @@ static objinfo **g_hash;  /* open-addressing table keyed by the D3D object point
 static uint32_t g_hcap;
 
 static uint32_t hslot(void *p, uint32_t cap) { return (uint32_t)(((uintptr_t)p >> 3) * 2654435761u) & (cap - 1); }
+#define TOMB ((objinfo *)1)
+static uint32_t g_ntomb;
 
 static void hash_insert(objinfo *o)
 {
     uint32_t i = hslot(o->obj, g_hcap);
-    while (g_hash[i]) i = (i + 1) & (g_hcap - 1);
+    while (g_hash[i] && g_hash[i] != TOMB) i = (i + 1) & (g_hcap - 1);
+    if (g_hash[i] == TOMB) g_ntomb--;
     g_hash[i] = o;
 }
 
@@ -130,13 +138,14 @@ static objinfo *find_obj(void *p, int create)
     if (g_hcap) {
         uint32_t i = hslot(p, g_hcap);
         while (g_hash[i]) {
-            if (g_hash[i]->obj == p) return g_hash[i];
+            if (g_hash[i] != TOMB && g_hash[i]->obj == p) return g_hash[i];
             i = (i + 1) & (g_hcap - 1);
         }
     }
     if (!create) return NULL;
-    if ((uint32_t)(g_nobjs + 1) * 2 > g_hcap) {
-        uint32_t ncap = g_hcap ? g_hcap * 2 : 4096;
+    if ((uint32_t)(g_nobjs + 1 + g_ntomb) * 2 > g_hcap) {
+        uint32_t ncap = g_hcap ? ((uint32_t)(g_nobjs + 1) * 4 > g_hcap ? g_hcap * 2 : g_hcap) : 4096;
+        g_ntomb = 0;
         free(g_hash);
         g_hash = calloc(ncap, sizeof *g_hash);
         g_hcap = ncap;
@@ -148,9 +157,40 @@ static objinfo *find_obj(void *p, int create)
     }
     objinfo *o = calloc(1, sizeof *o);
     o->obj = p;
+    o->idx = g_nobjs;
     g_objs[g_nobjs++] = o;
     hash_insert(o);
     return o;
+}
+
+static void rec(uint32_t op, const void *a, uint32_t na, const void *b, uint32_t nb);
+static int g_recording(void);
+/* the game released the object: forget it (call with g_scs held) */
+static void forget_obj(void *p)
+{
+    if (!g_hcap) return;
+    uint32_t i = hslot(p, g_hcap);
+    while (g_hash[i]) {
+        if (g_hash[i] != TOMB && g_hash[i]->obj == p) {
+            objinfo *o = g_hash[i];
+            g_hash[i] = TOMB;
+            g_ntomb++;
+            g_objs[o->idx] = g_objs[--g_nobjs];
+            g_objs[o->idx]->idx = o->idx;
+            if (o->sent && o->kind && g_recording()) {
+                uint32_t h[2] = {(uint32_t)(uintptr_t)p, o->kind};
+                rec(ST_DESTROY, h, sizeof h, NULL, 0);
+            }
+            if (o->kind == 3) { /* texture: its surfaces die with it */
+                for (int k = g_nobjs - 1; k >= 0; k--)
+                    if (g_objs[k]->container == p) forget_obj(g_objs[k]->obj);
+            }
+            free(o->shadow);
+            free(o);
+            return;
+        }
+        i = (i + 1) & (g_hcap - 1);
+    }
 }
 
 /* ---------- writer ---------- */
@@ -255,8 +295,13 @@ static void pending_add(void *p)
     LONG i = InterlockedIncrement(&g_npending) - 1;
     if (i < PENDING_MAX) g_pending[i] = p;
 }
+static void *volatile g_dead[PENDING_MAX];
+static volatile LONG g_ndead;
 static void pending_apply(void) /* call with g_scs held */
 {
+    LONG nd = InterlockedExchange(&g_ndead, 0);
+    if (nd > PENDING_MAX) nd = PENDING_MAX; /* lost entries only cost a stale table entry */
+    for (LONG i = 0; i < nd; i++) forget_obj(g_dead[i]);
     LONG n = InterlockedExchange(&g_npending, 0);
     if (n > PENDING_MAX) {
         /* overflow: everything may be stale - resend all on next use */
@@ -391,6 +436,30 @@ static HRESULT WINAPI h_lockcube(IDirect3DCubeTexture9 *t, D3DCUBEMAP_FACES fc, 
     if (!(f & D3DLOCK_READONLY)) mark_dirty(t);
     return o_lockcube(t, fc, l, r, rc, f);
 }
+static void patch_slot(void **vt, int idx, void *hook, void **orig);
+/* Release hooks (vtable slot 2), one per class */
+typedef ULONG(WINAPI *pf_release)(IUnknown *);
+static void obj_released(void *p)
+{
+    if (TryEnterCriticalSection(&g_scs)) { forget_obj(p); LeaveCriticalSection(&g_scs); return; }
+    LONG i = InterlockedIncrement(&g_ndead) - 1;
+    if (i < PENDING_MAX) g_dead[i] = p;
+}
+#define RELEASE_HOOK(name)                                                         \
+    static pf_release o_rel_##name;                                                \
+    static ULONG WINAPI h_rel_##name(IUnknown *u)                                  \
+    {                                                                              \
+        ULONG r = o_rel_##name(u);                                                 \
+        if (r == 0) obj_released(u);                                               \
+        return r;                                                                  \
+    }                                                                              \
+    static void hook_rel_##name(void *obj)                                         \
+    {                                                                              \
+        if (!o_rel_##name) patch_slot(*(void ***)obj, 2, h_rel_##name, (void **)&o_rel_##name); \
+    }
+RELEASE_HOOK(vb) RELEASE_HOOK(ib) RELEASE_HOOK(tex) RELEASE_HOOK(cube) RELEASE_HOOK(vs) RELEASE_HOOK(ps)
+RELEASE_HOOK(decl) RELEASE_HOOK(surf)
+
 static void patch_slot(void **vt, int idx, void *hook, void **orig)
 {
     if (vt[idx] == hook) return;
@@ -417,7 +486,8 @@ static void send_vb(IDirect3DVertexBuffer9 *vb)
     uint32_t h[4] = {(uint32_t)(uintptr_t)vb, d.Size, d.Usage, d.FVF};
     rec(ST_DEF_VB, h, sizeof h, p, d.Size);
     IDirect3DVertexBuffer9_Unlock(vb);
-    if (!o->sent) IDirect3DVertexBuffer9_AddRef(vb);
+    hook_rel_vb(vb);
+    o->kind = 1;
     o->sent = 1;
     o->dirty = 0;
 }
@@ -437,7 +507,8 @@ static void send_ib(IDirect3DIndexBuffer9 *ib)
     uint32_t h[4] = {(uint32_t)(uintptr_t)ib, d.Size, d.Format, d.Usage};
     rec(ST_DEF_IB, h, sizeof h, p, d.Size);
     IDirect3DIndexBuffer9_Unlock(ib);
-    if (!o->sent) IDirect3DIndexBuffer9_AddRef(ib);
+    hook_rel_ib(ib);
+    o->kind = 2;
     o->sent = 1;
     o->dirty = 0;
 }
@@ -513,7 +584,8 @@ static void send_tex(IDirect3DBaseTexture9 *bt)
         uint32_t h[8] = {id, 2, 0, 0, 0, 0, 0, 0};
         rec(ST_DEF_TEX, h, sizeof h, NULL, 0);
     }
-    if (!o->sent) IDirect3DBaseTexture9_AddRef(bt);
+    if (type == D3DRTYPE_CUBETEXTURE) hook_rel_cube(bt); else hook_rel_tex(bt);
+    o->kind = 3;
     o->sent = 1;
     o->dirty = 0;
 }
@@ -531,8 +603,8 @@ static void send_shader(void *sh, int ps)
     uint32_t id = (uint32_t)(uintptr_t)sh;
     rec(ps ? ST_DEF_PS : ST_DEF_VS, &id, 4, buf, size);
     free(buf);
-    if (ps) IDirect3DPixelShader9_AddRef((IDirect3DPixelShader9 *)sh);
-    else IDirect3DVertexShader9_AddRef((IDirect3DVertexShader9 *)sh);
+    if (ps) hook_rel_ps(sh); else hook_rel_vs(sh);
+    o->kind = ps ? 5 : 4;
     o->sent = 1;
 }
 
@@ -547,7 +619,8 @@ static void send_decl(IDirect3DVertexDeclaration9 *dc)
     uint32_t id = (uint32_t)(uintptr_t)dc;
     rec(ST_DEF_DECL, &id, 4, e, n * sizeof *e);
     free(e);
-    IDirect3DVertexDeclaration9_AddRef(dc);
+    hook_rel_decl(dc);
+    o->kind = 6;
     o->sent = 1;
 }
 
@@ -588,7 +661,9 @@ static void send_surface(IDirect3DSurface9 *sf)
         IDirect3DCubeTexture9_Release(ct);
     }
     REC(ST_DEF_SURFACE, (uint32_t)(uintptr_t)sf, tex, face, level, d.Width, d.Height, d.Format, d.Usage);
-    IDirect3DSurface9_AddRef(sf);
+    hook_rel_surf(sf);
+    o->kind = 7;
+    o->container = (void *)(uintptr_t)tex;
     o->sent = 1;
 }
 
@@ -795,8 +870,11 @@ static HRESULT WINAPI w_Present(IDirect3DDevice9 *d, const RECT *a, const RECT *
             if (!perf && GetEnvironmentVariableA("HTA_STREAM_PERF", NULL, 0)) perf = fopen("stream_perf.log", "w");
             if (perf && t_last) {
                 double k = 1000.0 / g_qf.QuadPart / 120;
-                fprintf(perf, "frame %d: %.1f ms/frame | wait for window %.1f, ring full %.1f, ring writes %.1f, flush_bindings %.1f\n",
-                        g_frame, (now - t_last) * k, g_p_wait * k, g_p_ring * k, g_p_rec * k, g_p_flush * k);
+                MEMORYSTATUSEX ms = {sizeof ms};
+                GlobalMemoryStatusEx(&ms);
+                fprintf(perf, "frame %d: %.1f ms/frame | wait for window %.1f, ring full %.1f, ring writes %.1f, flush_bindings %.1f | objects %d, free address space %llu MB\n",
+                        g_frame, (now - t_last) * k, g_p_wait * k, g_p_ring * k, g_p_rec * k, g_p_flush * k, g_nobjs,
+                        (unsigned long long)(ms.ullAvailVirtual >> 20));
                 fflush(perf);
             }
             if (perf && t_last) {
