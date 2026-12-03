@@ -149,12 +149,23 @@ static VkCommandBuffer begin_once(void)
     return cb;
 }
 
+static void submit_wait(VkCommandBuffer cb)
+{
+    VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence f;
+    CHECK(vkCreateFence(dev, &fi, NULL, &f));
+    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
+    CHECK(vkQueueSubmit(queue, 1, &si, f));
+    /* 2 s is far more than any replayed frame needs; on timeout stop submitting at once */
+    VkResult r = vkWaitForFences(dev, 1, &f, VK_TRUE, 2000000000ull);
+    if (r != VK_SUCCESS) die("GPU work did not finish (%d) - aborting replay to protect the system", r);
+    vkDestroyFence(dev, f, NULL);
+}
+
 static void end_once(VkCommandBuffer cb)
 {
     CHECK(vkEndCommandBuffer(cb));
-    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
-    CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
-    CHECK(vkQueueWaitIdle(queue));
+    submit_wait(cb);
     vkFreeCommandBuffers(dev, cpool, 1, &cb);
 }
 
@@ -183,12 +194,21 @@ static void init_vulkan(void)
     uint32_t n = 8;
     VkPhysicalDevice pds[8];
     CHECK(vkEnumeratePhysicalDevices(inst, &n, pds));
-    phys = pds[0];
-    for (uint32_t i = 0; i < n; i++) {
-        VkPhysicalDeviceProperties p;
-        vkGetPhysicalDeviceProperties(pds[i], &p);
-        if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) { phys = pds[i]; break; }
-    }
+    /* Safety: a broken replay can hang the GPU. Default to a CPU (lavapipe) or integrated
+       device; the discrete GPU (usually driving the desktop) only with HTA_VK_DEVICE=discrete. */
+    const char *want = getenv("HTA_VK_DEVICE");
+    int pref[3] = {VK_PHYSICAL_DEVICE_TYPE_CPU, VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, -1};
+    if (want && !strcmp(want, "discrete")) { pref[0] = VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU; pref[1] = -1; }
+    else if (want && !strcmp(want, "integrated")) { pref[0] = VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU; pref[1] = -1; }
+    else if (want && !strcmp(want, "cpu")) { pref[1] = -1; }
+    phys = VK_NULL_HANDLE;
+    for (int k = 0; k < 3 && pref[k] >= 0 && !phys; k++)
+        for (uint32_t i = 0; i < n; i++) {
+            VkPhysicalDeviceProperties p;
+            vkGetPhysicalDeviceProperties(pds[i], &p);
+            if ((int)p.deviceType == pref[k]) { phys = pds[i]; break; }
+        }
+    if (!phys) die("no allowed Vulkan device (HTA_VK_DEVICE=cpu|integrated|discrete)");
     VkPhysicalDeviceProperties p;
     vkGetPhysicalDeviceProperties(phys, &p);
     fprintf(stderr, "hta-vk: %s\n", p.deviceName);
@@ -202,6 +222,7 @@ static void init_vulkan(void)
     VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .dynamicRendering = VK_TRUE, .synchronization2 = VK_TRUE};
     VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f13};
     f2.features.textureCompressionBC = VK_TRUE;
+    f2.features.robustBufferAccess = VK_TRUE; /* out-of-range vertex/index/uniform reads become harmless */
     f2.features.fillModeNonSolid = VK_TRUE;
     f2.features.samplerAnisotropy = VK_TRUE;
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci};
@@ -399,7 +420,7 @@ static void tex_level(const uint32_t *p, const uint8_t *data, uint32_t n)
     if (!o || !o->has_img || !p[5]) return;
     uint32_t face = p[1], level = p[2], w = p[3], h = p[4], pitch = p[5];
     fmtinfo fi;
-    tex_format(o->tex_fmt, &fi);
+    if (!tex_format(o->tex_fmt, &fi)) return;
     if (level >= o->img.levels) return;
     buffer_t st = make_buffer(n, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1);
     memcpy(st.map, data, n);
@@ -736,6 +757,7 @@ static void init_pipeline_layout(void)
     memset(zero_vb.map, 0, 64);
 }
 
+static void ensure_color(void);
 /* ---------- render targets ---------- */
 static uint32_t pass_rt, pass_ds; /* targets of the active dynamic-rendering pass */
 static uint32_t pass_w, pass_h;
@@ -750,7 +772,7 @@ static void def_surface(const uint32_t *p)
 /* color target for a surface id: image + single-subresource view */
 static image_t *color_target(uint32_t id, VkImageView *view)
 {
-    if (id == backbuffer_id) { *view = color.view; return &color; }
+    if (id == backbuffer_id) { ensure_color(); *view = color.view; return &color; }
     obj_t *sf = get_obj(id, 7, 0);
     if (!sf) return NULL;
     if (sf->sf_tex) {
@@ -808,6 +830,10 @@ static int ensure_pass(void)
     uint32_t w = ci->w, h = ci->h;
     if (sf && sf->sf_tex) { w = sf->sf_w; h = sf->sf_h; }
     if (di) { if (di->w < w) w = di->w; if (di->h < h) h = di->h; }
+    /* never let the render area exceed the actual attachment */
+    if (w > ci->w) w = ci->w;
+    if (h > ci->h) h = ci->h;
+    if (!w || !h) return 0;
     VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = cview,
                                     .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
                                     .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
@@ -827,14 +853,23 @@ static int ensure_pass(void)
     return 1;
 }
 
+static void ensure_color(void)
+{
+    if (color.img && color.w == bb_w && color.h == bb_h) return;
+    if (color.img) {
+        vkDeviceWaitIdle(dev);
+        vkDestroyImageView(dev, color.view, NULL);
+        vkDestroyImage(dev, color.img, NULL);
+        vkFreeMemory(dev, color.mem, NULL);
+    }
+    VkComponentMapping id = SWZ_ID;
+    color = make_image(VK_FORMAT_B8G8R8A8_UNORM, bb_w, bb_h, 1, 0,
+                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                       VK_IMAGE_ASPECT_COLOR_BIT, id);
+}
+
 static void begin_frame(void)
 {
-    if (!color.img) {
-        VkComponentMapping id = SWZ_ID;
-        color = make_image(VK_FORMAT_B8G8R8A8_UNORM, bb_w, bb_h, 1, 0,
-                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                           VK_IMAGE_ASPECT_COLOR_BIT, id);
-    }
     VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
     CHECK(vkAllocateCommandBuffers(dev, &ai, &fcb));
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
@@ -847,6 +882,7 @@ static void begin_frame(void)
 static void stretch(const uint32_t *p)
 {
     if (!fcb) return;
+    if (getenv("HTA_VK_MAXDRAW") && frame_draws + frame_skipped_other >= atoi(getenv("HTA_VK_MAXDRAW"))) return;
     VkImageView v1, v2;
     image_t *src = color_target(p[0], &v1), *dst = color_target(p[1], &v2);
     if (!src || !dst) return;
@@ -860,6 +896,9 @@ static void stretch(const uint32_t *p)
     b.dstOffsets[1] = (VkOffset3D){(int32_t)dw, (int32_t)dh, 1};
     if (p[2]) { b.srcOffsets[0] = (VkOffset3D){(int32_t)p[3], (int32_t)p[4], 0}; b.srcOffsets[1] = (VkOffset3D){(int32_t)p[5], (int32_t)p[6], 1}; }
     if (p[7]) { b.dstOffsets[0] = (VkOffset3D){(int32_t)p[8], (int32_t)p[9], 0}; b.dstOffsets[1] = (VkOffset3D){(int32_t)p[10], (int32_t)p[11], 1}; }
+    if (getenv("HTA_VK_TRACE"))
+        fprintf(stderr, "stretch %08x(%ux%u lvl%u) -> %08x(%ux%u) src_is_bb=%d dst_is_bb=%d rects %u/%u filter %u\n", p[0], sw, sh,
+                ss_ ? ss_->sf_level : 0, p[1], dw, dh, src == &color, dst == &color, p[2], p[7], p[12]);
     if (src == dst) return;
     to_layout(fcb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     to_layout(fcb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -890,14 +929,13 @@ static void end_frame(uint32_t frame)
 {
     if (!fcb) return;
     end_pass();
+    ensure_color();
     to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     buffer_t rb = make_buffer((VkDeviceSize)bb_w * bb_h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1);
     VkBufferImageCopy c = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {bb_w, bb_h, 1}};
     vkCmdCopyImageToBuffer(fcb, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buf, 1, &c);
     CHECK(vkEndCommandBuffer(fcb));
-    VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &fcb};
-    CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
-    CHECK(vkQueueWaitIdle(queue));
+    submit_wait(fcb);
     vkFreeCommandBuffers(dev, cpool, 1, &fcb);
     if (getenv("HTA_VK_DUMPRT")) {
         for (int i = 0; i < nobjs; i++) {
@@ -952,6 +990,17 @@ static int prim_vertices(uint32_t pt, uint32_t n)
 static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_t count)
 {
     if (!fcb) return;
+    static int maxdraw = -2;
+    if (maxdraw == -2) maxdraw = getenv("HTA_VK_MAXDRAW") ? atoi(getenv("HTA_VK_MAXDRAW")) : -1;
+    if (maxdraw >= 0 && frame_draws + frame_skipped_other + frame_skipped_rt + frame_skipped_ffp >= maxdraw) { frame_skipped_other++; return; }
+    static int skipdraw = -2;
+    if (skipdraw == -2) skipdraw = getenv("HTA_VK_SKIP") ? atoi(getenv("HTA_VK_SKIP")) : -1;
+    if (skipdraw >= 0 && frame_draws + frame_skipped_other + frame_skipped_rt + frame_skipped_ffp == skipdraw) { frame_skipped_other++; return; }
+    if (getenv("HTA_VK_TRACE")) {
+        int k = frame_draws + frame_skipped_other + frame_skipped_rt + frame_skipped_ffp;
+        if (k >= atoi(getenv("HTA_VK_TRACE")))
+            fprintf(stderr, "draw %d: rt %08x ds %08x vp %.0f,%.0f %.0fx%.0f vs %08x ps %08x tex0 %08x\n", k, cur_rt, cur_ds, vp[0], vp[1], vp[2], vp[3], cur_vs, cur_ps, cur_tex[0]);
+    }
     obj_t *vs = get_obj(cur_vs, 4, 0), *ps = get_obj(cur_ps, 5, 0), *decl = get_obj(cur_decl, 6, 0);
     int ffp_v = 0, has_color = 0;
     if (!cur_vs && decl) {
@@ -1058,7 +1107,11 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     /* dynamic state */
     VkViewport v = {vp[0], vp[1] + vp[3], vp[2], -vp[3], vp[4], vp[5]};
     vkCmdSetViewport(fcb, 0, 1, &v);
-    VkRect2D sc = {{(int32_t)vp[0], (int32_t)vp[1]}, {(uint32_t)vp[2], (uint32_t)vp[3]}};
+    uint32_t sx = (uint32_t)vp[0] < pass_w ? (uint32_t)vp[0] : pass_w, sy = (uint32_t)vp[1] < pass_h ? (uint32_t)vp[1] : pass_h;
+    uint32_t sw2 = (uint32_t)vp[2], sh2 = (uint32_t)vp[3];
+    if (sx + sw2 > pass_w) sw2 = pass_w - sx;
+    if (sy + sh2 > pass_h) sh2 = pass_h - sy;
+    VkRect2D sc = {{(int32_t)sx, (int32_t)sy}, {sw2, sh2}};
     vkCmdSetScissor(fcb, 0, 1, &sc);
     VkCullModeFlags cull = rs[22] == 2 ? VK_CULL_MODE_FRONT_BIT : rs[22] == 3 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
     if (getenv("HTA_VK_NOCULL")) cull = VK_CULL_MODE_NONE;
@@ -1078,6 +1131,8 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     if (indexed) {
         obj_t *ib = get_obj(cur_ib, 2, 0);
         if (!ib || !ib->buf.buf) { frame_skipped_other++; return; }
+        uint32_t isz = ib->format == 102 ? 4 : 2;
+        if ((uint64_t)(start + nverts) * isz > ib->size) { frame_skipped_other++; return; }
         vkCmdBindIndexBuffer(fcb, ib->buf.buf, 0, ib->format == 102 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
         vkCmdDrawIndexed(fcb, nverts, 1, start, base, 0);
     } else {
@@ -1088,7 +1143,9 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
 
 static void clear(uint32_t flags, uint32_t col, float z)
 {
-    if (!fcb || !ensure_pass()) return;
+    if (!fcb) return;
+    if (getenv("HTA_VK_MAXDRAW") && frame_draws + frame_skipped_other >= atoi(getenv("HTA_VK_MAXDRAW"))) return;
+    if (!ensure_pass()) return;
     VkClearAttachment at[2];
     int n = 0;
     if (flags & 1)
@@ -1176,7 +1233,16 @@ static void replay(const uint8_t *d, size_t n)
         case ST_DEF_SURFACE: def_surface(p); break;
         case ST_STRETCH: stretch(p); break;
         case ST_TEX_LEVEL: tex_level(p, pb + 24, len - 24); break;
-        case ST_SET_RT: if (p[0] == 0) cur_rt = p[1]; break;
+        case ST_SET_RT:
+            if (p[0] == 0) {
+                cur_rt = p[1];
+                /* D3D9: SetRenderTarget(0) resets the viewport to the full target */
+                uint32_t w = bb_w, h = bb_h;
+                obj_t *sf = get_obj(cur_rt, 7, 0);
+                if (sf && cur_rt != backbuffer_id) { w = sf->sf_w; h = sf->sf_h; }
+                vp[0] = vp[1] = 0; vp[2] = (float)w; vp[3] = (float)h; vp[4] = 0; vp[5] = 1;
+            }
+            break;
         case ST_SET_DS: cur_ds = p[0]; if (!main_ds) main_ds = p[0]; break;
         default: break;
         }

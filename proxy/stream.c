@@ -182,6 +182,22 @@ static void send_tex(IDirect3DBaseTexture9 *bt)
         uint32_t h[8] = {id, 0, d.Format, d.Width, d.Height, levels, d.Usage, d.Pool};
         rec(ST_DEF_TEX, h, sizeof h, NULL, 0);
         int lockable = !(d.Usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL));
+        if ((d.Usage & D3DUSAGE_RENDERTARGET) && g_dev) {
+            /* carry-over content (previous-frame effects): read level 0 back through a sysmem copy */
+            typedef HRESULT(WINAPI *pf_cops)(IDirect3DDevice9 *, UINT, UINT, D3DFORMAT, D3DPOOL, IDirect3DSurface9 **, HANDLE *);
+            typedef HRESULT(WINAPI *pf_grtd)(IDirect3DDevice9 *, IDirect3DSurface9 *, IDirect3DSurface9 *);
+            IDirect3DSurface9 *src = NULL, *sys = NULL;
+            if (SUCCEEDED(IDirect3DTexture9_GetSurfaceLevel(t, 0, &src)) && src &&
+                SUCCEEDED(ORIG(36, pf_cops)(g_dev, d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &sys, NULL)) && sys) {
+                D3DLOCKED_RECT lr;
+                if (SUCCEEDED(ORIG(32, pf_grtd)(g_dev, src, sys)) && SUCCEEDED(IDirect3DSurface9_LockRect(sys, &lr, NULL, D3DLOCK_READONLY))) {
+                    send_level(id, 0, 0, &d, &lr, 1);
+                    IDirect3DSurface9_UnlockRect(sys);
+                }
+            }
+            if (sys) IDirect3DSurface9_Release(sys);
+            if (src) IDirect3DSurface9_Release(src);
+        }
         for (DWORD l = 0; l < levels && lockable; l++) {
             D3DLOCKED_RECT lr;
             IDirect3DTexture9_GetLevelDesc(t, l, &d);
