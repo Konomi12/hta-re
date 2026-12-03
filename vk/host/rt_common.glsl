@@ -1,0 +1,56 @@
+// Shared by rt_shadow.comp and rt_vis.comp: tracing with alpha-tested cut-outs, and the sky wall.
+// The including shader declares: tlas, view_ (view-space positions), wall (3 slots per triangle),
+// and a push constant block `pc` with nwall.
+layout(set = 1, binding = 0) uniform sampler2D cut_tex[RT_MAX_TEXTURES];
+struct CutInfo { uint first_slot, first_index, tex, alpha; }; // alpha: reference | (GREATEREQUAL ? 256 : 0)
+layout(set = 1, binding = 1, std430) readonly buffer CutGeoms { CutInfo g[]; } cut; // per geometry of the cut-out BLAS
+layout(set = 1, binding = 2, std430) readonly buffer CutUv { vec2 v[]; } uvs;
+layout(set = 1, binding = 3, std430) readonly buffer CutIdx { uint v[]; } cut_idx;
+
+const uint MASK_SCENE = 0x01u, MASK_CUTOUT = 0x02u;
+const int MAX_CANDIDATES = 64; // bounded traversal: past it, only hits already committed count
+bool g_limit_hit = false;      // some ray of this invocation ran out of candidates
+
+// does the candidate triangle pass the game's alpha test at the hit point?
+bool opaque_here(uint geom, uint prim, vec2 bary) {
+    if (geom >= uint(cut.g.length())) return false;
+    CutInfo c = cut.g[geom];
+    uvec3 i = uvec3(cut_idx.v[c.first_index + 3u * prim], cut_idx.v[c.first_index + 3u * prim + 1u], cut_idx.v[c.first_index + 3u * prim + 2u]);
+    vec2 uv = uvs.v[c.first_slot + i.x] * (1.0 - bary.x - bary.y) + uvs.v[c.first_slot + i.y] * bary.x + uvs.v[c.first_slot + i.z] * bary.y;
+    if (any(isnan(uv)) || any(isinf(uv))) return false;
+    float a = textureLod(cut_tex[nonuniformEXT(c.tex)], uv, 0.0).a * 255.0;
+    float ref = float(c.alpha & 255u);
+    return (c.alpha & 256u) != 0u ? a >= ref - 0.5 : a > ref + 0.5; // D3D compares 8-bit values
+}
+
+// first accepted hit along the ray, -1 if none; `closest`: the nearest one instead of any
+float trace(vec3 o, vec3 dir, float tmin, float tmax, uint mask, bool closest) {
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, tlas, closest ? gl_RayFlagsNoneEXT : gl_RayFlagsTerminateOnFirstHitEXT, mask, o, tmin, dir, tmax);
+    int n = 0;
+    while (rayQueryProceedEXT(q)) { // only non-opaque (cut-out) triangles stop here
+        if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
+            opaque_here(uint(rayQueryGetIntersectionGeometryIndexEXT(q, false)), uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)),
+                        rayQueryGetIntersectionBarycentricsEXT(q, false)))
+            rayQueryConfirmIntersectionEXT(q);
+        if (++n >= MAX_CANDIDATES) { g_limit_hit = true; break; }
+    }
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return -1.0;
+    return rayQueryGetIntersectionTEXT(q, true);
+}
+
+// does the depth z lie on one of the depth-only wall triangles along this ray?
+bool on_wall(vec3 dir, float z) {
+    for (uint k = 0u; k < pc.nwall && k < 64u; k++) {
+        vec3 a = view_.v[wall.slot[3u * k]].xyz, e1 = view_.v[wall.slot[3u * k + 1u]].xyz - a, e2 = view_.v[wall.slot[3u * k + 2u]].xyz - a;
+        vec3 p = cross(dir, e2);
+        float det = dot(e1, p);
+        if (det == 0.0) continue;
+        vec3 s = -a;
+        float u = dot(s, p) / det;
+        vec3 q = cross(s, e1);
+        float v = dot(dir, q) / det, t = dot(e2, q) / det;
+        if (u >= -0.001 && v >= -0.001 && u + v <= 1.001 && abs(t - z) <= 0.01 * z) return true;
+    }
+    return false;
+}

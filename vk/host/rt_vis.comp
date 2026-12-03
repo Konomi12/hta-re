@@ -1,5 +1,7 @@
 #version 460
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
 // HTA_VK_RTDEBUG=3: one primary ray per pixel against the TLAS, compared with the depth buffer.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
@@ -9,34 +11,8 @@ layout(set = 0, binding = 3, std430) readonly buffer Wall { uint slot[]; } wall;
 layout(set = 0, binding = 4, std430) buffer Out { uint n[8]; uint code[]; } res;
 layout(push_constant) uniform PC { uint w, h; float p00, p11, p20, p21, p22, p32; uint nwall; } pc;
 
-const uint MATCH = 0u, NEARER = 1u, MISSING = 2u, CUTOUT = 3u, WALL = 4u, WALL_BEHIND = 5u, NODEPTH = 6u;
-const uint MASK_SCENE = 0x01u, MASK_CUTOUT = 0x02u;
-
-// ray from the camera, dir.z = 1, so t is z_view
-float trace(vec3 dir, float tmin, float tmax, uint mask, uint flags) {
-    rayQueryEXT q;
-    rayQueryInitializeEXT(q, tlas, gl_RayFlagsOpaqueEXT | flags, mask, vec3(0.0), tmin, dir, tmax);
-    for (int i = 0; i < 64; i++)
-        if (!rayQueryProceedEXT(q)) break; // opaque geometry only: no candidates to confirm
-    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return -1.0;
-    return rayQueryGetIntersectionTEXT(q, true);
-}
-
-// does the depth z lie on one of the depth-only wall triangles along this ray?
-bool on_wall(vec3 dir, float z) {
-    for (uint k = 0u; k < pc.nwall && k < 64u; k++) {
-        vec3 a = view_.v[wall.slot[3u * k]].xyz, e1 = view_.v[wall.slot[3u * k + 1u]].xyz - a, e2 = view_.v[wall.slot[3u * k + 2u]].xyz - a;
-        vec3 p = cross(dir, e2);
-        float det = dot(e1, p);
-        if (det == 0.0) continue;
-        vec3 s = -a;
-        float u = dot(s, p) / det;
-        vec3 q = cross(s, e1);
-        float v = dot(dir, q) / det, t = dot(e2, q) / det;
-        if (u >= -0.001 && v >= -0.001 && u + v <= 1.001 && abs(t - z) <= 0.01 * z) return true;
-    }
-    return false;
-}
+const uint MATCH = 0u, NEARER = 1u, MISSING = 2u, MATCH_CUTOUT = 3u, WALL = 4u, WALL_BEHIND = 5u, NODEPTH = 6u;
+#include "rt_common.glsl"
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -48,14 +24,16 @@ void main() {
     uint code = NODEPTH;
     if (d < 1.0) {
         float z = pc.p32 / (d - pc.p22);
-        float t = trace(dir, 0.5, 1.0e5, MASK_SCENE, 0u);
+        // nearest hit of the scene and of the cut-outs (alpha tested), as the rasterizer would see them
+        float t = trace(vec3(0.0), dir, 0.5, 1.0e5, MASK_SCENE | MASK_CUTOUT, true);
         bool hit = t >= 0.0;
-        if (hit && abs(t - z) <= 0.01 * z) code = MATCH;
+        if (hit && abs(t - z) <= 0.01 * z)
+            code = trace(vec3(0.0), dir, 0.99 * z, 1.01 * z, MASK_SCENE, false) >= 0.0 ? MATCH : MATCH_CUTOUT;
         else if (hit && t < z) code = NEARER;
         else if (on_wall(dir, z)) code = hit ? WALL_BEHIND : WALL;
-        else if (trace(dir, 0.99 * z, 1.01 * z, MASK_CUTOUT, gl_RayFlagsTerminateOnFirstHitEXT) >= 0.0) code = CUTOUT;
         else code = MISSING;
     }
+    if (g_limit_hit) atomicAdd(res.n[7], 1u);
     atomicAdd(res.n[code], 1u);
     res.code[uint(p.y) * pc.w + uint(p.x)] = code;
 }

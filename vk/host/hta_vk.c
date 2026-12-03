@@ -69,6 +69,7 @@ static int g_scene_done;        /* scene_end() already ran this frame */
 static int g_rt_supported;      /* ray query + acceleration structures are enabled on the device */
 static uint32_t g_rt_scratch_align;
 static uint32_t g_rt_max_geoms, g_rt_max_prims; /* device limits of one bottom-level structure */
+#define RT_MAX_TEXTURES 1024 /* cut-out textures per frame; same value in the Makefile (shaders) */
 static int g_rt_on;             /* RT mode of this frame (0 off) */
 static void scene_end(void);
 static void rt_begin_frame(void);
@@ -356,6 +357,7 @@ static void init_vulkan(void)
         f2.features.shaderStorageImageExtendedFormats = pf.shaderStorageImageExtendedFormats; /* rg16f motion vectors */
         f2.features.independentBlend = pf.independentBlend; /* motion-vector attachment never blends */
         f2.features.vertexPipelineStoresAndAtomics = pf.vertexPipelineStoresAndAtomics; /* RT geometry capture */
+        f2.features.shaderSampledImageArrayDynamicIndexing = pf.shaderSampledImageArrayDynamicIndexing; /* RT cut-outs */
     }
     const char *dext[64] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
     uint32_t n_dext = g_live ? 1 : 0;
@@ -400,7 +402,11 @@ static void init_vulkan(void)
             VkPhysicalDeviceVulkan12Features s12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &fas};
             VkPhysicalDeviceFeatures2 s2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &s12};
             vkGetPhysicalDeviceFeatures2(phys, &s2);
-            g_rt_supported = fas.accelerationStructure && frq.rayQuery && s12.bufferDeviceAddress && f2.features.vertexPipelineStoresAndAtomics;
+            g_rt_supported = fas.accelerationStructure && frq.rayQuery && s12.bufferDeviceAddress && f2.features.vertexPipelineStoresAndAtomics &&
+                             /* alpha-tested cut-outs: a texture array indexed per ray */
+                             f2.features.shaderSampledImageArrayDynamicIndexing && s12.shaderSampledImageArrayNonUniformIndexing &&
+                             p.limits.maxPerStageDescriptorSamplers >= RT_MAX_TEXTURES + 16 &&
+                             p.limits.maxPerStageDescriptorSampledImages >= RT_MAX_TEXTURES + 16;
         }
         if (g_rt_supported)
             for (int i = 0; i < 3 && n_dext < 64; i++) {
@@ -415,6 +421,7 @@ static void init_vulkan(void)
                                                              .accelerationStructure = VK_TRUE};
     VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
                                             .bufferDeviceAddress = (g_dlss_exts_ok || g_rt_supported) ? VK_TRUE : VK_FALSE,
+                                            .shaderSampledImageArrayNonUniformIndexing = g_rt_supported ? VK_TRUE : VK_FALSE,
                                             .pNext = g_rt_supported ? &fas : NULL};
     f13.pNext = &f12;
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
@@ -463,6 +470,8 @@ typedef struct {
     int writes_fog;
     int ncon; /* VS constant registers declared by the translated shader (0 = 256) */
     uint32_t atex; /* PS: samplers the output alpha depends on */
+    int8_t atc[8]; /* PS: texcoord set each sampler is read with, unchanged (-1: none or computed) */
+    uint32_t tout; /* VS: texcoord outputs it writes */
     int tex_solid; /* texture: level 0 has (practically) no texel the game's alpha test would remove */
     /* surface (kind 7) */
     uint32_t sf_tex, sf_face, sf_level, sf_w, sf_h, sf_fmt, sf_usage;
@@ -887,7 +896,7 @@ static void def_shader(uint32_t id, int ps, const void *code, uint32_t n)
     char dir[1024], base[64], path[1200], cmd[4096];
     snprintf(dir, sizeof dir, "%s/out/shadercache", g_root);
     mkdir(dir, 0755);
-    snprintf(base, sizeof base, "%s_%08x_r1", ps ? "ps" : "vs", fnv(code, n)); /* _r1: generator with motion vectors, RT capture, atex */
+    snprintf(base, sizeof base, "%s_%08x_r2", ps ? "ps" : "vs", fnv(code, n)); /* _r2: generator with motion vectors, RT capture (positions, UV), atex/atc/tout */
     snprintf(path, sizeof path, "%s/%s.spv", dir, base);
     if (access(path, R_OK) != 0) {
         double t0 = now_s();
@@ -909,6 +918,8 @@ static void def_shader(uint32_t id, int ps, const void *code, uint32_t n)
     CHECK(vkCreateShaderModule(dev, &ci, NULL, &o->mod));
     free(spv);
     o->atex = 0xFFFF; /* unknown: assume every sampler */
+    memset(o->atc, -1, sizeof o->atc);
+    o->tout = 0;
     snprintf(path, sizeof path, "%s/%s.meta", dir, base);
     size_t mn;
     char *meta = read_file(path, &mn);
@@ -927,6 +938,10 @@ static void def_shader(uint32_t id, int ps, const void *code, uint32_t n)
                 o->ncon = a;
             } else if (sscanf(line, "atex %d", &a) == 1) {
                 o->atex = (uint32_t)a;
+            } else if (sscanf(line, "atc %d %d", &a, &b) == 2) {
+                if (a >= 0 && a < 8 && b >= 0 && b < 8) o->atc[a] = (int8_t)b;
+            } else if (sscanf(line, "tout %d", &a) == 1) {
+                o->tout = (uint32_t)a;
             }
             line = strtok(NULL, "\n");
         }
@@ -954,7 +969,8 @@ static float vp[6];
 /* ================= pipelines ================= */
 static VkDescriptorSetLayout dsl;
 static VkPipelineLayout playout;
-static buffer_t g_rt_dummy; /* binding 12 while RT is off (vertex push rt.x = -1: nothing is written) */
+static buffer_t g_rt_dummy; /* bindings 12/13 while RT is off (vertex push rt.x = -1: nothing is written) */
+static buffer_t g_rt_uv;    /* RT: texture coordinate of every captured cut-out vertex (slots as g_rt_pos) */
 static VkDescriptorPool dpool;
 static buffer_t ubo_ring;
 static VkDeviceSize ubo_off;
@@ -1164,7 +1180,7 @@ static int frame_draws, frame_skipped_ffp, frame_skipped_rt, frame_skipped_other
 
 static void init_pipeline_layout(void)
 {
-    VkDescriptorSetLayoutBinding b[13];
+    VkDescriptorSetLayoutBinding b[14];
     b[0] = (VkDescriptorSetLayoutBinding){0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT};
     b[1] = (VkDescriptorSetLayoutBinding){1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT};
     for (int i = 0; i < 8; i++)
@@ -1172,14 +1188,15 @@ static void init_pipeline_layout(void)
     b[10] = (VkDescriptorSetLayoutBinding){10, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT};
     b[11] = (VkDescriptorSetLayoutBinding){11, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT}; /* previous frame's VS constants */
     b[12] = (VkDescriptorSetLayoutBinding){12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT}; /* RT positions */
-    VkDescriptorSetLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 13, .pBindings = b};
+    b[13] = (VkDescriptorSetLayoutBinding){13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT}; /* RT cut-out UVs */
+    VkDescriptorSetLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 14, .pBindings = b};
     CHECK(vkCreateDescriptorSetLayout(dev, &lci, NULL, &dsl));
     VkPushConstantRange pc[2] = {{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 80}, {VK_SHADER_STAGE_VERTEX_BIT, 80, 32}};
     VkPipelineLayoutCreateInfo pci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl,
                                       .pushConstantRangeCount = 2, .pPushConstantRanges = pc};
     CHECK(vkCreatePipelineLayout(dev, &pci, NULL, &playout));
     VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4 * 8192}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * 8192},
-                                  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192}};
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * 8192}};
     VkDescriptorPoolCreateInfo dci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 8192, .poolSizeCount = 3, .pPoolSizes = ps};
     CHECK(vkCreateDescriptorPool(dev, &dci, NULL, &dpool));
     VkPhysicalDeviceProperties p;
@@ -1961,14 +1978,19 @@ static int g_rtdbg_pending;
 #define RT_MAX_GEOMS 8192u
 #define RT_KIND_SCENE 0  /* in the TLAS */
 #define RT_KIND_WALL 1   /* depth-only wall: never in the TLAS, its pixels are recognised by it */
-#define RT_KIND_CUTOUT 2 /* captured for HTA_VK_RTDEBUG=3 only */
+#define RT_KIND_CUTOUT 2 /* alpha-tested: a second BLAS whose hits are confirmed by the shader */
 #define RT_MAX_WALL 64u  /* wall triangles kept for the shaders */
-typedef struct { uint32_t first_slot, nverts, first_index, nindices, kind; } rt_geom;
+typedef struct { uint32_t first_slot, nverts, first_index, nindices, kind, tex, alpha; } rt_geom; /* tex/alpha: cut-outs */
+/* textures of this frame's cut-outs (index = rt_geom.tex); the views stay alive until the frame is done */
+static VkImageView g_cut_view[RT_MAX_TEXTURES];
+static VkSampler g_cut_samp[RT_MAX_TEXTURES];
+static uint32_t g_cut_ntex;
+static int g_cut_written; /* the cut-out descriptor set holds this frame's textures */
 static uint32_t g_rt_wall[RT_MAX_WALL][3], g_rt_nwall; /* absolute slots */
 static buffer_t g_rt_pos, g_rt_idx, g_rt_idx_stage;
 static rt_geom g_rt_geoms[RT_MAX_GEOMS];
 static uint32_t g_rt_ngeom, g_rt_nverts, g_rt_nidx;
-static struct { int alpha, depth_only, viewport, limit, bad; } g_rt_skip; /* this frame */
+static struct { int alpha, depth_only, viewport, limit, bad, cut; } g_rt_skip; /* this frame; alpha: cut-outs left out */
 static int g_rt_ready; /* this frame's capture is complete and visible to compute / AS builds */
 static int g_rt_tlas_ready; /* the TLAS was built this frame: only then may it be traced */
 
@@ -1979,6 +2001,7 @@ static void rt_buffers(void)
                            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     g_rt_pos = make_buffer((VkDeviceSize)RT_MAX_VERTS * 16, u, 0);
     g_rt_idx = make_buffer((VkDeviceSize)RT_MAX_INDICES * 4, u | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0);
+    g_rt_uv = make_buffer((VkDeviceSize)RT_MAX_VERTS * 8, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
     g_rt_idx_stage = make_buffer((VkDeviceSize)RT_MAX_INDICES * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1);
 }
 
@@ -1999,25 +2022,63 @@ static int rt_cutout(const obj_t *ps)
     return 0;
 }
 
-/* Called for every draw right before it is recorded (all skip paths are behind us). Fills the vertex
-   push constants: rt[0] = first slot (-1: do not write), rt[1] = first gl_VertexIndex, rt[2] = slots. */
-static void rt_capture_draw(int32_t rt[4], uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_t count,
-                            uint32_t min_index, uint32_t num_vertices, int ffp_v, const obj_t *ib, const obj_t *ps)
+/* Where a cut-out's alpha comes from: the one sampler of its output alpha whose texture has transparent
+   texels, read with an unchanged texture coordinate that the vertex shader writes. Returns that texcoord
+   set (>= 0) and the sampler stage, -1 when the draw cannot be alpha tested by a ray. */
+static int rt_cutout_source(const obj_t *vs, const obj_t *ps, int ffp_v, int *stage)
 {
-    rt[0] = -1;
-    rt[1] = rt[2] = rt[3] = 0;
+    if (rs[25] != 5 && rs[25] != 7) return -1; /* only GREATER / GREATEREQUAL are reproduced */
+    int found = -1;
+    for (int s = 0; s < 8; s++) {
+        if (!(ps->atex & (1u << s)) || !cur_tex[s]) continue;
+        obj_t *t = get_obj(cur_tex[s], 3, 0);
+        if (t && t->has_img && !t->is_rt && t->tex_solid) continue; /* this one never cuts */
+        if (found >= 0 || !t || !t->has_img || t->is_rt || t->tex_kind != 0) return -1; /* two, or not a 2D texture */
+        found = s;
+    }
+    if (found < 0) return -1;
+    int tc = ps->atc[found];
+    if (tc < 0 || (ffp_v ? tc != 0 : !(vs->tout & (1u << tc)))) return -1;
+    *stage = found;
+    return tc;
+}
+
+/* index of the stage's texture + sampler in this frame's table, -1 when full */
+static int rt_cut_texture(int stage)
+{
+    obj_t *t = get_obj(cur_tex[stage], 3, 0);
+    VkImageView v = t->img.view;
+    VkSampler sm = get_sampler(stage);
+    for (uint32_t i = 0; i < g_cut_ntex; i++)
+        if (g_cut_view[i] == v && g_cut_samp[i] == sm) return (int)i;
+    if (g_cut_ntex >= RT_MAX_TEXTURES) return -1;
+    g_cut_view[g_cut_ntex] = v;
+    g_cut_samp[g_cut_ntex] = sm;
+    return (int)g_cut_ntex++;
+}
+
+/* Called for every draw right before it is recorded (all skip paths are behind us). Fills the vertex
+   push constants: rt[0] = first slot (-1: do not write), rt[1] = first gl_VertexIndex, rt[2] = slots,
+   rt[3] = texcoord set to capture for a cut-out (-1: none). */
+static void rt_capture_draw(int32_t rt[4], uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_t count,
+                            uint32_t min_index, uint32_t num_vertices, int ffp_v, const obj_t *ib, const obj_t *vs, const obj_t *ps)
+{
+    rt[0] = rt[3] = -1;
+    rt[1] = rt[2] = 0;
     /* opaque scene geometry: back buffer before the end of the scene, depth tested and written, triangles */
     if (!g_rt_on || g_scene_done || g_post || cur_rt != backbuffer_id || !g_pass_depth || ffp_v == 2 || !rs[7] || !rs[14] || pt < 4 || pt > 6)
         return;
     /* Depth only (colour mask 0): not visible geometry. The game draws six such quads per frame as a wall
        ~1100-1500 units ahead (the "sky depth"); in the TLAS they would block every ray to the sun. Their
        vertices are still captured so that the wall's pixels can be recognised. */
-    uint32_t kind = RT_KIND_SCENE;
+    uint32_t kind = RT_KIND_SCENE, alpha = 0;
+    int texcoord = -1, stage = 0;
     if (!(rs[168] & 0xF)) { g_rt_skip.depth_only++; kind = RT_KIND_WALL; }
-    else if (rt_cutout(ps)) { /* leaves, fences: stage 6 */
-        g_rt_skip.alpha++;
-        if (rt_debug() != 3) return;
+    else if (rt_cutout(ps)) { /* leaves, fences: alpha tested by the rays */
+        texcoord = rt_cutout_source(vs, ps, ffp_v, &stage);
+        if (texcoord < 0) { g_rt_skip.alpha++; return; }
         kind = RT_KIND_CUTOUT;
+        alpha = (rs[24] & 0xFF) | (rs[25] == 7 ? 256u : 0u);
     }
     if (vp[0] != 0 || vp[1] != 0 || vp[2] != (float)bb_w || vp[3] != (float)bb_h || vp[4] != 0 || vp[5] != 1) { g_rt_skip.viewport++; return; }
     uint32_t nelem = prim_vertices(pt, count); /* vertices / indices the draw consumes */
@@ -2055,7 +2116,14 @@ static void rt_capture_draw(int32_t rt[4], uint32_t pt, int indexed, int32_t bas
         }
     }
     if (!n) return;
-    g_rt_geoms[g_rt_ngeom++] = (rt_geom){g_rt_nverts, nv, g_rt_nidx, n, kind};
+    int tex = 0;
+    if (kind == RT_KIND_CUTOUT) {
+        tex = rt_cut_texture(stage);
+        if (tex < 0) { g_rt_skip.alpha++; return; }
+        g_rt_skip.cut++;
+        rt[3] = texcoord;
+    }
+    g_rt_geoms[g_rt_ngeom++] = (rt_geom){g_rt_nverts, nv, g_rt_nidx, n, kind, (uint32_t)tex, alpha};
     rt[0] = (int32_t)g_rt_nverts;
     rt[1] = indexed ? (int32_t)((uint32_t)base + min_index) : (int32_t)start;
     rt[2] = (int32_t)nv;
@@ -2084,12 +2152,14 @@ static void rt_log_geometry(uint32_t frame)
 {
     static uint32_t n;
     if (g_live && n++ % 600) return;
-    uint32_t ng = 0, nv = 0, nt = 0; /* what goes into the TLAS */
-    for (uint32_t i = 0; i < g_rt_ngeom; i++)
+    uint32_t ng = 0, nv = 0, nt = 0, ct = 0; /* what goes into the TLAS */
+    for (uint32_t i = 0; i < g_rt_ngeom; i++) {
         if (g_rt_geoms[i].kind == RT_KIND_SCENE) { ng++; nv += g_rt_geoms[i].nverts; nt += g_rt_geoms[i].nindices / 3; }
-    fprintf(stderr, "rt: frame %u: geometry: %u draws, %u vertices, %u triangles; left out: cut-outs (alpha test) %d, depth only (sky wall) %d, "
-                    "other viewport %d, limits %d, bad indices %d\n",
-            frame, ng, nv, nt, g_rt_skip.alpha, g_rt_skip.depth_only, g_rt_skip.viewport, g_rt_skip.limit,
+        if (g_rt_geoms[i].kind == RT_KIND_CUTOUT) ct += g_rt_geoms[i].nindices / 3;
+    }
+    fprintf(stderr, "rt: frame %u: geometry: %u draws, %u vertices, %u triangles; cut-outs: %d draws, %u triangles, %u textures; left out: "
+                    "cut-outs %d, depth only (sky wall) %d, other viewport %d, limits %d, bad indices %d\n",
+            frame, ng, nv, nt, g_rt_skip.cut, ct, g_cut_ntex, g_rt_skip.alpha, g_rt_skip.depth_only, g_rt_skip.viewport, g_rt_skip.limit,
             g_rt_skip.bad);
 }
 
@@ -2255,6 +2325,8 @@ static void rt_begin_frame(void)
     g_rt_ready = 0;
     g_rt_tlas_ready = 0;
     g_rt_nwall = 0;
+    g_cut_ntex = 0;
+    g_cut_written = 0;
     if (g_rt_on) rt_buffers();
 }
 
@@ -2431,6 +2503,10 @@ typedef struct {
 static rt_as g_blas[2], g_tlas; /* g_blas[1]: cut-outs (debug) */
 static buffer_t g_rt_view, g_rt_scratch, g_rt_instances;
 static buffer_t g_rt_wallbuf; /* the wall triangles' slots for the shaders */
+static buffer_t g_cut_info;    /* per geometry of the cut-out BLAS: first_slot, first_index, texture, alpha test */
+static VkDescriptorSetLayout g_cut_dsl; /* set 1 of the ray query passes */
+static VkDescriptorSet g_cut_set;
+static buffer_t g_rt_stats;    /* shadow pass: pixels whose ray hit the candidate limit */
 static uint32_t g_rt_max_geoms, g_rt_max_prims; /* device limits */
 static uint32_t g_rt_as_geoms, g_rt_as_tris, g_rt_as_dropped;
 static PFN_vkCreateAccelerationStructureKHR pfn_as_create;
@@ -2462,7 +2538,7 @@ static void rt_timestamp(uint32_t slot)
 
 /* a compute pipeline with one set of `n` bindings of the given types */
 static void rt_compute(const char *spv, const VkDescriptorType *types, uint32_t n, uint32_t push, VkPipeline *pipe, VkPipelineLayout *layout,
-                       VkDescriptorSet *set)
+                       VkDescriptorSet *set, VkDescriptorSetLayout set1)
 {
     VkDescriptorSetLayoutBinding b[8];
     VkDescriptorPoolSize ps[8];
@@ -2474,7 +2550,8 @@ static void rt_compute(const char *spv, const VkDescriptorType *types, uint32_t 
     VkDescriptorSetLayout l;
     CHECK(vkCreateDescriptorSetLayout(dev, &lci, NULL, &l));
     VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, push};
-    VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &l,
+    VkDescriptorSetLayout sets[2] = {l, set1};
+    VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = set1 ? 2 : 1, .pSetLayouts = sets,
                                       .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
     CHECK(vkCreatePipelineLayout(dev, &pli, NULL, layout));
     VkShaderModule m = load_spv(spv);
@@ -2500,12 +2577,26 @@ static void rt_as_init(void)
     pfn_as_address = (PFN_vkGetAccelerationStructureDeviceAddressKHR)vkGetDeviceProcAddr(dev, "vkGetAccelerationStructureDeviceAddressKHR");
     if (!pfn_as_create || !pfn_as_destroy || !pfn_as_sizes || !pfn_as_build || !pfn_as_address) die("rt: acceleration structure functions missing");
     VkDescriptorType t[2] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
-    rt_compute("rt_xform.spv", t, 2, 20, &g_xform_pipe, &g_xform_layout, &g_xform_set);
+    rt_compute("rt_xform.spv", t, 2, 20, &g_xform_pipe, &g_xform_layout, &g_xform_set, VK_NULL_HANDLE);
     g_rt_view = make_buffer((VkDeviceSize)RT_MAX_VERTS * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                                                                  VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, 0);
     g_rt_instances = make_buffer(2 * sizeof(VkAccelerationStructureInstanceKHR),
                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, 1);
     g_rt_wallbuf = make_buffer(RT_MAX_WALL * 3 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1);
+    g_cut_info = make_buffer((VkDeviceSize)RT_MAX_GEOMS * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1);
+    g_rt_stats = make_buffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1);
+    VkDescriptorSetLayoutBinding cb[4] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, RT_MAX_TEXTURES, VK_SHADER_STAGE_COMPUTE_BIT},
+                                          {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+                                          {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+                                          {3, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT}};
+    VkDescriptorSetLayoutCreateInfo cl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 4, .pBindings = cb};
+    CHECK(vkCreateDescriptorSetLayout(dev, &cl, NULL, &g_cut_dsl));
+    VkDescriptorPoolSize cps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, RT_MAX_TEXTURES}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3}};
+    VkDescriptorPoolCreateInfo cpi = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = cps};
+    VkDescriptorPool cpool_rt;
+    CHECK(vkCreateDescriptorPool(dev, &cpi, NULL, &cpool_rt));
+    VkDescriptorSetAllocateInfo cai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = cpool_rt, .descriptorSetCount = 1, .pSetLayouts = &g_cut_dsl};
+    CHECK(vkAllocateDescriptorSets(dev, &cai, &g_cut_set));
     VkPhysicalDeviceProperties p;
     vkGetPhysicalDeviceProperties(phys, &p);
     uint32_t nq = 16;
@@ -2554,6 +2645,30 @@ static void rt_barrier(VkPipelineStageFlags2 ss, VkAccessFlags2 sa, VkPipelineSt
     vkCmdPipelineBarrier2(fcb, &dep);
 }
 
+/* set 1 of a ray query pass: this frame's cut-out textures (every other element white: all descriptors
+   must be valid) and the buffers the alpha test reads. Written once per frame: a set must not change
+   after a pass of the same command buffer has bound it. */
+static void rt_bind_cutouts(VkPipelineLayout layout)
+{
+    if (g_cut_written) {
+        vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 1, 1, &g_cut_set, 0, NULL);
+        return;
+    }
+    g_cut_written = 1;
+    static VkDescriptorImageInfo ii[RT_MAX_TEXTURES];
+    for (uint32_t i = 0; i < RT_MAX_TEXTURES; i++)
+        ii[i] = i < g_cut_ntex ? (VkDescriptorImageInfo){g_cut_samp[i], g_cut_view[i], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}
+                               : (VkDescriptorImageInfo){rt_sampler(), g_white.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorBufferInfo bi[3] = {{g_cut_info.buf, 0, VK_WHOLE_SIZE}, {g_rt_uv.buf, 0, VK_WHOLE_SIZE}, {g_rt_idx.buf, 0, VK_WHOLE_SIZE}};
+    VkWriteDescriptorSet w[4] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_cut_set, .dstBinding = 0, .descriptorCount = RT_MAX_TEXTURES,
+                                  .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = ii}};
+    for (int i = 0; i < 3; i++)
+        w[1 + i] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_cut_set, .dstBinding = (uint32_t)(1 + i), .descriptorCount = 1,
+                                          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[i]};
+    vkUpdateDescriptorSets(dev, 4, w, 0, NULL);
+    vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 1, 1, &g_cut_set, 0, NULL);
+}
+
 /* what the build of one BLAS needs: geometries of one kind, within the device limits */
 static VkAccelerationStructureGeometryKHR g_as_geo[2][RT_MAX_GEOMS];
 static VkAccelerationStructureBuildRangeInfoKHR g_as_range[2][RT_MAX_GEOMS];
@@ -2569,12 +2684,17 @@ static uint32_t rt_collect(int b, int kind, uint32_t *tris)
         uint32_t t = g->nindices / 3;
         if (n >= g_rt_max_geoms || t > g_rt_max_prims - total) { g_rt_as_dropped++; continue; }
         g_as_geo[b][n] = (VkAccelerationStructureGeometryKHR){
-            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR, .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR, .flags = VK_GEOMETRY_OPAQUE_BIT_KHR,
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR, .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
+            .flags = kind == RT_KIND_CUTOUT ? 0 : VK_GEOMETRY_OPAQUE_BIT_KHR,
             .geometry.triangles = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR, .vertexFormat = VK_FORMAT_R32G32B32_SFLOAT,
                                    .vertexData.deviceAddress = va + (VkDeviceSize)g->first_slot * 16, .vertexStride = 16, .maxVertex = g->nverts - 1,
                                    .indexType = VK_INDEX_TYPE_UINT32, .indexData.deviceAddress = ia + (VkDeviceSize)g->first_index * 4}};
         g_as_range[b][n] = (VkAccelerationStructureBuildRangeInfoKHR){.primitiveCount = t};
         g_as_prims[b][n] = t;
+        if (kind == RT_KIND_CUTOUT) { /* indexed by the geometry index in the shader */
+            uint32_t *ci = (uint32_t *)g_cut_info.map + 4 * n;
+            ci[0] = g->first_slot; ci[1] = g->first_index; ci[2] = g->tex; ci[3] = g->alpha;
+        }
         total += t;
         n++;
     }
@@ -2683,7 +2803,7 @@ static void rt_debug_vis(void)
     if (!g_vis_pipe) {
         VkDescriptorType t[5] = {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
-        rt_compute("rt_vis.spv", t, 5, 36, &g_vis_pipe, &g_vis_layout, &g_vis_set);
+        rt_compute("rt_vis.spv", t, 5, 36, &g_vis_pipe, &g_vis_layout, &g_vis_set, g_cut_dsl);
     }
     end_pass();
     VkDeviceSize n = ((VkDeviceSize)bb_w * bb_h + 8) * 4;
@@ -2717,6 +2837,7 @@ static void rt_debug_vis(void)
         bb_w, bb_h, g_cam_proj[0], g_cam_proj[5], g_cam_proj[8], g_cam_proj[9], g_cam_proj[10], g_cam_proj[14], g_rt_nwall};
     vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_vis_pipe);
     vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_vis_layout, 0, 1, &g_vis_set, 0, NULL);
+    rt_bind_cutouts(g_vis_layout);
     vkCmdPushConstants(fcb, g_vis_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     rt_timestamp(4);
     vkCmdDispatch(fcb, (bb_w + 7) / 8, (bb_h + 7) / 8, 1);
@@ -2728,8 +2849,8 @@ static void rt_debug_vis(void)
 }
 
 /* rtvis_<frame>.ppm: the scene, tinted by the verdict of every pixel's ray: green = same distance as the
-   depth buffer, magenta = ray hits nearer, red = ray misses it or hits farther, yellow = a cut-out pixel
-   (not in the scene BLAS), blue = the depth-only wall, grey = no depth */
+   depth buffer, magenta = ray hits nearer, red = ray misses it or hits farther, yellow = same distance on
+   an alpha-tested cut-out, blue = the depth-only wall, grey = no depth */
 static void rt_vis_write(uint32_t frame)
 {
     if (!g_vis_pending) return;
@@ -2749,12 +2870,10 @@ static void rt_vis_write(uint32_t frame)
     snprintf(path, sizeof path, "%s/rtvis_%06u.ppm", g_outdir, frame);
     write_ppm(path, px, w, h);
     free(px);
-    double all = (double)w * h, opaque = (double)n[0] + n[1] + n[2];
-    fprintf(stderr, "rt: frame %u: visibility: %.3f%% of opaque-geometry pixels agree (match %u, ray nearer %u, missing %u); "
-                    "%.3f%% counting cut-out pixels as wrong (%u); depth wall %u (%u with geometry behind), no depth %u; wall+cut-outs %.1f%% "
-                    "of the frame -> %s\n",
-            frame, opaque ? 100.0 * n[0] / opaque : 0, n[0], n[1], n[2], opaque + n[3] ? 100.0 * n[0] / (opaque + n[3]) : 0, n[3],
-            n[4] + n[5], n[5], n[6], 100.0 * ((double)n[3] + n[4] + n[5]) / all, path);
+    double geo = (double)n[0] + n[1] + n[2] + n[3];
+    fprintf(stderr, "rt: frame %u: visibility: %.3f%% of geometry pixels agree (opaque %u, cut-out %u, ray nearer %u, missing %u); "
+                    "depth wall %u (%u with geometry behind), no depth %u; candidate limit hit in %u pixels -> %s\n",
+            frame, geo ? 100.0 * ((double)n[0] + n[3]) / geo : 0, n[0], n[3], n[1], n[2], n[4] + n[5], n[5], n[6], n[7], path);
 }
 
 /* Timestamps of the last submitted RT work (call after its fence). Returns the written slots, 0 when
@@ -2790,9 +2909,11 @@ static void rt_timing(uint32_t frame) /* replay: one line per frame */
     uint32_t mask = rt_read_times(t, VK_QUERY_RESULT_WAIT_BIT);
     if (!mask) return;
     double ms = g_ts_period * 1e-6;
-    char vis[128] = "";
+    char vis[192] = "";
     if ((mask & 0x30) == 0x30) snprintf(vis, sizeof vis, ", visibility test %.3f ms", (t[5] - t[4]) * ms);
-    if ((mask & 0xC0) == 0xC0) snprintf(vis + strlen(vis), sizeof vis - strlen(vis), ", shadows %.3f ms", (t[7] - t[6]) * ms);
+    if ((mask & 0xC0) == 0xC0)
+        snprintf(vis + strlen(vis), sizeof vis - strlen(vis), ", shadows %.3f ms (candidate limit hit in %u pixels)", (t[7] - t[6]) * ms,
+                 *(const uint32_t *)g_rt_stats.map);
     fprintf(stderr, "rt: frame %u: AS %u geometries, %u triangles, %u over the device limits; GPU xform %.3f ms, BLAS %.3f ms, TLAS %.3f ms%s\n",
             frame, g_rt_as_geoms, g_rt_as_tris, g_rt_as_dropped, (t[1] - t[0]) * ms, (t[2] - t[1]) * ms, (t[3] - t[2]) * ms, vis);
 }
@@ -2824,10 +2945,10 @@ static void rt_shadows(void)
     float sun[3];
     rt_dir_view(g_rt_sun, sun); /* the direction the light travels, in this frame's view space */
     if (!g_shadow_pipe) {
-        VkDescriptorType t[6] = {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        VkDescriptorType t[7] = {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
-        rt_compute("rt_shadow.spv", t, 6, 72, &g_shadow_pipe, &g_shadow_layout, &g_shadow_set);
+                                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+        rt_compute("rt_shadow.spv", t, 7, 72, &g_shadow_pipe, &g_shadow_layout, &g_shadow_set, g_cut_dsl);
         g_shadow_nomask = make_buffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
     }
     end_pass();
@@ -2863,6 +2984,11 @@ static void rt_shadows(void)
     VkDescriptorImageInfo cii = {VK_NULL_HANDLE, g_shadow_img.view, VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorBufferInfo bi[3] = {{g_rt_view.buf, 0, VK_WHOLE_SIZE}, {g_rt_wallbuf.buf, 0, VK_WHOLE_SIZE},
                                     {dump ? g_shadow_mask.buf : g_shadow_nomask.buf, 0, VK_WHOLE_SIZE}};
+    VkDescriptorBufferInfo stbi = {g_rt_stats.buf, 0, VK_WHOLE_SIZE};
+    memset(g_rt_stats.map, 0, 16); /* the previous frame has completed */
+    VkWriteDescriptorSet w6 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_shadow_set, .dstBinding = 6, .descriptorCount = 1,
+                               .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &stbi};
+    vkUpdateDescriptorSets(dev, 1, &w6, 0, NULL);
     VkWriteDescriptorSet w[6] = {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .pNext = &wa, .dstSet = g_shadow_set, .dstBinding = 0, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
@@ -2882,8 +3008,10 @@ static void rt_shadows(void)
         g_dlss_on ? g_jx : 0.0f, g_dlss_on ? g_jy : 0.0f, bb_w, bb_h, g_rt_nwall, dump ? 1u : 0u};
     vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_shadow_pipe);
     vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_shadow_layout, 0, 1, &g_shadow_set, 0, NULL);
+    rt_bind_cutouts(g_shadow_layout);
     vkCmdPushConstants(fcb, g_shadow_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     vkCmdDispatch(fcb, (bb_w + 7) / 8, (bb_h + 7) / 8, 1);
+    rt_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
     to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
     vkCmdCopyImage(fcb, g_shadow_img.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
@@ -3516,6 +3644,11 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     vkUpdateDescriptorSets(dev, 11, w, 0, NULL);
     vkUpdateDescriptorSets(dev, 1, &w11, 0, NULL);
     vkUpdateDescriptorSets(dev, 1, &w12, 0, NULL);
+    VkDescriptorBufferInfo uvbi = {g_rt_on ? g_rt_uv.buf : g_rt_dummy.buf, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w13 = w12;
+    w13.dstBinding = 13;
+    w13.pBufferInfo = &uvbi;
+    vkUpdateDescriptorSets(dev, 1, &w13, 0, NULL);
     vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, 1, &set, 0, NULL);
 
     /* push constants: alpha test + fog */
@@ -3611,11 +3744,11 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
         uint32_t isz = ib->format == 102 ? 4 : 2;
         if ((uint64_t)(start + nverts) * isz > ib->size) { frame_skipped_other++; return; }
         vkCmdBindIndexBuffer(fcb, ib->buf.buf, 0, ib->format == 102 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
-        rt_capture_draw(rtpc, pt, 1, base, start, count, min_index, num_vertices, ffp_v, ib, ps);
+        rt_capture_draw(rtpc, pt, 1, base, start, count, min_index, num_vertices, ffp_v, ib, vs, ps);
         vkCmdPushConstants(fcb, playout, VK_SHADER_STAGE_VERTEX_BIT, 96, sizeof rtpc, rtpc);
         vkCmdDrawIndexed(fcb, nverts, 1, start, base, 0);
     } else {
-        rt_capture_draw(rtpc, pt, 0, base, start, count, 0, 0, ffp_v, NULL, ps);
+        rt_capture_draw(rtpc, pt, 0, base, start, count, 0, 0, ffp_v, NULL, vs, ps);
         vkCmdPushConstants(fcb, playout, VK_SHADER_STAGE_VERTEX_BIT, 96, sizeof rtpc, rtpc);
         vkCmdDraw(fcb, nverts, 1, start, 0);
     }
@@ -4289,6 +4422,8 @@ int main(int argc, char **argv)
         ffp_ps.kind = 5;
         ffp_ps.mod = mods[1];
         ffp_ps.atex = 1; /* fixed function: alpha may come from stage 0 */
+        memset(ffp_ps.atc, -1, sizeof ffp_ps.atc);
+        ffp_ps.atc[0] = 0;
     }
     g_white = solid_image(0xFFFFFFFF, 0);
     g_black = solid_image(0xFF000000, 0);

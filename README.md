@@ -13,7 +13,8 @@ on Linux without touching the game logic:
   sharpening, and the game's own full-screen post-processing reads an output-resolution copy;
   post-processing and the whole HUD are drawn after DLSS at output resolution.
 - **Ray-traced sun shadows** (Vulkan ray query, no vendor SDK; needs a GPU with ray query), switched on and
-  tuned in the F1 menu ("Ray tracing", shadow strength; off by default, trees do not cast shadows yet).
+  tuned in the F1 menu ("Ray tracing", shadow strength; off by default). Leaves and other alpha-tested geometry cast shadows with
+  their holes.
 - **Input from the Vulkan window** (keyboard, mouse captured automatically while driving and released in menus, F10 to override) with the **game's own
   cursor**, and **gamepad support** (SDL3): RT/LT throttle/brake, left stick steering, right stick aim/camera
   (and the menu cursor), RB/LB weapons (RB clicks in menus), A all weapons, X hand brake, Y camera, B/Start

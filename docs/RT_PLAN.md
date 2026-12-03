@@ -403,3 +403,43 @@ w etapie 4 było 4,5). Sprawdzone w replayu: przełączenie przez te same klawis
 działa od N+1, a klatki są bajt w bajt takie jak przy stałym RT wł./wył. Test na żywo (fps,
 `hitch:`, pierwsze włączenie, linia `live:`) — przed nami.
 
+### Etap 6 (4.12.2026)
+
+**Które UV:** `dxso2glsl.py` zapisuje w `.meta` pixel shadera, którym zestawem `texcoord` czytany
+jest każdy sampler, jeśli bez zmian (`atc`; ps_1_x `tex tN` → N, ps_2 `texld` z niezmienionego
+`tN` → N, inaczej -1), a w `.meta` vertex shadera, które `oTN` zapisuje (`tout`). W nagraniach
+wszystkie wycinanki czytają `s0` przez `t0`, bez przekształceń. Rysowanie zostaje poza RT (jak
+dawniej, liczone w logu), gdy: funkcja inna niż GREATER(EQUAL), dwie tekstury z dziurami, nie
+2D, UV liczone w shaderze lub niezapisywane, albo brak miejsca w tablicy. W nagraniach: **0**
+takich rysowań.
+
+**Alfa:** test na samej alfie tekstury (`a*255 > ALPHAREF`); mnożniki z shadera (stała, alfa
+wierzchołka, ok. 1) są pomijane.
+
+**Limit kandydatów 64:** po przekroczeniu liczą się tylko już zatwierdzone trafienia, czyli
+piksel raczej zostaje oświetlony niż dostaje fałszywy cień. We wszystkich przebiegach
+(cienie i test widoczności) limit trafiony w **0** pikselach.
+
+**Liczby:**
+
+| RTX 5080 | wycinanki | BLAS (oba) | cienie (mediana / maks.) | razem |
+|---|---|---|---|---|
+| jazda 2560×1418 | 88 rys., 14 572 tr., 17 tekstur | 0,90 ms | 0,30 / 0,38 ms | 1,23 ms |
+| przelot 1280×720 | 52 rys., 20 229 tr., 12 tekstur | 0,82 ms | 0,08 / 0,25 ms | 0,94 ms |
+
+**Test widoczności** (wycinanki liczone teraz jako geometria): jazda 97,1 % (RTX; 97,4 % lavapipe),
+przelot 97,37 % (min. 97,33, lavapipe). Niezgodne to ziarno w koronach drzew: rasteryzator
+próbkuje alfę z mipmapami, promień z poziomu 0. Sprawdzone: gdy rasteryzator też czyta tylko
+poziom 0, jazda ma **99,48 %**.
+
+**Kto przyjmuje cienie:** jak dotąd tylko nieprzezroczysta scena. Drzewa to całe rysowania
+(liście **i pnie**) oraz wiatrak — rzucają, nie przyjmują. Płoty i słupy są nieprzezroczyste —
+rzucają i przyjmują.
+
+**Ograniczenia:**
+- cienie liści są ziarniste (jeden promień, alfa z poziomu 0). Możliwa poprawa: poziom mip z
+  rozmiaru piksela — nie robione;
+- gra ma **własne wypalone cienie drzew** na terenie; cienie RT nakładają się na nie
+  (podwójne przyciemnienie pod drzewami);
+- nie sprawdzone na żywo ani pod kątem stabilności ziarna z DLSS.
+

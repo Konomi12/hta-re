@@ -1,5 +1,7 @@
 #version 460
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
 // RT stage 4: sun shadows. For every pixel: view position from the depth buffer, normal from depth
 // differences, one any-hit ray toward the sun; shadowed pixels are darkened in place.
 // `img` is a bit copy of the BGRA colour buffer: scaling the first three channels is order independent.
@@ -10,6 +12,7 @@ layout(set = 0, binding = 2, std430) readonly buffer View { vec4 v[]; } view_;
 layout(set = 0, binding = 3, std430) readonly buffer Wall { uint slot[]; } wall; // 3 per triangle (not in the TLAS)
 layout(set = 0, binding = 4, rgba8) uniform image2D img;
 layout(set = 0, binding = 5, std430) writeonly buffer Mask { uint code[]; } mask; // HTA_VK_RTDEBUG=4
+layout(set = 0, binding = 6, std430) buffer Stats { uint limit_pixels; } stats;     // pixels whose ray ran out of candidates
 layout(push_constant) uniform PC {
     vec4 sun;      // xyz: toward the sun in view space, w: strength 0..1
     float p00, p11, p20, p21, p22, p32;
@@ -18,7 +21,7 @@ layout(push_constant) uniform PC {
 } pc;
 
 const uint LIT = 0u, SHADOW = 1u, AWAY = 2u, WALL = 3u, NODEPTH = 4u, NOTCAPTURED = 5u;
-const uint MASK_SCENE = 0x01u;
+#include "rt_common.glsl"
 
 float zview(float d) { return pc.p32 / (d - pc.p22); }
 
@@ -49,32 +52,8 @@ vec3 tangent(ivec2 p, ivec2 step_, vec3 c) {
     return vec3(0.0);
 }
 
-bool hit_scene(vec3 o, vec3 dir, float tmin, float tmax) {
-    rayQueryEXT q;
-    rayQueryInitializeEXT(q, tlas, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, MASK_SCENE, o, tmin, dir, tmax);
-    for (int i = 0; i < 64; i++)
-        if (!rayQueryProceedEXT(q)) break; // opaque geometry only: no candidates to confirm
-    return rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT;
-}
-
-// is there scene geometry where the depth buffer says the surface is? (primary ray, dir.z = 1)
-bool surface_in_tlas(vec3 dir, float z) { return hit_scene(vec3(0.0), dir, 0.99 * z, 1.01 * z); }
-
-// does the depth z lie on one of the depth-only wall triangles along this ray?
-bool on_wall(vec3 dir, float z) {
-    for (uint k = 0u; k < pc.nwall && k < 64u; k++) {
-        vec3 a = view_.v[wall.slot[3u * k]].xyz, e1 = view_.v[wall.slot[3u * k + 1u]].xyz - a, e2 = view_.v[wall.slot[3u * k + 2u]].xyz - a;
-        vec3 p = cross(dir, e2);
-        float det = dot(e1, p);
-        if (det == 0.0) continue;
-        vec3 s = -a;
-        float u = dot(s, p) / det;
-        vec3 q = cross(s, e1);
-        float v = dot(dir, q) / det, t = dot(e2, q) / det;
-        if (u >= -0.001 && v >= -0.001 && u + v <= 1.001 && abs(t - z) <= 0.01 * z) return true;
-    }
-    return false;
-}
+// is there opaque scene geometry where the depth buffer says the surface is? (primary ray, dir.z = 1)
+bool surface_in_tlas(vec3 dir, float z) { return trace(vec3(0.0), dir, 0.99 * z, 1.01 * z, MASK_SCENE, false) >= 0.0; }
 
 uint shade(ivec2 p) {
     float d = texelFetch(depth_tex, p, 0).r;
@@ -90,10 +69,11 @@ uint shade(ivec2 p) {
     if (dot(n, c) > 0.0) n = -n; // toward the camera
     float ndl = dot(n, pc.sun.xyz);
     if (ndl <= 0.0) return AWAY; // turned away from the sun: the game's own lighting already has it dark
-    if (!hit_scene(c + n * (0.001 * z + 0.03), pc.sun.xyz, 0.002 * z + 0.05, 5000.0)) return LIT;
-    // Darken only surfaces that are in the TLAS. This leaves out the sky (its depth is the depth-only
-    // wall, not in the TLAS) and cut-outs such as leaves, whose depth-derived normals are noise and would
-    // speckle them. Asked only after a shadow hit, so lit pixels cost one ray.
+    // the sun is blocked by the opaque scene or by a texel of a cut-out that passes its alpha test
+    if (trace(c + n * (0.001 * z + 0.03), pc.sun.xyz, 0.002 * z + 0.05, 5000.0, MASK_SCENE | MASK_CUTOUT, false) < 0.0) return LIT;
+    // Darken only surfaces of the opaque scene. This leaves out the sky (its depth is the depth-only
+    // wall) and cut-outs (they cast shadows but do not receive them: their depth-derived normals are
+    // noise and would speckle them). Asked only after a shadow hit, so lit pixels cost one ray.
     if (!surface_in_tlas(dir, z)) return NOTCAPTURED;
     // fade in over grazing angles, so there is no hard step next to the surfaces turned away
     float f = 1.0 - pc.sun.w * smoothstep(0.0, 0.15, ndl);
@@ -106,5 +86,6 @@ void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= int(pc.w) || p.y >= int(pc.h)) return;
     uint code = shade(p);
+    if (g_limit_hit) atomicAdd(stats.limit_pixels, 1u);
     if ((pc.flags & 1u) != 0u) mask.code[uint(p.y) * pc.w + uint(p.x)] = code;
 }

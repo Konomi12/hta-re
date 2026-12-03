@@ -9,8 +9,9 @@
 //  c[38+i]  = light i (range, att0, att1, att2)
 layout(set = 0, binding = 0, std140) uniform VSConst { vec4 c[46]; } vc;
 layout(push_constant) uniform VK { layout(offset = 80) vec4 hp; ivec4 rt; } vk;
-// RT geometry capture: rt = (first slot or -1, first gl_VertexIndex, slot count, 0)
+// RT geometry capture: rt = (first slot or -1, first gl_VertexIndex, slot count, texcoord for cut-outs or -1)
 layout(set = 0, binding = 12, std430) writeonly buffer RTPos { vec4 v[]; } rtpos;
+layout(set = 0, binding = 13, std430) writeonly buffer RTUv { vec2 v[]; } rtuv;
 layout(set = 0, binding = 10, std140) uniform VSClip { vec4 plane[6]; ivec4 mask; } vclip;
 out float gl_ClipDistance[6];
 layout(set = 0, binding = 11, std140) uniform VSPrev { vec4 c[4]; } vcp; /* previous frame's WVP columns (motion vectors) */
@@ -40,7 +41,9 @@ void main() {
     }
     if (vk.rt.x >= 0 && vc.c[4].x < 0.5) { // never pre-transformed (rhw) vertices
         uint k = uint(gl_VertexIndex - vk.rt.y);
-        if (k < uint(vk.rt.z) && uint(vk.rt.x) + k < uint(rtpos.v.length())) rtpos.v[uint(vk.rt.x) + k] = gl_Position;
+        uint slot = uint(vk.rt.x) + k;
+        if (k < uint(vk.rt.z) && slot < uint(rtpos.v.length())) rtpos.v[slot] = gl_Position;
+        if (k < uint(vk.rt.z) && vk.rt.w == 0 && slot < uint(rtuv.v.length())) rtuv.v[slot] = in_tc.xy;
     }
     out_mvc = gl_Position;
     out_mvp = vk.hp.z != 0.0 ? vec4(dot(p, vcp.c[0]), dot(p, vcp.c[1]), dot(p, vcp.c[2]), dot(p, vcp.c[3])) : vec4(0.0);

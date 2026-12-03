@@ -1,5 +1,7 @@
 CFLAGS ?= -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
 FSR = ../third_party/fsr1
+# cut-out textures per frame (same value as RT_MAX_TEXTURES in hta_vk.c)
+RT_MAX_TEXTURES = 1024
 # NVIDIA DLSS SDK (not in the repo, NVIDIA license): https://github.com/NVIDIA/DLSS -> ext/dl/dlss
 DLSS_SDK ?= ../../ext/dl/dlss
 ifneq ($(wildcard $(DLSS_SDK)/lib/Linux_x86_64/libnvsdk_ngx.a),)
@@ -37,7 +39,7 @@ shaders: $(SPV)
 	glslc --target-env=vulkan1.3 -o $@ $<
 ../../out/rt_xform.spv: rt_xform.comp
 	glslc --target-env=vulkan1.3 -o $@ $<
-../../out/rt_vis.spv: rt_vis.comp
-	glslc --target-env=vulkan1.3 -o $@ $<
-../../out/rt_shadow.spv: rt_shadow.comp
-	glslc --target-env=vulkan1.3 -O -o $@ $<
+../../out/rt_vis.spv: rt_vis.comp rt_common.glsl
+	glslc --target-env=vulkan1.3 -DRT_MAX_TEXTURES=$(RT_MAX_TEXTURES) -O -o $@ $<
+../../out/rt_shadow.spv: rt_shadow.comp rt_common.glsl
+	glslc --target-env=vulkan1.3 -DRT_MAX_TEXTURES=$(RT_MAX_TEXTURES) -O -o $@ $<

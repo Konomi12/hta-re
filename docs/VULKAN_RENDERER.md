@@ -188,8 +188,8 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
 - `scene_end()` → `rt_build()`: `rt_xform.comp` (do przestrzeni widoku), jeden BLAS i TLAS
   budowane od nowa co klatkę (`PREFER_FAST_BUILD`), na RTX 5080 ok. 0,4 ms przy ~100 tys. trójkątów.
 - `HTA_VK_RTDEBUG=3` (replay): `rt_vis.comp` puszcza promień na piksel i porównuje z głębią →
-  `rtvis_<klatka>.ppm` (zielone zgodne, magenta promień bliżej, czerwone mija, żółte wycinanki,
-  niebieskie ściana tylko-głębia). Wyniki i kryteria: `docs/RT_PLAN.md`.
+  `rtvis_<klatka>.ppm` (zielone zgodne, magenta promień bliżej, czerwone mija, żółte zgodne na
+  wycinance, niebieskie ściana tylko-głębia). Wyniki i kryteria: `docs/RT_PLAN.md`.
 - Czasy GPU (zapytania timestamp) są w linii `rt: frame N: AS ...` logu replayu.
 
 ### Ray tracing — cienie od słońca (etap 4)
@@ -200,6 +200,15 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
 - `HTA_VK_RTDEBUG=4` (replay): `rtmask_<klatka>.ppm` (białe oświetlone, czarne w cieniu, szare
   odwrócone od słońca, niebieskie niebo, żółte trafienie bez przyciemnienia).
 - Szczegóły, liczby i ograniczenia: `docs/RT_PLAN.md`.
+
+### Ray tracing — wycinanki w cieniach (etap 6)
+
+- Alpha-testowane rysowania (drzewa, wiatrak) idą do drugiego BLAS bez flagi `OPAQUE`
+  (maska `0x02`). Vertex shader (sufiks cache `_r2`) zapisuje dla nich też UV (binding 13);
+  numer zestawu `texcoord` wynika z `.meta` pixel shadera (`atc`).
+- W `rt_common.glsl` każdy kandydat jest testowany: UV z barycentryków, `textureLod` poziom 0
+  z tablicy tekstur klatki (do 1024), porównanie z `ALPHAREF`; limit 64 kandydatów na promień.
+- Wycinanki rzucają cienie, ale ich nie przyjmują.
 
 ### Ray tracing — menu, konfiguracja, statystyki (etap 5)
 

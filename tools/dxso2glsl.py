@@ -70,6 +70,7 @@ class Translator:
         self.uses_addr = False
         self.ps_t_regs = set()  # ps1.x: t registers written by tex/texcoord
         self.taint = {}         # PS: (regtype, num, comp) -> mask of samplers the value depends on
+        self.tex_coord = {}     # PS: sampler -> texcoord interpolator it is sampled with unchanged (-1: computed)
 
     # ---------- operand formatting ----------
     def reg_name(self, rt, num, rel=None, is_dst=False):
@@ -288,6 +289,10 @@ class Translator:
                 t = everything
             self.taint[(drt, dnum, c)] = t
 
+    def note_coord(self, sampler, texcoord):
+        if self.tex_coord.setdefault(sampler, texcoord) != texcoord:
+            self.tex_coord[sampler] = -1
+
     def alpha_samplers(self):
         return self.taint.get((0 if self.major < 2 else 8, 0, 3), 0)
 
@@ -417,6 +422,7 @@ class Translator:
             if self.major < 2:
                 self.ps_inputs.add(("t", dnum))
                 st = self.samplers.setdefault(dnum, "2D")
+                self.note_coord(dnum, dnum)
                 e = f"texture(s{dnum}, in_t{dnum}.{COORD_COMPS[st]})"
             else:
                 coord = S(0)
@@ -424,6 +430,10 @@ class Translator:
                 snum = stok & 0x7FF
                 st = self.samplers.setdefault(snum, "2D")
                 cc = COORD_COMPS[st]
+                # plain texld of an unmodified, unswizzled t# register
+                ctok = srcs[0][0]
+                direct = regtype(ctok) == 3 and (ctok >> 16) & 0xFF == 0xE4 and (ctok >> 24) & 0xF == 0 and not ctrl & 3
+                self.note_coord(snum, ctok & 0x7FF if direct else -1)
                 if ctrl & 1:  # texldp
                     e = f"textureProj(s{snum}, ({coord}).{cc + 'w' if st == '2D' else cc})" if st == "2D" \
                         else f"texture(s{snum}, ({coord}).{cc} / ({coord}).w)"
@@ -502,7 +512,7 @@ class Translator:
         if not self.is_ps:
             L.append("layout(location = 10) out vec4 out_fog;")
             # D3D9 samples pixel centres at integer coordinates: shift by -0.5 px (host supplies hp)
-            # rt = (first slot of this draw in the RT position buffer or -1, first gl_VertexIndex, slot count, 0)
+            # rt = (first slot in the RT buffers or -1, first gl_VertexIndex, slot count, texcoord for cut-outs or -1)
             L.append("layout(push_constant) uniform VK { layout(offset = 80) vec4 hp; ivec4 rt; } vk;")
             L.append(RT_VERT_DECL)
             # D3D9 user clip planes (D3DRS_CLIPPLANEENABLE); with shaders they are in clip space
@@ -548,7 +558,8 @@ class Translator:
             L.append("    vec4 pp = vec4(0.0);")
             L.append("    if (vk.hp.z != 0.0) { g_prev = true; vs_body(); pp = out_pos; g_prev = false; }")
             L.append("    vs_body();")
-            L.append(RT_VERT_STORE)  # only after the current frame's vs_body, never the previous one
+            # only after the current frame's vs_body, never the previous one
+            L.append(rt_vert_store(sorted(int(o[5:]) for o in self.outputs if o.startswith("out_t"))))
             L.append(MV_VERT_STORE)
             # D3D9 saturates the colour outputs (oD0/oD1) of vs_1_x/2_x before interpolation
             for o in sorted(self.outputs):
@@ -581,10 +592,20 @@ class Translator:
 MV_VERT_DECL = ["layout(location = 11) out vec4 out_mvc;", "layout(location = 12) out vec4 out_mvp;",
                 "layout(location = 13) flat out vec2 out_mvs;"]
 MV_VERT_STORE = "    out_mvc = out_pos; out_mvp = pp; out_mvs = vk.hp.zw;"
-# Ray tracing geometry capture (docs/RT_PLAN.md stage 2): clip-space position of every vertex, bounds checked
-RT_VERT_DECL = "layout(set = 0, binding = 12, std430) writeonly buffer RTPos { vec4 v[]; } rtpos;"
-RT_VERT_STORE = ("    if (vk.rt.x >= 0) { uint k = uint(gl_VertexIndex - vk.rt.y);\n"
-                 "        if (k < uint(vk.rt.z) && uint(vk.rt.x) + k < uint(rtpos.v.length())) rtpos.v[uint(vk.rt.x) + k] = out_pos; }")
+# Ray tracing geometry capture (docs/RT_PLAN.md stages 2 and 6): clip-space position of every vertex and,
+# for cut-outs (rt.w >= 0), the texture coordinate set rt.w; bounds checked
+RT_VERT_DECL = ("layout(set = 0, binding = 12, std430) writeonly buffer RTPos { vec4 v[]; } rtpos;\n"
+                "layout(set = 0, binding = 13, std430) writeonly buffer RTUv { vec2 v[]; } rtuv;")
+
+
+def rt_vert_store(texcoords):
+    uv = "".join(f" if (vk.rt.w == {n}) uv = out_t{n}.xy;" for n in texcoords)
+    return ("    if (vk.rt.x >= 0) { uint k = uint(gl_VertexIndex - vk.rt.y);\n"
+            "        if (k < uint(vk.rt.z)) { uint slot = uint(vk.rt.x) + k;\n"
+            "            if (slot < uint(rtpos.v.length())) rtpos.v[slot] = out_pos;\n"
+            f"            if (vk.rt.w >= 0 && slot < uint(rtuv.v.length())) {{ vec2 uv = vec2(0.0);{uv} rtuv.v[slot] = uv; }} }} }}")
+
+
 MV_FRAG_DECL = ["layout(location = 11) in vec4 in_mvc;", "layout(location = 12) in vec4 in_mvp;",
                 "layout(location = 13) flat in vec2 in_mvs;", "layout(location = 1) out vec4 out_mv;"]
 MV_FRAG_STORE = ("    out_mv = in_mvs.x == 0.0 ? vec4(60000.0) : "
@@ -609,8 +630,11 @@ def convert(path, out_dir):
         m.write(f"fog {1 if 'out_fog' in meta['outputs'] else 0}\n")
         if not tr.is_ps:
             m.write(f"ncon {tr.ncon}\n")
+            m.write(f"tout {sum(1 << int(o[5:]) for o in meta['outputs'] if o.startswith('out_t'))}\n")
         else:
             m.write(f"atex {tr.alpha_samplers()}\n")
+            for st, tc in sorted(tr.tex_coord.items()):
+                m.write(f"atc {st} {tc}\n")
     return out
 
 
