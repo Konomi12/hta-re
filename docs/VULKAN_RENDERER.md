@@ -169,6 +169,20 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
 - `HTA_VK_RTDEBUG=1` (replay): `rtdbg_<klatka>.ppm` (`z_view` z bufora głębi, skala log,
   czarne = blisko) i `.pfm` z tymi samymi wartościami jako float.
 
+### Ray tracing — przechwytywanie geometrii (etap 2)
+
+- Vertex shadery (tłumaczone, sufiks cache `_r1`, i `ffp.vert`) zapisują `out_pos` bieżącej
+  klatki do `g_rt_pos` (binding 12; push constant `rt` = pierwszy slot / pierwszy
+  `gl_VertexIndex` / liczba slotów, z kontrolą zakresu). Przy RT wyłączonym `rt.x = -1`,
+  a binding wskazuje mały bufor zastępczy; obraz jest bajt w bajt jak przed zmianą.
+- CPU buduje listę trójkątów każdego rysowania z kopii RAM bufora indeksów (listy, paski,
+  wachlarze; indeksy względem pierwszego slotu) i opis geometrii `g_rt_geoms`; w `scene_end()`
+  kopia indeksów i bariera dla compute / budowy AS (`g_rt_ready`).
+- W RT: nieprzezroczysta geometria sceny z testem i zapisem głębi. Poza RT: wycinanki
+  (liście, płoty z dziurami) i rysowania tylko-głębia (kryteria w `docs/RT_PLAN.md`).
+- `HTA_VK_RTDEBUG=2` (replay): `rt_points.comp` rzutuje punkty trójkątów z powrotem na klatkę →
+  `rtpts_<klatka>.ppm` (zielone na powierzchni, bladoczerwone zasłonięte, magenta przed głębią).
+
 Diagnostyka hosta: `HTA_VK_FLAT=1` (geometria jednolitym kolorem), `HTA_VK_NOCULL=1`.
 
 ## Narzędzia

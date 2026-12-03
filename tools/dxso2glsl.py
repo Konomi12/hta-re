@@ -69,6 +69,7 @@ class Translator:
         self.max_const = -1
         self.uses_addr = False
         self.ps_t_regs = set()  # ps1.x: t registers written by tex/texcoord
+        self.taint = {}         # PS: (regtype, num, comp) -> mask of samplers the value depends on
 
     # ---------- operand formatting ----------
     def reg_name(self, rt, num, rel=None, is_dst=False):
@@ -254,6 +255,42 @@ class Translator:
             srcs.append((tok, rel))
         return dst, srcs
 
+    # Which samplers can the output alpha depend on? (the host uses it to tell real alpha-tested cutouts
+    # from materials that have the alpha test on but a constant output alpha)
+    def track_taint(self, name, ctrl, dst, srcs):
+        if name in ("nop", "texkill"):
+            return
+        drt, dnum, wm = regtype(dst), dst & 0x7FF, (dst >> 16) & 0xF
+
+        def get(tok, c):  # component c of a source operand, through its swizzle
+            return self.taint.get((regtype(tok), tok & 0x7FF, (tok >> (16 + 2 * c)) & 3), 0)
+
+        everything = 0
+        for tok, _ in srcs:
+            for c in range(4):
+                everything |= get(tok, c)
+        componentwise = name in ("mov", "add", "sub", "mul", "mad", "min", "max", "lrp", "cmp", "cnd", "frc", "abs",
+                                 "sgn", "slt", "sge")
+        for c in range(4):
+            if not wm & (1 << c):
+                continue
+            if name == "tex":
+                t = 1 << (dnum if self.major < 2 else srcs[1][0] & 0x7FF)
+            elif name == "texcoord":
+                t = 0
+            elif componentwise:
+                t = 0
+                for tok, _ in srcs:
+                    t |= get(tok, c)
+                if name == "cnd" and self.major < 2:
+                    t |= get(srcs[0][0], 3)
+            else:
+                t = everything
+            self.taint[(drt, dnum, c)] = t
+
+    def alpha_samplers(self):
+        return self.taint.get((0 if self.major < 2 else 8, 0, 3), 0)
+
     def instr(self, op, ctrl, params, itok):
         if op not in OPS:
             raise Unsupported(f"opcode {op}")
@@ -264,6 +301,8 @@ class Translator:
             elif name == "tex":
                 ns = 2 if self.major >= 2 else 0
         dst, srcs = self.split_params(params, ns)
+        if self.is_ps:
+            self.track_taint(name, ctrl, dst, srcs)
         drt, dnum = regtype(dst), dst & 0x7FF
         wm = (dst >> 16) & 0xF
         mask = "".join(MASK[c] for c in range(4) if wm & (1 << c))
@@ -463,7 +502,9 @@ class Translator:
         if not self.is_ps:
             L.append("layout(location = 10) out vec4 out_fog;")
             # D3D9 samples pixel centres at integer coordinates: shift by -0.5 px (host supplies hp)
-            L.append("layout(push_constant) uniform VK { layout(offset = 80) vec4 hp; } vk;")
+            # rt = (first slot of this draw in the RT position buffer or -1, first gl_VertexIndex, slot count, 0)
+            L.append("layout(push_constant) uniform VK { layout(offset = 80) vec4 hp; ivec4 rt; } vk;")
+            L.append(RT_VERT_DECL)
             # D3D9 user clip planes (D3DRS_CLIPPLANEENABLE); with shaders they are in clip space
             L.append("layout(set = 0, binding = 10, std140) uniform VSClip { vec4 plane[6]; ivec4 mask; } vclip;")
             L.append("out float gl_ClipDistance[6];")
@@ -507,6 +548,7 @@ class Translator:
             L.append("    vec4 pp = vec4(0.0);")
             L.append("    if (vk.hp.z != 0.0) { g_prev = true; vs_body(); pp = out_pos; g_prev = false; }")
             L.append("    vs_body();")
+            L.append(RT_VERT_STORE)  # only after the current frame's vs_body, never the previous one
             L.append(MV_VERT_STORE)
             # D3D9 saturates the colour outputs (oD0/oD1) of vs_1_x/2_x before interpolation
             for o in sorted(self.outputs):
@@ -539,6 +581,10 @@ class Translator:
 MV_VERT_DECL = ["layout(location = 11) out vec4 out_mvc;", "layout(location = 12) out vec4 out_mvp;",
                 "layout(location = 13) flat out vec2 out_mvs;"]
 MV_VERT_STORE = "    out_mvc = out_pos; out_mvp = pp; out_mvs = vk.hp.zw;"
+# Ray tracing geometry capture (docs/RT_PLAN.md stage 2): clip-space position of every vertex, bounds checked
+RT_VERT_DECL = "layout(set = 0, binding = 12, std430) writeonly buffer RTPos { vec4 v[]; } rtpos;"
+RT_VERT_STORE = ("    if (vk.rt.x >= 0) { uint k = uint(gl_VertexIndex - vk.rt.y);\n"
+                 "        if (k < uint(vk.rt.z) && uint(vk.rt.x) + k < uint(rtpos.v.length())) rtpos.v[uint(vk.rt.x) + k] = out_pos; }")
 MV_FRAG_DECL = ["layout(location = 11) in vec4 in_mvc;", "layout(location = 12) in vec4 in_mvp;",
                 "layout(location = 13) flat in vec2 in_mvs;", "layout(location = 1) out vec4 out_mv;"]
 MV_FRAG_STORE = ("    out_mv = in_mvs.x == 0.0 ? vec4(60000.0) : "
@@ -563,6 +609,8 @@ def convert(path, out_dir):
         m.write(f"fog {1 if 'out_fog' in meta['outputs'] else 0}\n")
         if not tr.is_ps:
             m.write(f"ncon {tr.ncon}\n")
+        else:
+            m.write(f"atex {tr.alpha_samplers()}\n")
     return out
 
 

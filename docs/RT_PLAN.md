@@ -274,9 +274,43 @@ do słońca `(-0.4373, 0.6649, -0.6056)`, góra świata `(0, 0.9974, -0.0726)`.
 **Niebo zapisuje głębię** (ważne dla etapów 2–4). Na badanych klatkach nie ma ani jednego piksela
 z głębią 1,0 (jedyny `Clear` Z=1 na początku klatki): tło nieba to powierzchnia pionowa
 w świecie, prostopadła do kierunku patrzenia, `z_view` ≈ 1400–1450. Założenie „niebo = głębia 1”
-(etap 4) nie zadziała, a ta geometria w BLAS zasłaniałaby słońce — w etapie 2 trzeba ją
-rozpoznać i wykluczyć (rysowanie jeszcze niezidentyfikowane).
+(etap 4) nie zadziała, a ta geometria w BLAS zasłaniałaby słońce — rozpoznana i wykluczona
+w etapie 2 (niżej).
 
 **RTX 5080:** `minAccelerationStructureScratchOffsetAlignment` = 128 (lavapipe: 8).
 
 Jednostki świata i czasy na RTX: do ustalenia w etapach 3–4.
+
+### Etap 2 (3.12.2026)
+
+**„Niebo” w głębi = ściana tylko-głębia.** 6 czworokątów fixed-function (po 2 trójkąty) na klatkę,
+na początku sceny (rysowania ~43–50), z `D3DRS_COLORWRITEENABLE = 0`: niewidoczne, zapisują
+głębię ~1100–1500 jedn. przed kamerą. Kryterium: **maska zapisu koloru 0 → poza RT**. We
+wszystkich trzech nagraniach to jedyne rysowania sceny z maską 0. Widoczna kopuła nieba ma
+wyłączony test głębi, więc i tak nie przechodzi filtra. Uwaga dla etapów 3–4: głębia ściany
+zostaje w buforze, więc piksele nieba trzeba rozpoznać (np. cieniować tylko tam, gdzie promień
+pierwotny trafia w geometrię na tej samej odległości co głębia) — inaczej promień ze ściany
+do słońca może trafić w góry i przyciemnić niebo.
+
+**„Alpha-test = pomijamy” z sekcji 2 było za szerokie.** Gra ma alpha-test włączony na prawie
+wszystkich modelach (ciężarówka, budynki, słupy, płoty; GREATER, ref 105; drogi: ref 10 +
+blending). Dosłowny filtr wyrzucał ciężarówkę i drogę. Rysowanie jest teraz wycinanką (poza RT
+do etapu 6) tylko, gdy **alfa wyjściowa pixel shadera zależy od tekstury** (analiza w
+`dxso2glsl.py`, pole `atex` w `.meta`) **i ta tekstura ma teksele z alfą ≤ 105** (poziom 0,
+> 0,1 %; rozkład jest dwumodalny: 0 % albo ≥ 0,5 %). Wyjątek: blending + ref < 64 (drogi: obcina
+tylko niewidoczne brzegi) → w RT. Funkcja inna niż GREATER(EQUAL) albo ref > 105 → wycinanka.
+
+**Liczby** (rysowania w RT / wierzchołki / trójkąty; wycinanki; ściana):
+
+| nagranie | w RT | wierzchołki | trójkąty | wycinanki | tylko-głębia |
+|---|---|---|---|---|---|
+| jazda 16001 | 457 | 74 749 | 93 018 | 88 | 6 |
+| przelot (150 klatek) | 582–583 | 95,8 tys. | 100,9 tys. | 51–52 | 6 |
+| drive (120 klatek) | 588 | 96 772 | 101 365 | 52 | 6 |
+
+Limity (4 M wierzchołków, 12 M indeksów, 8192 geometrii) — 0 pominięć; złe indeksy — 0.
+
+**Kontrola reprojekcji** (`HTA_VK_RTDEBUG=2`): punkty z przechwyconych trójkątów przed buforem
+głębi (czyli błędne pozycje albo krawędzie): 0,06 % (jazda), 0,01 % (przelot). Reszta leży na
+powierzchni albo jest zasłonięta (daleki teren za wzgórzami). Na obrazie bez punktów zostają głównie
+korony drzew (wycinanki) i niebo. Procent pikseli zgodnych zmierzy dopiero etap 3.

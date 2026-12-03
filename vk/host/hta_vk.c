@@ -69,8 +69,10 @@ static int g_rt_on;             /* RT mode of this frame (0 off) */
 static void scene_end(void);
 static void rt_begin_frame(void);
 static void rt_observe_draw(void);
+static int prim_vertices(uint32_t pt, uint32_t n);
 static void rt_debug_write(uint32_t frame);
-/* HTA_VK_RTDEBUG (replay): 1 = view-space depth reconstructed from the depth buffer */
+/* HTA_VK_RTDEBUG (replay): 1 = view-space depth reconstructed from the depth buffer,
+   2 = captured vertices projected back onto the frame */
 static int rt_debug(void) { static int t = -1; if (t < 0) t = getenv("HTA_VK_RTDEBUG") ? atoi(getenv("HTA_VK_RTDEBUG")) : 0; return t; }
 static int g_mv_on;    /* this frame records per-object motion vectors into g_mv (DLSS, or HTA_VK_MVTEST) */
 static int g_pass_mv;  /* the active pass has g_mv as colour attachment 1 */
@@ -148,6 +150,8 @@ static buffer_t make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, int hos
     VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
                                .memoryTypeIndex = mem_type(mr.memoryTypeBits, host ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
                                                                                     : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+    VkMemoryAllocateFlagsInfo af = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+    if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ai.pNext = &af;
     CHECK(vkAllocateMemory(dev, &ai, NULL, &b.mem));
     CHECK(vkBindBufferMemory(dev, b.buf, b.mem, 0));
     if (host) CHECK(vkMapMemory(dev, b.mem, 0, VK_WHOLE_SIZE, 0, &b.map));
@@ -340,6 +344,7 @@ static void init_vulkan(void)
         vkGetPhysicalDeviceFeatures(phys, &pf);
         f2.features.shaderStorageImageExtendedFormats = pf.shaderStorageImageExtendedFormats; /* rg16f motion vectors */
         f2.features.independentBlend = pf.independentBlend; /* motion-vector attachment never blends */
+        f2.features.vertexPipelineStoresAndAtomics = pf.vertexPipelineStoresAndAtomics; /* RT geometry capture */
     }
     const char *dext[64] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
     uint32_t n_dext = g_live ? 1 : 0;
@@ -384,7 +389,7 @@ static void init_vulkan(void)
             VkPhysicalDeviceVulkan12Features s12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &fas};
             VkPhysicalDeviceFeatures2 s2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &s12};
             vkGetPhysicalDeviceFeatures2(phys, &s2);
-            g_rt_supported = fas.accelerationStructure && frq.rayQuery && s12.bufferDeviceAddress;
+            g_rt_supported = fas.accelerationStructure && frq.rayQuery && s12.bufferDeviceAddress && f2.features.vertexPipelineStoresAndAtomics;
         }
         if (g_rt_supported)
             for (int i = 0; i < 3 && n_dext < 64; i++) {
@@ -444,6 +449,8 @@ typedef struct {
     int in_reg[16], in_usage[16], in_index[16], nin;
     int writes_fog;
     int ncon; /* VS constant registers declared by the translated shader (0 = 256) */
+    uint32_t atex; /* PS: samplers the output alpha depends on */
+    int tex_solid; /* texture: level 0 has (practically) no texel the game's alpha test would remove */
     /* surface (kind 7) */
     uint32_t sf_tex, sf_face, sf_level, sf_w, sf_h, sf_fmt, sf_usage;
     image_t own;          /* standalone render target / depth surface */
@@ -708,6 +715,7 @@ static void def_tex(const uint32_t *p)
     if (o->hi.img) { dead_push(o->hi.img, o->hi.view, VK_NULL_HANDLE, o->hi.mem, VK_NULL_HANDLE, VK_NULL_HANDLE); memset(&o->hi, 0, sizeof o->hi); }
     o->tex_kind = p[1];
     o->tex_fmt = p[2];
+    o->tex_solid = 0; /* until its level 0 arrives */
     uint32_t usage = p[6];
     o->is_rt = (usage & 1) != 0; /* D3DUSAGE_RENDERTARGET */
     fmtinfo fi;
@@ -744,6 +752,59 @@ static void def_tex(const uint32_t *p)
     if (cb != fcb) end_once(cb);
 }
 
+/* RT: does level 0 contain texels with alpha <= RT_ALPHA_REF (more than 0.1 %)? Textures either have none
+   (the alpha test is only nominally on) or a sizeable cut-out part, so the threshold is not delicate. */
+#define RT_ALPHA_REF 105 /* the game's cut-out reference value */
+static int tex_is_solid(uint32_t fmt, const uint8_t *d, uint32_t n, uint32_t w, uint32_t h, uint32_t pitch)
+{
+    int dxt1 = fmt == FOURCC('D', 'X', 'T', '1'), dxt3 = fmt == FOURCC('D', 'X', 'T', '2') || fmt == FOURCC('D', 'X', 'T', '3');
+    int dxt5 = fmt == FOURCC('D', 'X', 'T', '4') || fmt == FOURCC('D', 'X', 'T', '5');
+    if (fmt == D3DFMT_X8R8G8B8 || fmt == D3DFMT_R5G6B5 || fmt == D3DFMT_X1R5G5B5 || fmt == D3DFMT_L8 || fmt == D3DFMT_V8U8) return 1;
+    uint64_t cut = 0, all = 0;
+    if (dxt1 || dxt3 || dxt5) {
+        uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4, bs = dxt1 ? 8 : 16;
+        for (uint32_t y = 0; y < bh; y++) {
+            if ((uint64_t)y * pitch + (uint64_t)bw * bs > n) return 0;
+            for (uint32_t x = 0; x < bw; x++) {
+                const uint8_t *b = d + (size_t)y * pitch + (size_t)x * bs;
+                all += 16;
+                if (dxt1) {
+                    uint32_t c0 = b[0] | b[1] << 8, c1 = b[2] | b[3] << 8, bits = b[4] | b[5] << 8 | b[6] << 16 | (uint32_t)b[7] << 24;
+                    if (c0 <= c1)
+                        for (int i = 0; i < 16; i++) cut += ((bits >> (2 * i)) & 3) == 3;
+                } else if (dxt3) {
+                    for (int i = 0; i < 16; i++) cut += ((b[i / 2] >> (4 * (i & 1))) & 15) * 17 <= RT_ALPHA_REF;
+                } else {
+                    uint32_t a0 = b[0], a1 = b[1], pal[8] = {a0, a1};
+                    if (a0 > a1)
+                        for (int i = 1; i < 7; i++) pal[i + 1] = ((7 - i) * a0 + i * a1) / 7;
+                    else {
+                        for (int i = 1; i < 5; i++) pal[i + 1] = ((5 - i) * a0 + i * a1) / 5;
+                        pal[6] = 0;
+                        pal[7] = 255;
+                    }
+                    uint64_t bits = 0;
+                    for (int i = 0; i < 6; i++) bits |= (uint64_t)b[2 + i] << (8 * i);
+                    for (int i = 0; i < 16; i++) cut += pal[(bits >> (3 * i)) & 7] <= RT_ALPHA_REF;
+                }
+            }
+        }
+    } else {
+        uint32_t bpp = fmt == D3DFMT_A8R8G8B8 ? 4 : (fmt == D3DFMT_A4R4G4B4 || fmt == D3DFMT_A1R5G5B5 || fmt == D3DFMT_A8L8) ? 2 : fmt == D3DFMT_A8 ? 1 : 0;
+        if (!bpp) return 0; /* unknown format: treat as a cut-out */
+        for (uint32_t y = 0; y < h; y++) {
+            if ((uint64_t)y * pitch + (uint64_t)w * bpp > n) return 0;
+            for (uint32_t x = 0; x < w; x++) {
+                const uint8_t *t = d + (size_t)y * pitch + (size_t)x * bpp;
+                uint32_t a = fmt == D3DFMT_A4R4G4B4 ? (t[1] >> 4) * 17u : fmt == D3DFMT_A1R5G5B5 ? (t[1] >> 7) * 255u : t[bpp - 1];
+                cut += a <= RT_ALPHA_REF;
+                all++;
+            }
+        }
+    }
+    return all && cut * 1000 <= all;
+}
+
 static void tex_level(const uint32_t *p, const uint8_t *data, uint32_t n)
 {
     obj_t *o = get_obj(p[0], 3, 0);
@@ -752,6 +813,7 @@ static void tex_level(const uint32_t *p, const uint8_t *data, uint32_t n)
     fmtinfo fi;
     if (!tex_format(o->tex_fmt, &fi)) return;
     if (level >= o->img.levels) return;
+    if (g_rt_supported && !level && !face) o->tex_solid = tex_is_solid(o->tex_fmt, data, n, w, h, pitch);
     VkDeviceSize soff = 0;
     int staged = stage_alloc(n, &soff);
     buffer_t st = staged ? g_stage : make_buffer(n, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1);
@@ -812,7 +874,7 @@ static void def_shader(uint32_t id, int ps, const void *code, uint32_t n)
     char dir[1024], base[64], path[1200], cmd[4096];
     snprintf(dir, sizeof dir, "%s/out/shadercache", g_root);
     mkdir(dir, 0755);
-    snprintf(base, sizeof base, "%s_%08x_m1", ps ? "ps" : "vs", fnv(code, n)); /* _m1: generator with motion vectors */
+    snprintf(base, sizeof base, "%s_%08x_r1", ps ? "ps" : "vs", fnv(code, n)); /* _r1: generator with motion vectors, RT capture, atex */
     snprintf(path, sizeof path, "%s/%s.spv", dir, base);
     if (access(path, R_OK) != 0) {
         double t0 = now_s();
@@ -833,6 +895,7 @@ static void def_shader(uint32_t id, int ps, const void *code, uint32_t n)
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sn, .pCode = spv};
     CHECK(vkCreateShaderModule(dev, &ci, NULL, &o->mod));
     free(spv);
+    o->atex = 0xFFFF; /* unknown: assume every sampler */
     snprintf(path, sizeof path, "%s/%s.meta", dir, base);
     size_t mn;
     char *meta = read_file(path, &mn);
@@ -849,6 +912,8 @@ static void def_shader(uint32_t id, int ps, const void *code, uint32_t n)
                 o->writes_fog = a;
             } else if (sscanf(line, "ncon %d", &a) == 1) {
                 o->ncon = a;
+            } else if (sscanf(line, "atex %d", &a) == 1) {
+                o->atex = (uint32_t)a;
             }
             line = strtok(NULL, "\n");
         }
@@ -876,6 +941,7 @@ static float vp[6];
 /* ================= pipelines ================= */
 static VkDescriptorSetLayout dsl;
 static VkPipelineLayout playout;
+static buffer_t g_rt_dummy; /* binding 12 while RT is off (vertex push rt.x = -1: nothing is written) */
 static VkDescriptorPool dpool;
 static buffer_t ubo_ring;
 static VkDeviceSize ubo_off;
@@ -1085,21 +1151,23 @@ static int frame_draws, frame_skipped_ffp, frame_skipped_rt, frame_skipped_other
 
 static void init_pipeline_layout(void)
 {
-    VkDescriptorSetLayoutBinding b[12];
+    VkDescriptorSetLayoutBinding b[13];
     b[0] = (VkDescriptorSetLayoutBinding){0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT};
     b[1] = (VkDescriptorSetLayoutBinding){1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT};
     for (int i = 0; i < 8; i++)
         b[2 + i] = (VkDescriptorSetLayoutBinding){(uint32_t)(2 + i), VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT};
     b[10] = (VkDescriptorSetLayoutBinding){10, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT};
     b[11] = (VkDescriptorSetLayoutBinding){11, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT}; /* previous frame's VS constants */
-    VkDescriptorSetLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 12, .pBindings = b};
+    b[12] = (VkDescriptorSetLayoutBinding){12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT}; /* RT positions */
+    VkDescriptorSetLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 13, .pBindings = b};
     CHECK(vkCreateDescriptorSetLayout(dev, &lci, NULL, &dsl));
-    VkPushConstantRange pc[2] = {{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 80}, {VK_SHADER_STAGE_VERTEX_BIT, 80, 16}};
+    VkPushConstantRange pc[2] = {{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 80}, {VK_SHADER_STAGE_VERTEX_BIT, 80, 32}};
     VkPipelineLayoutCreateInfo pci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl,
                                       .pushConstantRangeCount = 2, .pPushConstantRanges = pc};
     CHECK(vkCreatePipelineLayout(dev, &pci, NULL, &playout));
-    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4 * 8192}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * 8192}};
-    VkDescriptorPoolCreateInfo dci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 8192, .poolSizeCount = 2, .pPoolSizes = ps};
+    VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4 * 8192}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * 8192},
+                                  {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192}};
+    VkDescriptorPoolCreateInfo dci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 8192, .poolSizeCount = 3, .pPoolSizes = ps};
     CHECK(vkCreateDescriptorPool(dev, &dci, NULL, &dpool));
     VkPhysicalDeviceProperties p;
     vkGetPhysicalDeviceProperties(phys, &p);
@@ -1107,6 +1175,7 @@ static void init_pipeline_layout(void)
     ubo_ring = make_buffer(64u << 20, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, 1);
     zero_vb = make_buffer(64, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, 1);
     memset(zero_vb.map, 0, 64);
+    g_rt_dummy = make_buffer(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
 }
 
 static void ensure_color(void);
@@ -1867,6 +1936,254 @@ static buffer_t g_rtdbg;
 static struct { uint32_t w, h; float p00, p11, p22, p32; } g_rtdbg_info;
 static int g_rtdbg_pending;
 
+/* ---- geometry capture (stage 2): scene draws write their clip-space positions into g_rt_pos from the
+   vertex shader; the host builds a triangle list per draw (indices relative to the draw's first slot).
+   Hard limits: a draw that does not fit is left out of RT, never written past a buffer. ---- */
+#define RT_MAX_VERTS (4u << 20)
+#define RT_MAX_INDICES (12u << 20)
+#define RT_MAX_GEOMS 8192u
+typedef struct { uint32_t first_slot, nverts, first_index, nindices; } rt_geom;
+static buffer_t g_rt_pos, g_rt_idx, g_rt_idx_stage;
+static rt_geom g_rt_geoms[RT_MAX_GEOMS];
+static uint32_t g_rt_ngeom, g_rt_nverts, g_rt_nidx;
+static struct { int alpha, depth_only, viewport, limit, bad; } g_rt_skip; /* this frame */
+static int g_rt_ready; /* this frame's capture is complete and visible to compute / AS builds */
+
+static void rt_buffers(void)
+{
+    if (g_rt_pos.buf) return;
+    VkBufferUsageFlags u = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                           VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    g_rt_pos = make_buffer((VkDeviceSize)RT_MAX_VERTS * 16, u, 0);
+    g_rt_idx = make_buffer((VkDeviceSize)RT_MAX_INDICES * 4, u | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0);
+    g_rt_idx_stage = make_buffer((VkDeviceSize)RT_MAX_INDICES * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1);
+}
+
+/* Can the alpha test punch holes into this draw? The game leaves the test on for nearly every model
+   (truck, buildings), whose shaders write a constant alpha or sample textures without transparent texels.
+   Only draws whose output alpha comes from a texture with transparent texels are cut-outs (leaves, fences). */
+static int rt_cutout(const obj_t *ps)
+{
+    if (!rs[15] || rs[25] == 8) return 0;
+    if ((rs[25] != 5 && rs[25] != 7) || (rs[24] & 0xFF) > RT_ALPHA_REF) return 1; /* not the usual GREATER(EQUAL) test */
+    /* blended surfaces with a depth write and a low reference (roads: 10) only trim their invisible fringe */
+    if (rs[27] && (rs[24] & 0xFF) < 64) return 0;
+    for (int s = 0; s < 8; s++) {
+        if (!(ps->atex & (1u << s)) || !cur_tex[s]) continue; /* no texture: white */
+        obj_t *t = get_obj(cur_tex[s], 3, 0);
+        if (!t || !t->has_img || t->is_rt || !t->tex_solid) return 1;
+    }
+    return 0;
+}
+
+/* Called for every draw right before it is recorded (all skip paths are behind us). Fills the vertex
+   push constants: rt[0] = first slot (-1: do not write), rt[1] = first gl_VertexIndex, rt[2] = slots. */
+static void rt_capture_draw(int32_t rt[4], uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_t count,
+                            uint32_t min_index, uint32_t num_vertices, int ffp_v, const obj_t *ib, const obj_t *ps)
+{
+    rt[0] = -1;
+    rt[1] = rt[2] = rt[3] = 0;
+    /* opaque scene geometry: back buffer before the end of the scene, depth tested and written, triangles */
+    if (!g_rt_on || g_scene_done || g_post || cur_rt != backbuffer_id || !g_pass_depth || ffp_v == 2 || !rs[7] || !rs[14] || pt < 4 || pt > 6)
+        return;
+    /* Depth only (colour mask 0): not visible geometry. The game draws six such quads per frame as a wall
+       ~1100-1500 units ahead (the "sky depth"); in the TLAS they would block every ray to the sun. */
+    if (!(rs[168] & 0xF)) { g_rt_skip.depth_only++; return; }
+    if (rt_cutout(ps)) { g_rt_skip.alpha++; return; } /* leaves, fences: stage 6 */
+    if (vp[0] != 0 || vp[1] != 0 || vp[2] != (float)bb_w || vp[3] != (float)bb_h || vp[4] != 0 || vp[5] != 1) { g_rt_skip.viewport++; return; }
+    uint32_t nelem = prim_vertices(pt, count); /* vertices / indices the draw consumes */
+    uint32_t nv = indexed ? num_vertices : nelem;
+    if (!count || !nv) return;
+    if (count > RT_MAX_INDICES / 3 || nv > RT_MAX_VERTS - g_rt_nverts || count * 3 > RT_MAX_INDICES - g_rt_nidx || g_rt_ngeom >= RT_MAX_GEOMS) {
+        g_rt_skip.limit++;
+        return;
+    }
+    uint32_t isz = 0;
+    if (indexed) {
+        isz = ib->format == 102 ? 4 : 2;
+        if (!ib->cpu || (uint64_t)(start + nelem) * isz > ib->size || ib->size > ib->cpu_cap) { g_rt_skip.bad++; return; }
+    }
+    rt_buffers();
+    uint32_t *out = (uint32_t *)g_rt_idx_stage.map + g_rt_nidx, n = 0;
+    for (uint32_t t = 0; t < count; t++) {
+        uint32_t e[3];
+        if (pt == 4) { e[0] = 3 * t; e[1] = 3 * t + 1; e[2] = 3 * t + 2; }
+        else if (pt == 5) { e[0] = t + (t & 1); e[1] = t + 1 - (t & 1); e[2] = t + 2; } /* every other one is flipped */
+        else { e[0] = 0; e[1] = t + 1; e[2] = t + 2; }
+        uint32_t v[3];
+        for (int k = 0; k < 3; k++) {
+            if (!indexed) v[k] = e[k];
+            else if (isz == 4) v[k] = ((const uint32_t *)ib->cpu)[start + e[k]] - min_index;
+            else v[k] = (uint32_t)((const uint16_t *)ib->cpu)[start + e[k]] - min_index;
+        }
+        if (v[0] >= nv || v[1] >= nv || v[2] >= nv) continue; /* index outside the declared range */
+        if (v[0] == v[1] || v[1] == v[2] || v[0] == v[2]) continue; /* degenerate (strip joints) */
+        out[n] = v[0]; out[n + 1] = v[1]; out[n + 2] = v[2];
+        n += 3;
+    }
+    if (!n) return;
+    g_rt_geoms[g_rt_ngeom++] = (rt_geom){g_rt_nverts, nv, g_rt_nidx, n};
+    rt[0] = (int32_t)g_rt_nverts;
+    rt[1] = indexed ? (int32_t)((uint32_t)base + min_index) : (int32_t)start;
+    rt[2] = (int32_t)nv;
+    g_rt_nverts += nv;
+    g_rt_nidx += n;
+}
+
+/* scene complete: upload the indices and make the vertex shaders' writes visible to compute and AS builds */
+static void rt_capture_finish(void)
+{
+    if (!g_rt_ngeom) return;
+    end_pass();
+    VkBufferCopy c = {0, 0, (VkDeviceSize)g_rt_nidx * 4};
+    vkCmdCopyBuffer(fcb, g_rt_idx_stage.buf, g_rt_idx.buf, 1, &c);
+    VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                           .srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                           .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                           .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT};
+    VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(fcb, &dep);
+    g_rt_ready = 1;
+}
+
+static void rt_log_geometry(uint32_t frame)
+{
+    static uint32_t n;
+    if (g_live && n++ % 600) return;
+    fprintf(stderr, "rt: frame %u: geometry: %u draws, %u vertices, %u triangles; left out: cut-outs (alpha test) %d, depth only (sky wall) %d, "
+                    "other viewport %d, limits %d, bad indices %d\n",
+            frame, g_rt_ngeom, g_rt_nverts, g_rt_nidx / 3, g_rt_skip.alpha, g_rt_skip.depth_only, g_rt_skip.viewport, g_rt_skip.limit,
+            g_rt_skip.bad);
+}
+
+/* ---- HTA_VK_RTDEBUG=2 (replay): compute projects the captured vertices back onto the scene ---- */
+static VkPipeline g_pts_pipe;
+static VkPipelineLayout g_pts_layout;
+static VkDescriptorSet g_pts_set;
+static buffer_t g_pts_out, g_pts_color;
+static VkImage g_pts_depth_img;
+static VkImageView g_pts_depth_view;
+static VkSampler g_pts_sampler;
+static uint32_t g_pts_w, g_pts_h;
+static int g_pts_pending;
+
+static void rt_points_init(void)
+{
+    if (g_pts_pipe) return;
+    VkDescriptorSetLayoutBinding b[4];
+    for (int i = 0; i < 4; i++)
+        b[i] = (VkDescriptorSetLayoutBinding){(uint32_t)i, i == 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                              1, VK_SHADER_STAGE_COMPUTE_BIT};
+    VkDescriptorSetLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 4, .pBindings = b};
+    VkDescriptorSetLayout l;
+    CHECK(vkCreateDescriptorSetLayout(dev, &lci, NULL, &l));
+    VkPushConstantRange pr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 28};
+    VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &l,
+                                      .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
+    CHECK(vkCreatePipelineLayout(dev, &pli, NULL, &g_pts_layout));
+    VkShaderModule m = load_spv("rt_points.spv");
+    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                                      .stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"},
+                                      .layout = g_pts_layout};
+    CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &g_pts_pipe));
+    vkDestroyShaderModule(dev, m, NULL);
+    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1}};
+    VkDescriptorPoolCreateInfo dci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = ps};
+    VkDescriptorPool pool;
+    CHECK(vkCreateDescriptorPool(dev, &dci, NULL, &pool));
+    VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &l};
+    CHECK(vkAllocateDescriptorSets(dev, &ai, &g_pts_set));
+    VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    CHECK(vkCreateSampler(dev, &sci, NULL, &g_pts_sampler));
+}
+
+static void rt_debug_points(void)
+{
+    image_t *di = main_ds ? depth_target(main_ds) : NULL;
+    if (!di || !color.img || !g_rt_ready || di->w < bb_w || di->h < bb_h) return;
+    rt_points_init();
+    end_pass();
+    VkDeviceSize n = ((VkDeviceSize)bb_w * bb_h + 8) * 4;
+    if (g_pts_out.size < n) { /* replay only: nothing in flight uses them */
+        free_buffer(&g_pts_out);
+        free_buffer(&g_pts_color);
+        g_pts_out = make_buffer(n, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1);
+        g_pts_color = make_buffer((VkDeviceSize)bb_w * bb_h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1);
+    }
+    memset(g_pts_out.map, 0, n);
+    if (g_pts_depth_img != di->img) {
+        if (g_pts_depth_view) dead_push(VK_NULL_HANDLE, g_pts_depth_view, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = di->img, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                    .format = di->fmt, .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+        CHECK(vkCreateImageView(dev, &vi, NULL, &g_pts_depth_view));
+        g_pts_depth_img = di->img;
+    }
+    /* the scene colour as it is now (no HUD yet), to draw the points over */
+    to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy cc = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {bb_w, bb_h, 1}};
+    vkCmdCopyImageToBuffer(fcb, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_pts_color.buf, 1, &cc);
+    to_layout(fcb, di, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    VkDescriptorBufferInfo bi[3] = {{g_rt_pos.buf, 0, VK_WHOLE_SIZE}, {g_rt_idx.buf, 0, VK_WHOLE_SIZE}, {g_pts_out.buf, 0, n}};
+    VkDescriptorImageInfo ii = {g_pts_sampler, g_pts_depth_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w[4];
+    for (int i = 0; i < 4; i++)
+        w[i] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_pts_set, .dstBinding = (uint32_t)i, .descriptorCount = 1,
+                                      .descriptorType = i == 3 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                      .pBufferInfo = i < 3 ? &bi[i] : NULL, .pImageInfo = i == 3 ? &ii : NULL};
+    vkUpdateDescriptorSets(dev, 4, w, 0, NULL);
+    vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pts_pipe);
+    vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pts_layout, 0, 1, &g_pts_set, 0, NULL);
+    for (uint32_t i = 0; i < g_rt_ngeom; i++) {
+        const rt_geom *g = &g_rt_geoms[i];
+        struct { uint32_t first_slot, first_idx, n_idx, w, h; float p22, p32; } pc = {g->first_slot, g->first_index, g->nindices, bb_w, bb_h,
+                                                                                    g_cam_proj[10], g_cam_proj[14]};
+        vkCmdPushConstants(fcb, g_pts_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+        vkCmdDispatch(fcb, (g->nindices / 3 + 63) / 64, 1, 1); /* one invocation per triangle */
+    }
+    VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                           .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                           .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                           .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT, .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
+    VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(fcb, &dep);
+    g_pts_w = bb_w;
+    g_pts_h = bb_h;
+    g_pts_pending = 1;
+}
+
+/* rtpts_<frame>.ppm: the scene darkened, points of the captured triangles painted over it: green on the
+   surface (should follow the visible geometry), faint red where only hidden points land, magenta in front
+   of the depth buffer (wrong position, or a silhouette). */
+static void rt_points_write(uint32_t frame)
+{
+    if (!g_pts_pending) return;
+    g_pts_pending = 0;
+    uint32_t w = g_pts_w, h = g_pts_h;
+    const uint32_t *n = g_pts_out.map, *mark = n + 8;
+    uint8_t *px = malloc((size_t)w * h * 4);
+    const uint8_t *src = g_pts_color.map;
+    for (size_t k = 0; k < (size_t)w * h * 4; k++) px[k] = src[k] / 2;
+    static const uint8_t col[4][3] = {{0, 0, 0}, {40, 40, 200}, {255, 0, 255}, {0, 255, 0}}; /* BGR */
+    for (size_t k = 0; k < (size_t)w * h; k++) {
+        uint32_t m = mark[k];
+        if (!m || m > 3) continue;
+        if (m == 1)
+            for (int c = 0; c < 3; c++) px[k * 4 + c] = (uint8_t)((px[k * 4 + c] * 3 + col[1][c]) / 4);
+        else
+            memcpy(px + k * 4, col[m], 3);
+    }
+    char path[1024];
+    snprintf(path, sizeof path, "%s/rtpts_%06u.ppm", g_outdir, frame);
+    write_ppm(path, px, w, h);
+    free(px);
+    uint32_t on_screen = n[2] + n[3] + n[4];
+    fprintf(stderr, "rt: frame %u: reprojected triangle points: %u behind the camera, %u off screen, %u on screen: %.1f%% on the surface, "
+                    "%.1f%% hidden, %.2f%% in front of the depth -> %s\n",
+            frame, n[0], n[1], on_screen, on_screen ? 100.0 * n[4] / on_screen : 0, on_screen ? 100.0 * n[2] / on_screen : 0,
+            on_screen ? 100.0 * n[3] / on_screen : 0, path);
+}
+
 static void rt_begin_frame(void)
 {
     static int env = -1; /* HTA_VK_RT=1|2: RT on a replayed stream; live uses the setting */
@@ -1880,6 +2197,10 @@ static void rt_begin_frame(void)
     g_rt_vp_draws = g_rt_vp_col = g_rt_vp_row = 0;
     g_rt_vp_err = 0;
     g_rt_vp_best = 1e30f;
+    g_rt_ngeom = g_rt_nverts = g_rt_nidx = 0;
+    memset(&g_rt_skip, 0, sizeof g_rt_skip);
+    g_rt_ready = 0;
+    if (g_rt_on) rt_buffers();
 }
 
 /* A depth-tested shader draw of the scene. Terrain and other world-space meshes have c0..c3 = View*P
@@ -2040,7 +2361,10 @@ static void scene_end(void)
     if (g_rt_on && g_scene_depth_draws > 0) {
         if (g_cam_proj[11] == 1.0f && g_cam_proj[0] != 0 && g_cam_proj[5] != 0) { /* perspective camera */
             rt_log(g_last_frame);
+            rt_log_geometry(g_last_frame);
+            rt_capture_finish();
             if (rt_debug() == 1 && !g_live) rt_debug_depth();
+            if (rt_debug() == 2 && !g_live) rt_debug_points();
         }
     }
     dlss_point();
@@ -2328,6 +2652,7 @@ static void end_frame(uint32_t frame)
     submit_wait(fcb);
     vkFreeCommandBuffers(dev, cpool, 1, &fcb);
     rt_debug_write(frame);
+    rt_points_write(frame);
     if (getenv("HTA_VK_DUMPRT")) {
         for (int i = 0; i < nobjs; i++) {
             obj_t *o = &objs[i];
@@ -2412,7 +2737,8 @@ static int prim_vertices(uint32_t pt, uint32_t n)
     return 0;
 }
 
-static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_t count)
+/* min_index / num_vertices: the indexed draw's vertex range (ST_DRAW_INDEXED), 0 for non-indexed */
+static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_t count, uint32_t min_index, uint32_t num_vertices)
 {
     if (!fcb) return;
     static int maxdraw = -2;
@@ -2549,8 +2875,12 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
                                    .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &cbi};
     VkWriteDescriptorSet w11 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 11, .descriptorCount = 1,
                                 .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &pvbi};
+    VkDescriptorBufferInfo rtbi = {g_rt_on ? g_rt_pos.buf : g_rt_dummy.buf, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w12 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 12, .descriptorCount = 1,
+                                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &rtbi};
     vkUpdateDescriptorSets(dev, 11, w, 0, NULL);
     vkUpdateDescriptorSets(dev, 1, &w11, 0, NULL);
+    vkUpdateDescriptorSets(dev, 1, &w12, 0, NULL);
     vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, 1, &set, 0, NULL);
 
     /* push constants: alpha test + fog */
@@ -2638,6 +2968,7 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     vkCmdSetBlendConstants(fcb, bc);
 
     uint32_t nverts = prim_vertices(pt, count);
+    int32_t rtpc[4];
     if (indexed) {
         obj_t *ib = get_obj(cur_ib, 2, 0);
         if (ib) ib->used_seq = g_frame_seq;
@@ -2645,8 +2976,12 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
         uint32_t isz = ib->format == 102 ? 4 : 2;
         if ((uint64_t)(start + nverts) * isz > ib->size) { frame_skipped_other++; return; }
         vkCmdBindIndexBuffer(fcb, ib->buf.buf, 0, ib->format == 102 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+        rt_capture_draw(rtpc, pt, 1, base, start, count, min_index, num_vertices, ffp_v, ib, ps);
+        vkCmdPushConstants(fcb, playout, VK_SHADER_STAGE_VERTEX_BIT, 96, sizeof rtpc, rtpc);
         vkCmdDrawIndexed(fcb, nverts, 1, start, base, 0);
     } else {
+        rt_capture_draw(rtpc, pt, 0, base, start, count, 0, 0, ffp_v, NULL, ps);
+        vkCmdPushConstants(fcb, playout, VK_SHADER_STAGE_VERTEX_BIT, 96, sizeof rtpc, rtpc);
         vkCmdDraw(fcb, nverts, 1, start, 0);
     }
     frame_draws++;
@@ -2800,8 +3135,8 @@ static void process_record_(uint32_t op, uint32_t len, const uint8_t *pb)
         case ST_SET_STREAM: if (p[0] < 16) { stream_vb[p[0]] = p[1]; stream_off[p[0]] = p[2]; stream_stride[p[0]] = p[3]; } break;
         case ST_SET_INDICES: cur_ib = p[0]; break;
         case ST_SET_TEXTURE: if (p[0] < 16) cur_tex[p[0]] = p[1]; break;
-        case ST_DRAW: draw(p[0], 0, 0, p[1], p[2]); break;
-        case ST_DRAW_INDEXED: draw(p[0], 1, (int32_t)p[1], p[4], p[5]); break;
+        case ST_DRAW: draw(p[0], 0, 0, p[1], p[2], 0, 0); break;
+        case ST_DRAW_INDEXED: draw(p[0], 1, (int32_t)p[1], p[4], p[5], p[2], p[3]); break;
         case ST_DEF_VS: def_shader(p[0], 0, pb + 4, len - 4); break;
         case ST_DEF_PS: def_shader(p[0], 1, pb + 4, len - 4); break;
         case ST_DEF_DECL: {
@@ -3317,6 +3652,7 @@ int main(int argc, char **argv)
         ffp_ps.id = 0xFFFF0003u;
         ffp_ps.kind = 5;
         ffp_ps.mod = mods[1];
+        ffp_ps.atex = 1; /* fixed function: alpha may come from stage 0 */
     }
     g_white = solid_image(0xFFFFFFFF, 0);
     g_black = solid_image(0xFF000000, 0);

@@ -20,7 +20,7 @@ hta_vk: hta_vk.c fsr_con.c stream.h ring.h $(DLSS_OBJ) $(DLSS_SO)
 clean:
 	rm -f hta_vk
 
-SPV = ../../out/ffp.vert.spv ../../out/ffp.frag.spv ../../out/flat.spv ../../out/fsr_easu.spv ../../out/fsr_rcas.spv ../../out/dlss_mv.spv
+SPV = ../../out/ffp.vert.spv ../../out/ffp.frag.spv ../../out/flat.spv ../../out/fsr_easu.spv ../../out/fsr_rcas.spv ../../out/dlss_mv.spv ../../out/rt_points.spv
 shaders: $(SPV)
 ../../out/%.spv: %
 	glslc --target-env=vulkan1.3 -o $@ $<
@@ -32,4 +32,6 @@ shaders: $(SPV)
 ../../out/fsr_rcas.spv: fsr_rcas.comp
 	glslc --target-env=vulkan1.3 -I$(FSR) -o $@ $<
 ../../out/dlss_mv.spv: dlss_mv.comp
+	glslc --target-env=vulkan1.3 -o $@ $<
+../../out/rt_points.spv: rt_points.comp
 	glslc --target-env=vulkan1.3 -o $@ $<
