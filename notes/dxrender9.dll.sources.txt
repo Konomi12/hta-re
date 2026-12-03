@@ -1,0 +1,6 @@
+e:\builders\exmachina\tmpbuilddir4396\truxx\dxrender9\device.cpp
+e:\builders\exmachina\tmpbuilddir4396\truxx\dxrender9\query.cpp
+e:\builders\exmachina\tmpbuilddir4396\truxx\dxrender9\shaders\shaders.cpp
+e:\builders\exmachina\tmpbuilddir4396\truxx\include\core/ref_ptr.h
+e:\builders\exmachina\tmpbuilddir4396\truxx\include\core/scoped_ptr.h
+e:\builders\exmachina\tmpbuilddir4396\truxx\include\core\stringm3d.h

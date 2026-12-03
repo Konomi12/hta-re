@@ -1,0 +1,3 @@
+e:\builders\exmachina\tmpbuilddir4396\truxx\include\core/ref_ptr.h
+e:\builders\exmachina\tmpbuilddir4396\truxx\include\core/scoped_ptr.h
+e:\builders\exmachina\tmpbuilddir4396\truxx\sound\cm3dsoundmanager.cpp

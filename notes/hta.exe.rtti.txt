@@ -1,0 +1,6 @@
+bad_cast
+exception
+length_error@std
+logic_error@std
+out_of_range@std
+type_info

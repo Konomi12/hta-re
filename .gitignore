@@ -1,0 +1,16 @@
+# Original game files are never committed
+game/
+*.gam
+*.dds
+*.exe
+*.dll
+out/
+.venv/
+__pycache__/
+traces/
+ext/
+ghidra/proj/
+decomp/
+prefix/
+run_proton.log
+ghidra/log_*.txt
