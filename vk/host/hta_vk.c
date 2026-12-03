@@ -54,6 +54,7 @@ int hta_dlss_eval(VkCommandBuffer, VkImage, VkImageView, VkFormat, VkImage, VkIm
                   VkImage, VkImageView, VkFormat, float, float, int, float);
 static int g_dlss_exts_ok;
 static int g_dlss_on, g_post;
+static int g_scene_depth_draws; /* depth-tested draws into the back buffer this frame (before DLSS) */
 static float g_jx, g_jy;
 static void dlss_point(void);
 static void dlss_begin_frame(void);
@@ -1133,7 +1134,7 @@ static void stretch(const uint32_t *p)
 {
     if (!fcb) return;
     if (getenv("HTA_VK_MAXDRAW") && frame_draws + frame_skipped_other >= atoi(getenv("HTA_VK_MAXDRAW"))) return;
-    if (p[0] == backbuffer_id && g_dlss_on && !g_post) dlss_point(); /* the scene is done: upscale now */
+    /* (the game copies the back buffer mid-scene for water refraction: not a DLSS point) */
     if (dlss_trace()) fprintf(stderr, "post stretch: %08x -> %08x rects %u/%u\n", p[0], p[1], p[2], p[7]);
     VkImageView v1, v2;
     image_t *src = color_target(p[0], &v1), *dst = color_target(p[1], &v2);
@@ -1449,6 +1450,7 @@ static float halton(uint32_t i, uint32_t b)
 static void dlss_begin_frame(void)
 {
     g_post = 0;
+    g_scene_depth_draws = 0;
     g_dlss_on = 0;
     if (!g_live || g_set.upscaler != 2 || !hta_dlss_available() || !g_swap_w || !bb_w) return;
     float sx = (float)g_swap_w / bb_w, sy = (float)g_swap_h / bb_h, sc = sx < sy ? sx : sy;
@@ -1927,6 +1929,10 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     }
     if (!cur_ps) ps = &ffp_ps;
     if (!vs || !ps) { frame_skipped_ffp++; return; }
+    if (g_dlss_on && !g_post && cur_rt == backbuffer_id) {
+        if (ffp_v == 2 && g_scene_depth_draws > 0) dlss_point(); /* HUD/UI starts: the 3D scene is complete */
+        else if (rs[7]) g_scene_depth_draws++;
+    }
     if (!vs->mod || !ps->mod || !decl) { frame_skipped_other++; return; }
     /* sampled render targets must leave attachment layout before the pass starts */
     for (int s = 0; s < 8; s++) {
