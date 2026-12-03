@@ -11,6 +11,10 @@ layout(set = 0, binding = 0, std140) uniform VSConst { vec4 c[46]; } vc;
 layout(push_constant) uniform VK { layout(offset = 80) vec4 hp; } vk;
 layout(set = 0, binding = 10, std140) uniform VSClip { vec4 plane[6]; ivec4 mask; } vclip;
 out float gl_ClipDistance[6];
+layout(set = 0, binding = 11, std140) uniform VSPrev { vec4 c[4]; } vcp; /* previous frame's WVP columns (motion vectors) */
+layout(location = 11) out vec4 out_mvc;
+layout(location = 12) out vec4 out_mvp;
+layout(location = 13) flat out vec2 out_mvs;
 layout(location = 0) in vec4 in_pos;
 layout(location = 1) in vec4 in_col;
 layout(location = 2) in vec4 in_tc;
@@ -32,6 +36,9 @@ void main() {
         for (int i = 0; i < 6; i++)
             gl_ClipDistance[i] = ((vclip.mask.x >> i) & 1) != 0 && vc.c[4].x < 0.5 ? dot(vclip.plane[i], vec4(wpc, 1.0)) : 1.0;
     }
+    out_mvc = gl_Position;
+    out_mvp = vk.hp.z != 0.0 ? vec4(dot(p, vcp.c[0]), dot(p, vcp.c[1]), dot(p, vcp.c[2]), dot(p, vcp.c[3])) : vec4(0.0);
+    out_mvs = vk.hp.zw;
     gl_Position.xy += vk.hp.xy * gl_Position.w;
     bool has_col = vc.c[4].y > 0.5;
     vec4 vcol = has_col ? in_col : vec4(1.0);

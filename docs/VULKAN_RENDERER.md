@@ -123,6 +123,27 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
 - Kursor gry to sprzętowy kursor D3D9 (`SetCursorProperties`) — na razie w oknie Vulkana
   widać kursor systemowy.
 
+### Wektory ruchu dla DLSS (3.12.2026)
+
+- Każdy vertex shader (tłumaczony i `ffp.vert`) liczy pozycję dwa razy: ze stałymi bieżącej
+  klatki i ze stałymi **tego samego draw calla z poprzedniej klatki** (binding 11). Fragment
+  zapisuje różnicę w pikselach do drugiego załącznika `g_mv` (RG16F).
+- Draw call rozpoznawany jest po kluczu (shader, VB/IB, offset, zakres); powtórzenia w jednej
+  klatce (kilka kopii tej samej siatki) rozróżnia kolejność.
+- Brak dopasowania lub piksele bez geometrii (wartość 60000 w `g_mv`) → ruch kamery
+  rekonstruowany z głębi (`dlss_mv.comp`). Półprzezroczyste rysowanie bez zapisu głębi
+  nie nadpisuje ruchu za sobą.
+- **Post-processing gry po DLSS**: gra kopiuje cały back buffer (`StretchRect`) do tekstury
+  w rozdzielczości renderowania i rysuje ją z powrotem na pełnym ekranie — to wyrzucało detal
+  z DLSS (obraz jak z bilinearnego powiększenia). Taka tekstura dostaje kopię w rozdzielczości
+  wyjściowej (`obj_t.hi`), której używają rysowania w tej klatce.
+- Po DLSS idzie RCAS (z FSR 1) z ostrością z menu F1 — DLSS 3+ sam nie wyostrza.
+- Testy DLSS na nagraniu (RTX): `HTA_VK_DLSSTEST=<skala>` + `HTA_VK_DLSSQ=<jakość>`,
+  `HTA_VK_REPEAT=n` (powtórz ostatnią klatkę), `HTA_VK_MVCAM=1` (tylko kamera),
+  `HTA_DLSS_SHARP=0..10`, `HTA_VK_MVDUMP=1`; wynik w `dlss_<klatka>.ppm`.
+- Test bez DLSS: `HTA_VK_MVTEST=1` (z ruchem obiektów) / `=2` (tylko kamera) zapisuje
+  `mv_<klatka>.ppm` (128 = brak ruchu, 8 poziomów na piksel; czerwony x, zielony y).
+
 Diagnostyka hosta: `HTA_VK_FLAT=1` (geometria jednolitym kolorem), `HTA_VK_NOCULL=1`.
 
 ## Narzędzia

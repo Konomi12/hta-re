@@ -1,14 +1,18 @@
 #version 450
-// Camera motion vectors for DLSS from the scene depth: MV = previous pixel position - current one
-// (render-resolution pixels). D3D conventions: row-vector matrices, depth 0..1, NDC y up.
+// Motion vectors for DLSS: MV = previous pixel position - current one (render-resolution pixels).
+// The scene draws already stored per-object motion (current vs previous frame's transforms) into MV;
+// texels still holding the clear sentinel (>= 30000: sky, draws with no previous-frame match) get
+// camera motion reconstructed from the scene depth. D3D conventions: row-vector matrices, depth 0..1, NDC y up.
 layout(set = 0, binding = 0) uniform sampler2D Depth;
-layout(set = 0, binding = 1, rg16f) uniform writeonly image2D MV;
+layout(set = 0, binding = 1, rg16f) uniform image2D MV;
 layout(push_constant) uniform PC { mat4 inv_vp; mat4 prev_vp; } pc;
 layout(local_size_x = 8, local_size_y = 8) in;
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     ivec2 sz = imageSize(MV);
     if (p.x >= sz.x || p.y >= sz.y) return;
+    vec2 obj = imageLoad(MV, p).xy;
+    if (obj.x < 30000.0) return; /* per-object motion stored by the draw */
     float z = texelFetch(Depth, p, 0).r;
     vec2 uv = (vec2(p) + 0.5) / vec2(sz);
     vec4 ndc = vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, z, 1.0);

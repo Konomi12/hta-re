@@ -8,8 +8,10 @@ on Linux without touching the game logic:
   D3D9 image within ~1/255 per pixel, ~240+ FPS on an RTX 5080.
 - **FSR 1 upscaling** (AMD FidelityFX, MIT) and **DLSS / DLAA** (NVIDIA, when built with the SDK) with
   render-scale presets, **F1 settings menu** (upscaler, quality, sharpness, VSync, fullscreen, FPS limit).
-  DLSS gets sub-pixel camera jitter and depth-reprojected motion vectors; post-processing and the whole
-  HUD are drawn after DLSS at output resolution.
+  DLSS gets sub-pixel camera jitter and per-object motion vectors (every vertex shader also runs with the
+  previous frame's constants of the same draw; camera reprojection from depth fills the rest), RCAS
+  sharpening, and the game's own full-screen post-processing reads an output-resolution copy;
+  post-processing and the whole HUD are drawn after DLSS at output resolution.
 - **Input from the Vulkan window** (keyboard, mouse, F10 mouse capture for the camera) with the **game's own
   cursor**, and **gamepad support** (SDL3): RT/LT throttle/brake, left stick steering, right stick aim/camera
   (and the menu cursor), RB/LB weapons (RB clicks in menus), A all weapons, X hand brake, Y camera, B/Start

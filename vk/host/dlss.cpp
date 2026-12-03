@@ -105,8 +105,9 @@ int hta_dlss_eval(VkCommandBuffer cb, VkImage color, VkImageView color_v, VkForm
     ep.InRenderSubrectDimensions.Width = g_rw;
     ep.InRenderSubrectDimensions.Height = g_rh;
     ep.InReset = reset;
-    ep.InMVScaleX = 1.0f;
-    ep.InMVScaleY = 1.0f;
+    static float mvs = getenv("HTA_DLSS_MVSCALE") ? (float)atof(getenv("HTA_DLSS_MVSCALE")) : 1.0f; /* test: 0 / -1 */
+    ep.InMVScaleX = mvs;
+    ep.InMVScaleY = mvs;
     NVSDK_NGX_Result r = NGX_VULKAN_EVALUATE_DLSS_EXT(cb, g_feature, g_params, &ep);
     if (NVSDK_NGX_FAILED(r)) { static int once; if (!once++) fprintf(stderr, "dlss: evaluate failed (0x%x)\n", (unsigned)r); return 0; }
     return 1;

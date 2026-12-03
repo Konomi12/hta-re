@@ -426,7 +426,10 @@ class Translator:
             n = 256 if self.uses_addr else max(self.max_const + 1, 1)
             self.ncon = n
             L.append(f"layout(set = 0, binding = 0, std140) uniform VSConst {{ vec4 c[{n}]; }} vc;")
-            L.append(f"vec4 C(int i) {{ return vc.c[clamp(i, 0, {n - 1})]; }}")
+            # the previous frame's constants of this draw (motion vectors for DLSS)
+            L.append(f"layout(set = 0, binding = 11, std140) uniform VSPrev {{ vec4 c[{n}]; }} vcp;")
+            L.append("bool g_prev = false;")
+            L.append(f"vec4 C(int i) {{ return g_prev ? vcp.c[clamp(i, 0, {n - 1})] : vc.c[clamp(i, 0, {n - 1})]; }}")
         for n, vals in sorted(self.defs.items()):
             L.append(f"const vec4 def_c{n} = vec4({', '.join(repr(float(v)) for v in vals)});")
         L += ["float rcp_(float x) { return x == 0.0 ? 3.0e38 : 1.0 / x; }",
@@ -446,6 +449,7 @@ class Translator:
             L.append("layout(location = 10) in vec4 in_fog;")
             L.append("layout(push_constant) uniform PK { int alphaFunc; float alphaRef; int fogOn; float pad; vec4 fogColor; } pk;")
             L.append("layout(location = 0) out vec4 out_frag;")
+            L += MV_FRAG_DECL
         else:
             for reg, (u, idx) in sorted(self.inputs.items()):
                 L.append(f"layout(location = {reg}) in vec4 in_v{reg};")
@@ -463,7 +467,14 @@ class Translator:
             # D3D9 user clip planes (D3DRS_CLIPPLANEENABLE); with shaders they are in clip space
             L.append("layout(set = 0, binding = 10, std140) uniform VSClip { vec4 plane[6]; ivec4 mask; } vclip;")
             L.append("out float gl_ClipDistance[6];")
-        L.append("void main() {")
+            L += MV_VERT_DECL
+            L.append("vec4 out_pos = vec4(0.0);")
+            if "out_psize" in self.outputs:
+                L.append("vec4 out_psize = vec4(1.0);")
+            # the shader body runs twice when motion vectors are wanted: previous-frame constants first
+            L.append("void vs_body() {")
+        else:
+            L.append("void main() {")
         if not self.is_ps:
             L.append("    out_fog = vec4(1.0);")
         for t in sorted(self.temps):
@@ -474,10 +485,7 @@ class Translator:
         if self.uses_addr and not self.is_ps:
             L.append("    ivec4 a0 = ivec4(0);")
         if not self.is_ps:
-            if "out_pos" in self.outputs:
-                L.append("    vec4 out_pos = vec4(0.0);")
-            if "out_psize" in self.outputs:
-                L.append("    vec4 out_psize = vec4(1.0);")
+            L.append("    out_pos = vec4(0.0);")
         else:
             for o in sorted(self.outputs):
                 if o.startswith("out_c"):
@@ -492,7 +500,14 @@ class Translator:
                      " case 5: if (!(a > ar)) discard; break; case 6: if (!(a != ar)) discard; break;"
                      " case 7: if (!(a >= ar)) discard; break; default: break; }")
             L.append("    out_frag = col;")
+            L.append(MV_FRAG_STORE)
         else:
+            L.append("}")
+            L.append("void main() {")
+            L.append("    vec4 pp = vec4(0.0);")
+            L.append("    if (vk.hp.z != 0.0) { g_prev = true; vs_body(); pp = out_pos; g_prev = false; }")
+            L.append("    vs_body();")
+            L.append(MV_VERT_STORE)
             # D3D9 saturates the colour outputs (oD0/oD1) of vs_1_x/2_x before interpolation
             for o in sorted(self.outputs):
                 if o.startswith("out_d"):
@@ -517,6 +532,17 @@ class Translator:
             "outputs": sorted(self.outputs),
         }
         return "\n".join(L) + "\n", meta
+
+
+# Motion vectors (DLSS): clip positions with the current and the previous frame's constants;
+# hp.zw = pixels per NDC unit (0 = unknown previous position: the host fills in camera motion)
+MV_VERT_DECL = ["layout(location = 11) out vec4 out_mvc;", "layout(location = 12) out vec4 out_mvp;",
+                "layout(location = 13) flat out vec2 out_mvs;"]
+MV_VERT_STORE = "    out_mvc = out_pos; out_mvp = pp; out_mvs = vk.hp.zw;"
+MV_FRAG_DECL = ["layout(location = 11) in vec4 in_mvc;", "layout(location = 12) in vec4 in_mvp;",
+                "layout(location = 13) flat in vec2 in_mvs;", "layout(location = 1) out vec4 out_mv;"]
+MV_FRAG_STORE = ("    out_mv = in_mvs.x == 0.0 ? vec4(60000.0) : "
+                 "vec4((in_mvp.xy / in_mvp.w - in_mvc.xy / in_mvc.w) * in_mvs, 0.0, 0.0);")
 
 
 def convert(path, out_dir):

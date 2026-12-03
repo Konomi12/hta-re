@@ -7,6 +7,10 @@ layout(location = 2) in vec4 in_t0;
 layout(push_constant) uniform PK { int alphaFunc; float alphaRef; int fogOn; float pad; vec4 fogColor;
                                    int cop, ca1, ca2, aop, aa1, aa2, hasTex, pad2; vec4 tfactor; } pk;
 layout(location = 0) out vec4 o;
+layout(location = 11) in vec4 in_mvc;
+layout(location = 12) in vec4 in_mvp;
+layout(location = 13) flat in vec2 in_mvs;
+layout(location = 1) out vec4 out_mv;   /* DLSS motion vector (only stored when the pass has the MV attachment) */
 vec4 arg(int a, vec4 tex) {
     int sel = a & 15; vec4 v;
     if (sel == 2) v = tex; else if (sel == 0 || sel == 1) v = in_v0; else if (sel == 3) v = pk.tfactor; else v = vec4(1.0);
@@ -31,4 +35,5 @@ void main() {
         case 4: if (!(col.a <= ar)) discard; break; case 5: if (!(col.a > ar)) discard; break; case 6: if (!(col.a != ar)) discard; break;
         case 7: if (!(col.a >= ar)) discard; break; default: break; }
     o = col;
+    out_mv = in_mvs.x == 0.0 ? vec4(60000.0) : vec4((in_mvp.xy / in_mvp.w - in_mvc.xy / in_mvc.w) * in_mvs, 0.0, 0.0);
 }
