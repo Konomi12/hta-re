@@ -117,7 +117,10 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
 - Wejście z okna Vulkana idzie do gry kolejką w nagłówku pierścienia (`ring_input`):
   klawisze → kody DirectInput (wstrzykiwane do kolejki `input_di8`), kursor → `WM_MOUSEMOVE`
   w pikselach gry (z uwzględnieniem czarnych pasów), przyciski/ruch/kółko → akumulatory myszy
-  DirectInput. **F10** przechwytuje mysz do kamery / zwalnia ją do menu.
+  DirectInput. Mysz jest **przechwytywana automatycznie** (tryb względny, zablokowana w oknie),
+  gdy gra ukrywa kursor Windows (`ShowCursor` z user32, przechwycony przez htamod i wysłany
+  rekordem `ST_MOUSE_MODE`) — jazda, przerywniki; w menu/dialogach, przy otwartym F1 i bez
+  fokusu okna jest zwykłym kursorem. **F10** ręcznie zwalnia / przechwytuje do następnej zmiany.
 - Test bez człowieka: `HTA_VK_INPUT_SCRIPT="klatka:typ:a:b,..."` — tą drogą automat przeszedł
   z menu do misji r1m1.
 - Kursor gry to sprzętowy kursor D3D9 (`SetCursorProperties`) — na razie w oknie Vulkana

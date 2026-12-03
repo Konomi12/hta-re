@@ -12,7 +12,7 @@ on Linux without touching the game logic:
   previous frame's constants of the same draw; camera reprojection from depth fills the rest), RCAS
   sharpening, and the game's own full-screen post-processing reads an output-resolution copy;
   post-processing and the whole HUD are drawn after DLSS at output resolution.
-- **Input from the Vulkan window** (keyboard, mouse, F10 mouse capture for the camera) with the **game's own
+- **Input from the Vulkan window** (keyboard, mouse captured automatically while driving and released in menus, F10 to override) with the **game's own
   cursor**, and **gamepad support** (SDL3): RT/LT throttle/brake, left stick steering, right stick aim/camera
   (and the menu cursor), RB/LB weapons (RB clicks in menus), A all weapons, X hand brake, Y camera, B/Start
   Esc, Back book, D-pad map/inventory/quests/pick up, L3 horn, R3 reload, Guide = settings menu.
@@ -27,7 +27,7 @@ Requirements: Vulkan driver, `umu-run` (umu-launcher), `python3` with `pefile`, 
 
 ```bash
 tools/install_game.sh "/path/to/Hard Truck Apocalypse"   # makes a modded copy in ./game (original untouched)
-tools/play_vulkan.sh                                      # game + Vulkan window; F1 = settings, F10 = mouse capture
+tools/play_vulkan.sh                                      # game + Vulkan window; F1 = settings, F10 = release/capture the mouse
 ```
 Set `PROTONPATH` (or put it in `local.env`) to choose the Proton build; default is the latest GE-Proton.
 

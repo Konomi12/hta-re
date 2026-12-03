@@ -30,6 +30,10 @@
 /* live mode (window) */
 static int g_live;
 static SDL_Window *g_window;
+static int g_menu_open;         /* F1 settings menu */
+static void mouse_update(void); /* mouse capture follows the game's cursor */
+static int g_win_show = -1; /* user32 ShowCursor state of the game (-1 unknown): 0 while driving, 1 in menus */
+static int g_mouse_override; /* 0 follow the game, 1 force released, 2 force captured */
 typedef struct {
     int upscaler;   /* 0 off (bilinear), 1 FSR 1, 2 DLSS */
     int quality;    /* render scale: 0 native, 1 quality 67%, 2 balanced 58%, 3 performance 50%, 4 ultra perf 33% */
@@ -64,6 +68,8 @@ static void dlss_begin_frame(void);
 static int dlss_trace(void);
 static void set_game_cursor(const uint32_t *hdr, const uint8_t *px);
 static void show_game_cursor(int show);
+static void game_mouse_mode(int clip, int show, int capture);
+static uint32_t g_last_frame; /* last frame number seen in the stream */
 /* after the DLSS point the back buffer is g_final: game viewports (render pixels) are scaled */
 static float post_sx(void);
 static float post_sy(void);
@@ -246,7 +252,7 @@ static void init_vulkan(void)
     const char *const *iext = NULL;
     if (g_live) {
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) die("SDL_Init: %s", SDL_GetError());
-        g_window = SDL_CreateWindow("Hard Truck Apocalypse (Vulkan) - F10: mysz do kamery", 1600, 900, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+        g_window = SDL_CreateWindow("Hard Truck Apocalypse (Vulkan) - F1: ustawienia, F10: zwolnij/przechwyc mysz", 1600, 900, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
         if (!g_window) die("SDL_CreateWindow: %s", SDL_GetError());
         iext = SDL_Vulkan_GetInstanceExtensions(&next);
     }
@@ -1797,7 +1803,7 @@ static float post_sx(void) { return (g_post && cur_rt == backbuffer_id && bb_w) 
 static float post_sy(void) { return (g_post && cur_rt == backbuffer_id && bb_h) ? (float)g_final.h / bb_h : 1.0f; }
 
 /* ======================= F1 menu overlay ======================= */
-static int g_menu_open, g_menu_sel, g_menu_dirty = 1;
+static int g_menu_sel, g_menu_dirty = 1;
 static SDL_Surface *g_menu_surf;
 static SDL_Renderer *g_menu_ren;
 static image_t g_menu_img;
@@ -1987,6 +1993,7 @@ static void end_frame(uint32_t frame)
             next = (next > t ? next : t) + period;
         }
         if (g_ring_hdr) __atomic_store_n(&g_ring_hdr->host_frame, frame, __ATOMIC_RELEASE);
+        mouse_update(); /* menu closed by a menu item / pad, focus changes */
         /* test hook: HTA_VK_INPUT_SCRIPT="frame:type:a:b,..." injects input like the window would */
         static char *script;
         static int script_init;
@@ -2509,6 +2516,7 @@ static void process_record_(uint32_t op, uint32_t len, const uint8_t *pb)
     {
         switch (op) {
         case ST_FRAME:
+            g_last_frame = p[0];
             if (fcb) end_frame(p[0] - 1);
             begin_frame();
             break;
@@ -2558,6 +2566,7 @@ static void process_record_(uint32_t op, uint32_t len, const uint8_t *pb)
         case ST_DESTROY: if (!getenv("HTA_VK_NODESTROY")) destroy_obj(p[0], p[1]); break;
         case ST_CURSOR: if (g_live && len >= 16) set_game_cursor(p, pb + 16); break;
         case ST_CURSOR_SHOW: if (g_live) show_game_cursor((int)p[0]); break;
+        case ST_MOUSE_MODE: if (g_live && len >= 12) game_mouse_mode((int32_t)p[0], (int32_t)p[1], (int32_t)p[2]); break;
         case ST_CLIPPLANE: if (p[0] < 6) memcpy(clip_planes[p[0]], &p[1], 16); break;
         case ST_VB_UPDATE: update_buffer(get_obj(p[0], 1, 0), p[1], p[2], pb + 12, len - 12, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT); break;
         case ST_IB_UPDATE: update_buffer(get_obj(p[0], 2, 0), p[1], p[2], pb + 12, len - 12, VK_BUFFER_USAGE_INDEX_BUFFER_BIT); break;
@@ -2784,11 +2793,36 @@ static void set_game_cursor(const uint32_t *hdr, const uint8_t *px)
     if (g_game_cursor) SDL_DestroyCursor(g_game_cursor);
     g_game_cursor = c;
 }
+/* Mouse capture follows the game: while it hides the Windows cursor (user32 ShowCursor, seen by htamod -
+   driving, cutscenes) the mouse is captured in relative mode - locked to the window, unlimited camera
+   movement; while the game shows it (menus, dialogs), while the F1 menu is open or the window has no focus,
+   it is a normal pointer. F10 overrides until the game's cursor state changes again. */
+static void mouse_update(void)
+{
+    if (!g_window) return;
+    int focus = (SDL_GetWindowFlags(g_window) & SDL_WINDOW_INPUT_FOCUS) != 0;
+    int game_wants = g_win_show >= 0 ? g_win_show == 0 : !g_game_cursor_show;
+    int want = g_mouse_override == 2 ? 1 : g_mouse_override == 1 ? 0 : game_wants;
+    if (!focus || g_menu_open) want = 0;
+    if (want == g_rel_mouse) return;
+    g_rel_mouse = want;
+    SDL_SetWindowRelativeMouseMode(g_window, want);
+    if (!want) { if (g_game_cursor_show) SDL_ShowCursor(); else SDL_HideCursor(); }
+    fprintf(stderr, "live: mouse %s\n", want ? "captured" : "released");
+}
+static void game_mouse_mode(int clip, int show, int capture)
+{
+    fprintf(stderr, "live: game mouse mode clip %d show %d capture %d (frame %u)\n", clip, show, capture, g_last_frame);
+    if (show != g_win_show) g_mouse_override = 0; /* menu opened / gameplay resumed: follow the game again */
+    g_win_show = show;
+    mouse_update();
+}
 static void show_game_cursor(int show)
 {
+    if (show != g_game_cursor_show) fprintf(stderr, "live: game cursor %s (frame %u)\n", show ? "shown" : "hidden", g_last_frame);
     g_game_cursor_show = show;
-    if (g_rel_mouse) return;
-    if (show) SDL_ShowCursor(); else SDL_HideCursor();
+    if (!g_rel_mouse) { if (show) SDL_ShowCursor(); else SDL_HideCursor(); }
+    mouse_update();
 }
 
 /* window coordinates -> game back-buffer pixels (same letterboxing as present_frame) */
@@ -2819,6 +2853,7 @@ static int handle_event(const SDL_Event *ev)
             g_menu_open = !g_menu_open;
             g_menu_dirty = 1;
             if (g_menu_open) release_all_keys();
+            mouse_update();
             return 1;
         }
         if (g_menu_open) { /* the menu owns the keyboard while open */
@@ -2834,11 +2869,9 @@ static int handle_event(const SDL_Event *ev)
             return 1;
         }
         if (down && ev->key.scancode == SDL_SCANCODE_F10 && !ev->key.repeat) {
-            /* F10: capture the mouse for the camera / release it for menus */
-            g_rel_mouse = !g_rel_mouse;
-            SDL_SetWindowRelativeMouseMode(g_window, g_rel_mouse);
-            if (!g_rel_mouse) show_game_cursor(g_game_cursor_show);
-            fprintf(stderr, "live: mouse %s\n", g_rel_mouse ? "captured (F10 releases)" : "released");
+            /* F10: release / capture by hand (until the game shows or hides its cursor again) */
+            g_mouse_override = g_rel_mouse ? 1 : 2;
+            mouse_update();
             return 1;
         }
         if (ev->key.repeat) return 1;
@@ -2865,7 +2898,8 @@ static int handle_event(const SDL_Event *ev)
         return 1;
     }
     case SDL_EVENT_MOUSE_WHEEL: in_push(IN_WHEEL, (uint32_t)(int)(ev->wheel.y * 120), 0); return 1;
-    case SDL_EVENT_WINDOW_FOCUS_LOST: release_all_keys(); return 1;
+    case SDL_EVENT_WINDOW_FOCUS_LOST: release_all_keys(); mouse_update(); return 1;
+    case SDL_EVENT_WINDOW_FOCUS_GAINED: mouse_update(); return 1;
     case SDL_EVENT_GAMEPAD_ADDED:
         if (!g_pad) { g_pad = SDL_OpenGamepad(ev->gdevice.which); if (g_pad) fprintf(stderr, "live: gamepad %s\n", SDL_GetGamepadName(g_pad)); }
         return 1;

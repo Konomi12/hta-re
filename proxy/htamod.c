@@ -221,6 +221,53 @@ static BOOL WINAPI hk_FindClose(HANDLE h)
     return TRUE;
 }
 
+/* ---- mouse mode: the game confines / hides the pointer while driving ----
+ * user32 calls are watched (logged on change) and the state is handed to the Vulkan stream
+ * (dxrender9.dll export hta_stream_mouse_mode) so the Vulkan window can capture the mouse. */
+typedef int(WINAPI *ShowCursor_t)(BOOL);
+typedef BOOL(WINAPI *ClipCursor_t)(const RECT *);
+typedef HWND(WINAPI *SetCapture_t)(HWND);
+typedef BOOL(WINAPI *ReleaseCapture_t)(void);
+static ShowCursor_t real_ShowCursor;
+static ClipCursor_t real_ClipCursor;
+static SetCapture_t real_SetCapture;
+static ReleaseCapture_t real_ReleaseCapture;
+static int g_clip = -1, g_show = -1, g_capt = -1;
+static void mouse_state_changed(void)
+{
+    typedef void(__cdecl * mm_fn)(int clip, int show, int capture);
+    static mm_fn fn;
+    if (!fn) { HMODULE h = GetModuleHandleA("dxrender9.dll"); if (h) fn = (mm_fn)GetProcAddress(h, "hta_stream_mouse_mode"); }
+    logf_("mouse: clip %d show %d capture %d (t=%lu)\n", g_clip, g_show, g_capt, GetTickCount());
+    if (fn) fn(g_clip, g_show, g_capt);
+}
+static int WINAPI hk_ShowCursor(BOOL b)
+{
+    int r = real_ShowCursor(b);
+    int sh = r >= 0;
+    if (sh != g_show) { g_show = sh; mouse_state_changed(); }
+    return r;
+}
+static BOOL WINAPI hk_ClipCursor(const RECT *rc)
+{
+    BOOL r = real_ClipCursor(rc);
+    int c = rc != NULL;
+    if (c != g_clip) { g_clip = c; mouse_state_changed(); }
+    return r;
+}
+static HWND WINAPI hk_SetCapture(HWND w)
+{
+    HWND r = real_SetCapture(w);
+    if (g_capt != 1) { g_capt = 1; mouse_state_changed(); }
+    return r;
+}
+static BOOL WINAPI hk_ReleaseCapture(void)
+{
+    BOOL r = real_ReleaseCapture();
+    if (g_capt != 0) { g_capt = 0; mouse_state_changed(); }
+    return r;
+}
+
 /* ---- IAT patching ---- */
 static void patch_module(HMODULE mod);
 
@@ -246,6 +293,8 @@ static struct {
     {"CreateFileA", hk_CreateFileA},       {"GetFileAttributesA", hk_GetFileAttributesA},
     {"FindFirstFileA", hk_FindFirstFileA}, {"FindNextFileA", hk_FindNextFileA},
     {"FindClose", hk_FindClose},           {"CreateFileW", hk_CreateFileW},           {"LoadLibraryA", hk_LoadLibraryA},
+    {"ShowCursor", hk_ShowCursor},         {"ClipCursor", hk_ClipCursor},             {"SetCapture", hk_SetCapture},
+    {"ReleaseCapture", hk_ReleaseCapture},
 };
 
 static void patch_module(HMODULE mod)
@@ -258,7 +307,7 @@ static void patch_module(HMODULE mod)
     IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
     if (!dir.VirtualAddress) return;
     for (IMAGE_IMPORT_DESCRIPTOR *d = (void *)(base + dir.VirtualAddress); d->Name; d++) {
-        if (_stricmp((char *)base + d->Name, "kernel32.dll") != 0) continue;
+        if (_stricmp((char *)base + d->Name, "kernel32.dll") != 0 && _stricmp((char *)base + d->Name, "user32.dll") != 0) continue;
         if (!d->OriginalFirstThunk) continue;
         IMAGE_THUNK_DATA *ilt = (void *)(base + d->OriginalFirstThunk);
         IMAGE_THUNK_DATA *iat = (void *)(base + d->FirstThunk);
@@ -378,6 +427,12 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
     real_FindClose = (FindClose_t)GetProcAddress(k32, "FindClose");
     real_LoadLibraryA = (LoadLibraryA_t)GetProcAddress(k32, "LoadLibraryA");
     real_CreateFileW = (CreateFileW_t)GetProcAddress(k32, "CreateFileW");
+    HMODULE u32 = GetModuleHandleA("user32.dll"); /* hta.exe imports it: normally already loaded */
+    if (!u32) u32 = LoadLibraryA("user32.dll");
+    real_ShowCursor = (ShowCursor_t)GetProcAddress(u32, "ShowCursor");
+    real_ClipCursor = (ClipCursor_t)GetProcAddress(u32, "ClipCursor");
+    real_SetCapture = (SetCapture_t)GetProcAddress(u32, "SetCapture");
+    real_ReleaseCapture = (ReleaseCapture_t)GetProcAddress(u32, "ReleaseCapture");
     g_trace = GetEnvironmentVariableA("HTAMOD_TRACE", NULL, 0) > 0;
 
     g_cwd_len = GetCurrentDirectoryA(sizeof g_cwd - 1, g_cwd);

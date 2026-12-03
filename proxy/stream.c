@@ -1139,11 +1139,23 @@ static HRESULT WINAPI w_LightEnable(IDirect3DDevice9 *d, DWORD i, BOOL e)
 static uint32_t *g_cur_px;
 static uint32_t g_cur_hdr[4]; /* hx, hy, w, h */
 static int g_cur_show = 1;
+static int32_t g_mouse_mode[3] = {-1, -1, -1}; /* user32 clip / show / capture, from htamod */
+static int g_scs_ready;
 static void send_cursor(void)
 {
     if (g_cur_px) rec(ST_CURSOR, g_cur_hdr, sizeof g_cur_hdr, g_cur_px, g_cur_hdr[2] * g_cur_hdr[3] * 4);
     uint32_t sh = (uint32_t)g_cur_show;
     rec(ST_CURSOR_SHOW, &sh, 4, NULL, 0);
+    rec(ST_MOUSE_MODE, g_mouse_mode, sizeof g_mouse_mode, NULL, 0);
+}
+/* htamod: the game changed ClipCursor / ShowCursor / SetCapture state (any thread) */
+__declspec(dllexport) void __cdecl hta_stream_mouse_mode(int clip, int show, int capture)
+{
+    g_mouse_mode[0] = clip; g_mouse_mode[1] = show; g_mouse_mode[2] = capture;
+    if (!g_scs_ready) return;
+    LOCK();
+    if (ACTIVE) rec(ST_MOUSE_MODE, g_mouse_mode, sizeof g_mouse_mode, NULL, 0);
+    UNLOCK();
 }
 static HRESULT WINAPI w_SetCursorProperties(IDirect3DDevice9 *d, UINT hx, UINT hy, IDirect3DSurface9 *bmp)
 {
@@ -1202,6 +1214,7 @@ void stream_install(void **vtbl, IDirect3DDevice9 *dev)
     char v[64];
     if (!GetEnvironmentVariableA("HTA_STREAM", v, sizeof v)) return;
     InitializeCriticalSection(&g_scs);
+    g_scs_ready = 1;
     g_dev = dev;
     if (GetEnvironmentVariableA("HTA_STREAM_DEBUG", NULL, 0)) g_dbg = fopen("stream_debug.log", "w");
     if (!strcmp(v, "live")) {

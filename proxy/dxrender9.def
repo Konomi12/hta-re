@@ -1,3 +1,4 @@
 LIBRARY dxrender9
 EXPORTS
     createIRenderer
+    hta_stream_mouse_mode
