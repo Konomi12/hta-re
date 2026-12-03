@@ -42,6 +42,7 @@ typedef struct {
     int fullscreen;
     int fps_limit;  /* 0 none, else frames per second */
     int pad_sens;   /* gamepad right stick speed 1..10 */
+    int rt;         /* ray tracing 0 off, 1 shadows, 2 shadows + AO (menu / hta_vk.cfg: RT_PLAN stage 5) */
 } hta_settings;
 static hta_settings g_set = {1, 0, 2, 0, 0, 0, 5};
 static const float k_scale[5] = {1.0f, 0.667f, 0.58f, 0.5f, 0.333f};
@@ -59,7 +60,18 @@ int hta_dlss_eval(VkCommandBuffer, VkImage, VkImageView, VkFormat, VkImage, VkIm
 static int g_dlss_exts_ok;
 static int g_dlss_on, g_post;
 static uint32_t g_dlss_index; /* counts DLSS frames (jitter phase, per-frame validity) */
-static int g_scene_depth_draws; /* depth-tested draws into the back buffer this frame (before DLSS) */
+static int g_scene_depth_draws; /* depth-tested draws into the back buffer this frame (before scene_end) */
+static int g_scene_done;        /* scene_end() already ran this frame */
+/* ray tracing (docs/RT_PLAN.md) */
+static int g_rt_supported;      /* ray query + acceleration structures are enabled on the device */
+static uint32_t g_rt_scratch_align;
+static int g_rt_on;             /* RT mode of this frame (0 off) */
+static void scene_end(void);
+static void rt_begin_frame(void);
+static void rt_observe_draw(void);
+static void rt_debug_write(uint32_t frame);
+/* HTA_VK_RTDEBUG (replay): 1 = view-space depth reconstructed from the depth buffer */
+static int rt_debug(void) { static int t = -1; if (t < 0) t = getenv("HTA_VK_RTDEBUG") ? atoi(getenv("HTA_VK_RTDEBUG")) : 0; return t; }
 static int g_mv_on;    /* this frame records per-object motion vectors into g_mv (DLSS, or HTA_VK_MVTEST) */
 static int g_pass_mv;  /* the active pass has g_mv as colour attachment 1 */
 static float g_jx, g_jy;
@@ -353,12 +365,54 @@ static void init_vulkan(void)
             g_dlss_exts_ok = 1;
         }
     }
-    VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .bufferDeviceAddress = g_dlss_exts_ok ? VK_TRUE : VK_FALSE};
+    /* ray query for the RT passes (docs/RT_PLAN.md): optional, only when the device has all of it */
+    VkPhysicalDeviceRayQueryFeaturesKHR frq = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR fas = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, .pNext = &frq};
+    {
+        static const char *const rtx[3] = {VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, VK_KHR_RAY_QUERY_EXTENSION_NAME,
+                                           VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME};
+        uint32_t na = 0;
+        vkEnumerateDeviceExtensionProperties(phys, NULL, &na, NULL);
+        VkExtensionProperties *av = calloc(na, sizeof *av);
+        vkEnumerateDeviceExtensionProperties(phys, NULL, &na, av);
+        int have = 0;
+        for (int i = 0; i < 3; i++)
+            for (uint32_t k = 0; k < na; k++)
+                if (!strcmp(av[k].extensionName, rtx[i])) { have++; break; }
+        free(av);
+        if (have == 3) {
+            VkPhysicalDeviceVulkan12Features s12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &fas};
+            VkPhysicalDeviceFeatures2 s2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &s12};
+            vkGetPhysicalDeviceFeatures2(phys, &s2);
+            g_rt_supported = fas.accelerationStructure && frq.rayQuery && s12.bufferDeviceAddress;
+        }
+        if (g_rt_supported)
+            for (int i = 0; i < 3 && n_dext < 64; i++) {
+                int dup = 0;
+                for (uint32_t k = 0; k < n_dext; k++) if (!strcmp(dext[k], rtx[i])) dup = 1;
+                if (!dup) dext[n_dext++] = rtx[i];
+            }
+    }
+    /* enable exactly what is used (the query above filled in every supported feature) */
+    frq = (VkPhysicalDeviceRayQueryFeaturesKHR){VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, .rayQuery = VK_TRUE};
+    fas = (VkPhysicalDeviceAccelerationStructureFeaturesKHR){VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, .pNext = &frq,
+                                                             .accelerationStructure = VK_TRUE};
+    VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+                                            .bufferDeviceAddress = (g_dlss_exts_ok || g_rt_supported) ? VK_TRUE : VK_FALSE,
+                                            .pNext = g_rt_supported ? &fas : NULL};
     f13.pNext = &f12;
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
                               .enabledExtensionCount = n_dext, .ppEnabledExtensionNames = dext};
     CHECK(vkCreateDevice(phys, &dci, NULL, &dev));
     vkGetDeviceQueue(dev, qfam, 0, &queue);
+    if (g_rt_supported) {
+        VkPhysicalDeviceAccelerationStructurePropertiesKHR asp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &asp};
+        vkGetPhysicalDeviceProperties2(phys, &p2);
+        g_rt_scratch_align = asp.minAccelerationStructureScratchOffsetAlignment;
+        fprintf(stderr, "hta-vk: ray query available (scratch alignment %u)\n", g_rt_scratch_align);
+    } else
+        fprintf(stderr, "hta-vk: ray query not available\n");
     VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = qfam};
     CHECK(vkCreateCommandPool(dev, &pci, NULL, &cpool));
     if (g_dlss_exts_ok) {
@@ -1108,7 +1162,8 @@ static image_t *depth_target(uint32_t id)
         VkComponentMapping id0 = SWZ_ID;
         /* D3D's D24S8 -> depth + 8-bit stencil (the target contour is masked with stencil) */
         sf->own = make_image(VK_FORMAT_D32_SFLOAT_S8_UINT, sf->sf_w, sf->sf_h, 1, 0,
-                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, /* sampled: motion vectors */
+                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | /* sampled: motion vectors */
+                                 (rt_debug() ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
                              VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, id0);
     }
     return &sf->own;
@@ -1211,6 +1266,7 @@ static void begin_frame(void)
     pool_frame_done();
     dead_flush();
     dlss_begin_frame();
+    rt_begin_frame();
     CHECK(vkResetDescriptorPool(dev, dpool, 0));
     frame_draws = frame_skipped_ffp = frame_skipped_rt = frame_skipped_other = 0;
 }
@@ -1713,8 +1769,7 @@ static image_t *depth_target(uint32_t id);
 static void end_pass(void);
 static int g_dlss_ran;
 
-/* The scene is complete (post-processing is about to read the back buffer): run DLSS now and
-   continue the frame at output resolution. Also called at the end of a frame without post-processing. */
+/* DLSS step of scene_end(): upscale the finished scene and continue the frame at output resolution. */
 static buffer_t g_mvdump;  /* HTA_VK_MVTEST: copy of the motion vectors of this frame */
 static void dlss_point(void)
 {
@@ -1797,6 +1852,198 @@ static void dlss_point(void)
     if (!ok) { g_dlss_on = 0; return; }
     g_post = 1;
     g_dlss_ran = 1;
+}
+
+/* ======================= ray tracing (docs/RT_PLAN.md) ======================= */
+/* Stage 1: no rays yet. Checks and logs the camera matrices and the sun the later passes use. */
+#define RT_SUNS 16
+static struct { float dir[3]; int votes; } g_rt_sunv[RT_SUNS]; /* this frame: light 0 of world-space draws */
+static int g_rt_nsun;
+static int g_rt_vp_draws, g_rt_vp_col, g_rt_vp_row; /* shader draws seen / c0..c3 == View*P (as columns / rows) */
+static float g_rt_vp_err, g_rt_vp_best;             /* max |difference| of matching draws / smallest relative one */
+static float g_rt_sun[3];                           /* sun: direction the light travels, world space */
+static int g_rt_sun_valid;
+static buffer_t g_rtdbg;
+static struct { uint32_t w, h; float p00, p11, p22, p32; } g_rtdbg_info;
+static int g_rtdbg_pending;
+
+static void rt_begin_frame(void)
+{
+    static int env = -1; /* HTA_VK_RT=1|2: RT on a replayed stream; live uses the setting */
+    if (env < 0) env = getenv("HTA_VK_RT") ? atoi(getenv("HTA_VK_RT")) : 0;
+    int mode = g_live ? g_set.rt : env;
+    static int warned;
+    if (mode && !g_rt_supported && !warned) { fprintf(stderr, "rt: requested, but the device has no ray query - off\n"); warned = 1; }
+    g_rt_on = g_rt_supported ? mode : 0;
+    g_scene_done = 0;
+    g_rt_nsun = 0;
+    g_rt_vp_draws = g_rt_vp_col = g_rt_vp_row = 0;
+    g_rt_vp_err = 0;
+    g_rt_vp_best = 1e30f;
+}
+
+/* A depth-tested shader draw of the scene. Terrain and other world-space meshes have c0..c3 = View*P
+   (world = identity): compare, and take the sun from light 0 of those draws. The game re-sets light 0
+   per object with the direction in object space, so "the last SetLight" is not the sun. */
+static void rt_observe_draw(void)
+{
+    float vp[16], ec = 0, er = 0, m = 1;
+    mat4_mul(g_cam_view, g_cam_proj, vp);
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) {
+            float a = fabsf(vsc[c][r] - vp[r * 4 + c]), b = fabsf(vsc[r][c] - vp[r * 4 + c]);
+            if (a > ec) ec = a;
+            if (b > er) er = b;
+            if (fabsf(vp[r * 4 + c]) > m) m = fabsf(vp[r * 4 + c]);
+        }
+    float d = ec < er ? ec : er;
+    g_rt_vp_draws++;
+    if (d / m < g_rt_vp_best) g_rt_vp_best = d / m;
+    if (!(d / m < 1e-5f)) return;
+    if (ec <= er) g_rt_vp_col++;
+    else g_rt_vp_row++;
+    if (d > g_rt_vp_err) g_rt_vp_err = d;
+    const float *l = lights9[0].dir, *df = lights9[0].diffuse;
+    float len = sqrtf(l[0] * l[0] + l[1] * l[1] + l[2] * l[2]);
+    if (!light_on[0] || lights9[0].type != 3 || !(df[0] + df[1] + df[2] > 0.01f) || !(fabsf(len - 1.0f) < 0.05f)) return;
+    int k = 0;
+    while (k < g_rt_nsun && fabsf(g_rt_sunv[k].dir[0] - l[0]) + fabsf(g_rt_sunv[k].dir[1] - l[1]) + fabsf(g_rt_sunv[k].dir[2] - l[2]) > 0.003f) k++;
+    if (k == g_rt_nsun) {
+        if (k == RT_SUNS) return;
+        memcpy(g_rt_sunv[k].dir, l, sizeof g_rt_sunv[k].dir);
+        g_rt_sunv[k].votes = 0;
+        g_rt_nsun++;
+    }
+    g_rt_sunv[k].votes++;
+}
+
+/* direction (world) -> view space: row vector times the rotation of View, normalized */
+static void rt_dir_view(const float *w, float *v)
+{
+    for (int c = 0; c < 3; c++) v[c] = w[0] * g_cam_view[c] + w[1] * g_cam_view[4 + c] + w[2] * g_cam_view[8 + c];
+    float len = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (len > 0) for (int c = 0; c < 3; c++) v[c] /= len;
+}
+
+static void rt_log(uint32_t frame)
+{
+    const float *P = g_cam_proj, *V = g_cam_view;
+    int best = -1, total = 0;
+    for (int k = 0; k < g_rt_nsun; k++) {
+        total += g_rt_sunv[k].votes;
+        if (best < 0 || g_rt_sunv[k].votes > g_rt_sunv[best].votes) best = k;
+    }
+    if (best >= 0) { memcpy(g_rt_sun, g_rt_sunv[best].dir, sizeof g_rt_sun); g_rt_sun_valid = 1; } /* else keep the last one */
+    static uint32_t n;
+    if (g_live && n++ % 600) return;
+    fprintf(stderr, "rt: frame %u: P00 %.6f P11 %.6f P20 %g P21 %g P22 %.8f P32 %.8f P23 %g (near %.3f, far %.0f)\n", frame, P[0], P[5], P[8], P[9],
+            P[10], P[14], P[11], -P[14] / P[10], P[10] != 1 ? -P[14] / (P[10] - 1) : INFINITY);
+    fprintf(stderr, "rt: frame %u: View [%.5f %.5f %.5f %g] [%.5f %.5f %.5f %g] [%.5f %.5f %.5f %g] [%.3f %.3f %.3f %g]\n", frame, V[0], V[1], V[2], V[3],
+            V[4], V[5], V[6], V[7], V[8], V[9], V[10], V[11], V[12], V[13], V[14], V[15]);
+    fprintf(stderr, "rt: frame %u: VP of world-space draws vs View*P: %d of %d shader draws match (%d columns, %d rows), max abs diff %g; best relative diff %g\n",
+            frame, g_rt_vp_col + g_rt_vp_row, g_rt_vp_draws, g_rt_vp_col, g_rt_vp_row, g_rt_vp_err, g_rt_vp_draws ? g_rt_vp_best : 0.0f);
+    if (g_rt_vp_draws && !(g_rt_vp_col + g_rt_vp_row))
+        fprintf(stderr, "rt: frame %u: WARNING no draw matches View*P - View/Proj are not the shader camera\n", frame);
+    if (!g_rt_sun_valid) { fprintf(stderr, "rt: frame %u: no sun seen yet\n", frame); return; }
+    float v[3], up[3], wup[3] = {0, 1, 0};
+    rt_dir_view(g_rt_sun, v);
+    rt_dir_view(wup, up);
+    fprintf(stderr, "rt: frame %u: sun world (%.4f %.4f %.4f) [%d of %d votes; lights9[0].dir now (%.4f %.4f %.4f)] -> view (%.4f %.4f %.4f), "
+                    "toward the sun in view (%.4f %.4f %.4f), world up in view (%.4f %.4f %.4f)\n",
+            frame, g_rt_sun[0], g_rt_sun[1], g_rt_sun[2], best >= 0 ? g_rt_sunv[best].votes : 0, total, lights9[0].dir[0], lights9[0].dir[1],
+            lights9[0].dir[2], v[0], v[1], v[2], -v[0], -v[1], -v[2], up[0], up[1], up[2]);
+}
+
+/* HTA_VK_RTDEBUG=1: copy the scene depth now, rt_debug_write() turns it into view space after the submit */
+static void rt_debug_depth(void)
+{
+    image_t *di = main_ds ? depth_target(main_ds) : NULL;
+    if (!di) return;
+    end_pass();
+    VkDeviceSize n = (VkDeviceSize)di->w * di->h * 4;
+    if (g_rtdbg.size < n) { /* replay only: every frame is submitted and waited for, so nothing uses it */
+        free_buffer(&g_rtdbg);
+        g_rtdbg = make_buffer(n, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1);
+    }
+    to_layout(fcb, di, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    VkBufferImageCopy c = {.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, .imageExtent = {di->w, di->h, 1}};
+    vkCmdCopyImageToBuffer(fcb, di->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_rtdbg.buf, 1, &c);
+    VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                           .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
+                           .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
+    VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(fcb, &dep);
+    g_rtdbg_info.w = di->w;
+    g_rtdbg_info.h = di->h;
+    g_rtdbg_info.p00 = g_cam_proj[0];
+    g_rtdbg_info.p11 = g_cam_proj[5];
+    g_rtdbg_info.p22 = g_cam_proj[10];
+    g_rtdbg_info.p32 = g_cam_proj[14];
+    g_rtdbg_pending = 1;
+}
+
+/* rtdbg_<frame>.ppm: view-space z, log scale from near (black) to far (white), no geometry = dark blue.
+   rtdbg_<frame>.pfm: the same z_view as floats (0 = no geometry), for numeric checks. */
+static void rt_debug_write(uint32_t frame)
+{
+    if (!g_rtdbg_pending) return;
+    g_rtdbg_pending = 0;
+    uint32_t w = g_rtdbg_info.w, h = g_rtdbg_info.h;
+    float p22 = g_rtdbg_info.p22, p32 = g_rtdbg_info.p32;
+    float znear = -p32 / p22, zfar = p22 > 1 ? -p32 / (p22 - 1) : 1e5f;
+    const float *depth = g_rtdbg.map;
+    uint8_t *px = malloc((size_t)w * h * 4);
+    float *z = malloc((size_t)w * h * 4);
+    float zmin = 1e30f, zmax = 0;
+    size_t geo = 0;
+    for (size_t k = 0; k < (size_t)w * h; k++) {
+        float d = depth[k];
+        /* D3D left-handed perspective: z_ndc = P22 + P32 / z_view */
+        float zv = d < 1.0f ? p32 / (d - p22) : 0;
+        z[k] = zv;
+        uint8_t *o = px + k * 4;
+        o[3] = 255;
+        if (zv <= 0) { o[0] = 96; o[1] = o[2] = 0; continue; }
+        geo++;
+        if (zv < zmin) zmin = zv;
+        if (zv > zmax) zmax = zv;
+        float t = logf(zv / znear) / logf(zfar / znear);
+        o[0] = o[1] = o[2] = (uint8_t)(255.0f * (t < 0 ? 0 : t > 1 ? 1 : t));
+    }
+    char path[1024];
+    snprintf(path, sizeof path, "%s/rtdbg_%06u.ppm", g_outdir, frame);
+    write_ppm(path, px, w, h);
+    snprintf(path, sizeof path, "%s/rtdbg_%06u.pfm", g_outdir, frame);
+    FILE *f = fopen(path, "wb");
+    if (f) { /* PFM stores rows bottom-up, negative scale = little endian */
+        fprintf(f, "Pf\n%u %u\n-1.0\n", w, h);
+        for (uint32_t y = 0; y < h; y++) fwrite(z + (size_t)(h - 1 - y) * w, 4, w, f);
+        fclose(f);
+    }
+    /* view position of the centre-bottom pixel: x = ndc_x z / P00, y = ndc_y z / P11. The host draws
+       half a pixel right/down of D3D, so pixel (i, j) corresponds to the D3D screen position (i, j). */
+    uint32_t cx = w / 2, cy = h * 3 / 4;
+    float cz = z[(size_t)cy * w + cx];
+    float vx = (2.0f * cx / w - 1.0f) * cz / g_rtdbg_info.p00, vy = (1.0f - 2.0f * cy / h) * cz / g_rtdbg_info.p11;
+    fprintf(stderr, "rt: frame %u: depth -> view space: %.1f%% geometry, z_view %.2f .. %.1f; pixel (%u,%u) at view (%.2f %.2f %.2f) -> %s\n", frame,
+            100.0 * geo / ((double)w * h), geo ? zmin : 0, zmax, cx, cy, vx, vy, cz, path);
+    free(px);
+    free(z);
+}
+
+/* The 3D scene is complete: the HUD is about to be drawn or post-processing is about to read the back
+   buffer. RT first (render resolution), then DLSS. Also called at the end of a frame without either. */
+static void scene_end(void)
+{
+    if (g_scene_done || g_post || (!g_mv_on && !g_rt_on)) return;
+    g_scene_done = 1;
+    if (g_rt_on && g_scene_depth_draws > 0) {
+        if (g_cam_proj[11] == 1.0f && g_cam_proj[0] != 0 && g_cam_proj[5] != 0) { /* perspective camera */
+            rt_log(g_last_frame);
+            if (rt_debug() == 1 && !g_live) rt_debug_depth();
+        }
+    }
+    dlss_point();
 }
 
 static int dlss_trace(void) { static int on = -1; if (on < 0) on = getenv("HTA_DLSS_TRACE") != NULL; return on && g_post && (!g_live || (g_dlss_index % 4000) == 0); }
@@ -1974,7 +2221,7 @@ static void end_frame(uint32_t frame)
     if (g_live) {
         end_pass();
         ensure_color();
-        if (g_mv_on && !g_post) dlss_point(); /* frame without post-processing (menus) */
+        scene_end(); /* frame without post-processing (menus) */
         end_pass();
         to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         if (g_post) to_layout(fcb, &g_final, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -2063,7 +2310,7 @@ static void end_frame(uint32_t frame)
     }
     end_pass();
     ensure_color();
-    if (g_mv_on && !g_post) dlss_point(); /* HTA_VK_MVTEST */
+    scene_end(); /* HTA_VK_MVTEST / HTA_VK_RT on a frame without a HUD */
     int mvdump = g_mvdump.buf && g_mv_cleared;
     end_pass();
     to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -2080,6 +2327,7 @@ static void end_frame(uint32_t frame)
     CHECK(vkEndCommandBuffer(fcb));
     submit_wait(fcb);
     vkFreeCommandBuffers(dev, cpool, 1, &fcb);
+    rt_debug_write(frame);
     if (getenv("HTA_VK_DUMPRT")) {
         for (int i = 0; i < nobjs; i++) {
             obj_t *o = &objs[i];
@@ -2191,9 +2439,12 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     }
     if (!cur_ps) ps = &ffp_ps;
     if (!vs || !ps) { frame_skipped_ffp++; return; }
-    if (g_mv_on && !g_post && cur_rt == backbuffer_id) {
-        if (ffp_v == 2 && g_scene_depth_draws > 0) dlss_point(); /* HUD/UI starts: the 3D scene is complete */
-        else if (rs[7]) g_scene_depth_draws++;
+    if ((g_mv_on || g_rt_on) && !g_scene_done && !g_post && cur_rt == backbuffer_id) {
+        if (ffp_v == 2 && g_scene_depth_draws > 0) scene_end(); /* HUD/UI starts: the 3D scene is complete */
+        else if (rs[7]) {
+            g_scene_depth_draws++;
+            if (g_rt_on && !ffp_v) rt_observe_draw();
+        }
     }
     if (!vs->mod || !ps->mod || !decl) { frame_skipped_other++; return; }
     /* sampled render targets must leave attachment layout before the pass starts */

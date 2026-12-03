@@ -244,4 +244,39 @@ poniżej (wartości, które okazały się inne niż w planie) i obrazy kontrolne
 
 ## Ustalenia
 
-(uzupełniać w trakcie: macierz View — zgodna / liczona z VP terenu; jednostki świata; czasy na RTX)
+### Etap 1 (3.12.2026)
+
+Nagrania: `game/hta_stream.bin` (klatki 16000–16002) i `out/pan_stream` (150 klatek);
+replay lavapipe + walidacja, potem RTX 5080.
+
+**Projekcja — inaczej niż w sekcji 1: far jest skończone.** `P22 = 1.00003123`,
+`P32 = -1.00003123`, `P23 = 1`, `P20 = P21 = 0`, viewport głębi 0..1 → near = 1, far ≈ 32019.
+Z głębi: **`z_view = P32 / (z_ndc - P22)`** (z macierzy klatki, nie na sztywno). Wzór
+`1 / (1 - z_ndc)` myli się o 0,3 % przy z=100, 3 % przy z=1000 i 18 % przy z=5000.
+`x = ndc_x * z / P00`, `y = ndc_y * z / P11`. Host rysuje pół piksela w prawo/dół, więc piksel
+`(i, j)` odpowiada `ndc = (2i/W - 1, 1 - 2j/H)` (bez `+0.5`); z DLSS trzeba jeszcze odjąć jitter.
+
+**View — zgodna, bez obejścia przez `VP_shader * P⁻¹`.** Rysowania w przestrzeni świata mają
+`c0..c3` równe `View * P` z `SetTransform` z różnicą **0** (bit w bit; 654–662 z 876–884 rysowań
+vs na jeździe, 558–559 z 913–914 na przelocie; reszta ma własną macierz świata). Jedne shadery
+trzymają w `c0..c3` kolumny macierzy, inne wiersze. Kontrola z geometrią: bliskie wierzchołki
+terenu rzutowane przez `View * P` trafiają w głębię co do setnych jednostki (np. 11,46/11,46;
+22,65/22,66; 27,09/27,13).
+
+**Słońce — `lights9[0].dir` „na koniec sceny” to nie jest słońce.** Gra ustawia światło 0
+osobno dla wielu obiektów (kierunek w przestrzeni obiektu, czasem nieznormalizowany, a poza
+back bufferem z zerowym diffuse). Host bierze kierunek, który wygrywa głosowanie wśród rysowań
+w przestrzeni świata (światło włączone, kierunkowe, diffuse > 0, długość ≈ 1):
+świat `(-0.5000, -0.7071, -0.5000)` (kierunek **biegu** światła) w obu nagraniach, we wszystkich
+klatkach. Do słońca: `-dir`. W widoku, klatka 16001: `dir = (0.4373, -0.6649, 0.6056)`,
+do słońca `(-0.4373, 0.6649, -0.6056)`, góra świata `(0, 0.9974, -0.0726)`.
+
+**Niebo zapisuje głębię** (ważne dla etapów 2–4). Na badanych klatkach nie ma ani jednego piksela
+z głębią 1,0 (jedyny `Clear` Z=1 na początku klatki): tło nieba to powierzchnia pionowa
+w świecie, prostopadła do kierunku patrzenia, `z_view` ≈ 1400–1450. Założenie „niebo = głębia 1”
+(etap 4) nie zadziała, a ta geometria w BLAS zasłaniałaby słońce — w etapie 2 trzeba ją
+rozpoznać i wykluczyć (rysowanie jeszcze niezidentyfikowane).
+
+**RTX 5080:** `minAccelerationStructureScratchOffsetAlignment` = 128 (lavapipe: 8).
+
+Jednostki świata i czasy na RTX: do ustalenia w etapach 3–4.

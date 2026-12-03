@@ -157,6 +157,18 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
   ponowne `DEF_TEX` nie robi `vkDeviceWaitIdle`.
 - W logu hosta `hitch: ...` opisuje każdą klatkę > 50 ms (shadery, pipeline'y, najdroższe rekordy).
 
+### Ray tracing — fundamenty (etap 1 z `docs/RT_PLAN.md`)
+
+- `init_vulkan()` włącza `VK_KHR_acceleration_structure`, `VK_KHR_ray_query`,
+  `VK_KHR_deferred_host_operations` i `bufferDeviceAddress`, gdy urządzenie ma komplet
+  (`g_rt_supported`).
+- `scene_end()` — wspólny punkt „scena 3D gotowa” (pierwsze rysowanie `rhw` po rysowaniach
+  z testem głębi, awaryjnie `end_frame()`): najpierw RT, potem DLSS (`dlss_point()`).
+- `HTA_VK_RT=1|2` włącza RT w replayu (na żywo: `g_set.rt`, na razie zawsze 0). Na tym etapie
+  nie ma jeszcze promieni: log `rt:` pokazuje P, View, zgodność `View*P` z `c0..c3` i słońce.
+- `HTA_VK_RTDEBUG=1` (replay): `rtdbg_<klatka>.ppm` (`z_view` z bufora głębi, skala log,
+  czarne = blisko) i `.pfm` z tymi samymi wartościami jako float.
+
 Diagnostyka hosta: `HTA_VK_FLAT=1` (geometria jednolitym kolorem), `HTA_VK_NOCULL=1`.
 
 ## Narzędzia
