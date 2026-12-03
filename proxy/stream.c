@@ -211,7 +211,7 @@ static int ring_wait_(uint64_t need)
     uint32_t hb = g_ring->host_heartbeat;
     while (g_ring->data_size - (g_ring->wpos - g_ring->rpos) < need) {
         if (g_ring->host_heartbeat != hb) { hb = g_ring->host_heartbeat; start = GetTickCount(); }
-        if (GetTickCount() - start > 3000 || !g_ring->host_ready) {
+        if (GetTickCount() - start > 30000 || !g_ring->host_ready) {
             g_ring->game_attached = 2; /* host gone: the game keeps running on D3D9 alone */
             g_live = 0;
             g_active = 0;
@@ -848,6 +848,28 @@ static void snapshot(IDirect3DDevice9 *dev)
 /* ---------- device method wrappers ---------- */
 #define ACTIVE (g_active && (g_out || g_live))
 static int g_recording(void) { return ACTIVE; }
+
+static int g_live_wanted;
+/* map the ring shared with the native host (tmpfs file); harmless to call repeatedly */
+static void try_open_ring(void)
+{
+    if (g_ring) return;
+    HANDLE f = CreateFileA("Z:\\dev\\shm\\hta_vk_ring", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return;
+    HANDLE m = CreateFileMappingA(f, NULL, PAGE_READWRITE, 0, RING_FILE_SIZE, NULL);
+    ring_header *r = m ? MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, RING_FILE_SIZE) : NULL;
+    if (m) CloseHandle(m);
+    CloseHandle(f);
+    if (!r) return;
+    if (r->magic != RING_MAGIC || r->version != RING_VERSION) { UnmapViewOfFile(r); return; }
+    g_ring_data = (uint8_t *)r + RING_DATA_OFFSET;
+    g_in = (ring_input *)((uint8_t *)r + RING_INPUT_OFFSET);
+    char d3d[8];
+    g_no_d3d_draw = !(GetEnvironmentVariableA("HTA_D3D9_DRAW", d3d, sizeof d3d) && d3d[0] == '1');
+    MemoryBarrier();
+    g_ring = r;
+}
 #define LOCK() EnterCriticalSection(&g_scs)
 #define UNLOCK() LeaveCriticalSection(&g_scs)
 
@@ -897,7 +919,7 @@ static HRESULT WINAPI w_Present(IDirect3DDevice9 *d, const RECT *a, const RECT *
         LONGLONG tw = qpc();
         while ((int32_t)((uint32_t)g_frame - g_ring->host_frame) > 2) {
             if (g_ring->host_heartbeat != hb) { hb = g_ring->host_heartbeat; start = GetTickCount(); }
-            if (GetTickCount() - start > 3000 || !g_ring->host_ready) {
+            if (GetTickCount() - start > 30000 || !g_ring->host_ready) {
                 g_ring->game_attached = 2;
                 g_live = 0; g_active = 0; g_done = 1;
                 break;
@@ -931,6 +953,7 @@ static HRESULT WINAPI w_Present(IDirect3DDevice9 *d, const RECT *a, const RECT *
         }
     }
     g_frame++;
+    if (g_live_wanted && !g_ring && !g_done && g_frame % 60 == 0) try_open_ring();
     if (g_ring && !g_done && !g_active && g_ring->host_ready && g_ring->game_attached == 0) {
         /* live: a host is waiting - start streaming with a full state snapshot */
         g_live = 1;
@@ -1141,17 +1164,9 @@ void stream_install(void **vtbl, IDirect3DDevice9 *dev)
     g_dev = dev;
     if (GetEnvironmentVariableA("HTA_STREAM_DEBUG", NULL, 0)) g_dbg = fopen("stream_debug.log", "w");
     if (!strcmp(v, "live")) {
-        /* shared with the native host through tmpfs */
-        HANDLE f = CreateFileA("Z:\\dev\\shm\\hta_vk_ring", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                               NULL, OPEN_EXISTING, 0, NULL);
-        if (f == INVALID_HANDLE_VALUE) return; /* host not started: plain D3D9 */
-        HANDLE m = CreateFileMappingA(f, NULL, PAGE_READWRITE, 0, RING_FILE_SIZE, NULL);
-        g_ring = m ? MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, RING_FILE_SIZE) : NULL;
-        if (!g_ring || g_ring->magic != RING_MAGIC || g_ring->version != RING_VERSION) { g_ring = NULL; return; }
-        g_ring_data = (uint8_t *)g_ring + RING_DATA_OFFSET;
-        g_in = (ring_input *)((uint8_t *)g_ring + RING_INPUT_OFFSET);
-        char d3d[8];
-        g_no_d3d_draw = !(GetEnvironmentVariableA("HTA_D3D9_DRAW", d3d, sizeof d3d) && d3d[0] == '1');
+        /* the Vulkan window may start before or after the game: try now, then once a second */
+        g_live_wanted = 1;
+        try_open_ring();
     } else {
         if (sscanf(v, "%d:%d", &g_first, &g_count) != 2 || g_count <= 0) return;
         g_out = fopen("hta_stream.bin", "wb");

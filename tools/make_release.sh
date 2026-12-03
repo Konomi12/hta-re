@@ -6,7 +6,11 @@ VER=${1:-v0.1.0}
 cd "$HTA_REPO"
 proxy/build.sh >/dev/null 2>&1 || true   # also installs into game/ when present
 ( cd proxy && python3 gen_thunks.py rnd 347 > thunks.S && python3 gen_dev_thunks.py 119 > dev_thunks.S )
-make -s -C vk/host shaders hta_vk
+# release binary without NVIDIA code (GPL-3.0 cannot link the proprietary NGX library);
+# DLSS: download the SDK into ext/dl/dlss and run `make -C vk/host` yourself
+make -s -C vk/host shaders
+rm -f vk/host/hta_vk vk/host/dlss.o
+make -s -C vk/host hta_vk DLSS_SDK=/nonexistent
 D=dist/hta-vk-$VER
 rm -rf "$D" && mkdir -p "$D"/{tools,proxy,notes,out,vk/host,vk/third_party/fsr1}
 cp LICENSE README.md "$D/"
@@ -16,5 +20,6 @@ cp notes/irenderer_vtable.tsv "$D/notes/"
 cp out/{ffp.vert.spv,ffp.frag.spv,flat.spv,fsr_easu.spv,fsr_rcas.spv} "$D/out/"
 cp vk/host/hta_vk "$D/vk/host/"
 cp vk/third_party/fsr1/LICENSE.txt "$D/vk/third_party/fsr1/"
+make -s -C vk/host hta_vk >/dev/null 2>&1 || true   # rebuild the local DLSS-enabled binary
 tar -C dist -czf "dist/hta-vk-$VER-linux-x86_64.tar.gz" "hta-vk-$VER"
 ls -la "dist/hta-vk-$VER-linux-x86_64.tar.gz"

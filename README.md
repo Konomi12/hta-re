@@ -6,8 +6,10 @@ on Linux without touching the game logic:
 - **Vulkan renderer** (`vk/host/hta_vk`): the game's Direct3D 9 calls are streamed from the game process
   (Wine/Proton) into a native 64-bit Vulkan program and rendered in its own window — matches the original
   D3D9 image within ~1/255 per pixel, ~240+ FPS on an RTX 5080.
-- **FSR 1 upscaling** (AMD FidelityFX, MIT) with render-scale presets, **F1 settings menu** (upscaler,
-  quality, sharpness, VSync, fullscreen, FPS limit). DLSS is planned (needs motion vectors).
+- **FSR 1 upscaling** (AMD FidelityFX, MIT) and **DLSS / DLAA** (NVIDIA, when built with the SDK) with
+  render-scale presets, **F1 settings menu** (upscaler, quality, sharpness, VSync, fullscreen, FPS limit).
+  DLSS gets sub-pixel camera jitter and depth-reprojected motion vectors; post-processing and the whole
+  HUD are drawn after DLSS at output resolution.
 - **Input from the Vulkan window** (keyboard, mouse, F10 mouse capture for the camera); the D3D9 window is hidden.
 - **Mod loader**: `game/mods/<name>/data/...` overrides any game file (missions, scripts, textures, models).
 - Tools: `.gam` → glTF model converter, D3D9 shader bytecode → GLSL translator, Ghidra scripts, notes.
@@ -23,6 +25,11 @@ tools/install_game.sh "/path/to/Hard Truck Apocalypse"   # makes a modded copy i
 tools/play_vulkan.sh                                      # game + Vulkan window; F1 = settings, F10 = mouse capture
 ```
 Set `PROTONPATH` (or put it in `local.env`) to choose the Proton build; default is the latest GE-Proton.
+
+**DLSS** is not in the release binary (the NVIDIA NGX library is proprietary and cannot be linked into a
+GPL-3.0 binary we distribute). To enable it locally: clone https://github.com/NVIDIA/DLSS into
+`ext/dl/dlss` (NVIDIA license applies) and run `make -C vk/host` — the Makefile picks the SDK up
+automatically; then choose DLSS in the F1 menu (quality "Native" = DLAA).
 
 License: GPL-3.0 (see `LICENSE`). Third party: AMD FidelityFX FSR 1 headers (MIT, `vk/third_party/fsr1`).
 This project is not affiliated with Targem, Buka or 1C.

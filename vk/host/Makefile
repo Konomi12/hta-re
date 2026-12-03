@@ -1,11 +1,26 @@
 CFLAGS ?= -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
 FSR = ../third_party/fsr1
-hta_vk: hta_vk.c fsr_con.c stream.h ring.h
-	$(CC) $(CFLAGS) -o $@ hta_vk.c fsr_con.c -I$(FSR) -lvulkan -lSDL3 -lm
+# NVIDIA DLSS SDK (not in the repo, NVIDIA license): https://github.com/NVIDIA/DLSS -> ext/dl/dlss
+DLSS_SDK ?= ../../ext/dl/dlss
+ifneq ($(wildcard $(DLSS_SDK)/lib/Linux_x86_64/libnvsdk_ngx.a),)
+DLSS_OBJ = dlss.o
+DLSS_LIBS = $(DLSS_SDK)/lib/Linux_x86_64/libnvsdk_ngx.a -lstdc++ -ldl
+DLSS_SO = ../../out/ngx/libnvidia-ngx-dlss.so.310.9.16
+else
+DLSS_OBJ = dlss_stub.o
+endif
+dlss.o: dlss.cpp
+	$(CXX) -O2 -c -I$(DLSS_SDK)/include -o $@ $<
+dlss_stub.o: dlss_stub.c
+	$(CC) -O2 -c -o $@ $<
+../../out/ngx/libnvidia-ngx-dlss.so.310.9.16:
+	mkdir -p ../../out/ngx && cp $(DLSS_SDK)/lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.9.16 $@
+hta_vk: hta_vk.c fsr_con.c stream.h ring.h $(DLSS_OBJ) $(DLSS_SO)
+	$(CC) $(CFLAGS) -o $@ hta_vk.c fsr_con.c $(DLSS_OBJ) -I$(FSR) -lvulkan -lSDL3 -lm $(DLSS_LIBS)
 clean:
 	rm -f hta_vk
 
-SPV = ../../out/ffp.vert.spv ../../out/ffp.frag.spv ../../out/flat.spv ../../out/fsr_easu.spv ../../out/fsr_rcas.spv
+SPV = ../../out/ffp.vert.spv ../../out/ffp.frag.spv ../../out/flat.spv ../../out/fsr_easu.spv ../../out/fsr_rcas.spv ../../out/dlss_mv.spv
 shaders: $(SPV)
 ../../out/%.spv: %
 	glslc --target-env=vulkan1.3 -o $@ $<
@@ -16,3 +31,5 @@ shaders: $(SPV)
 	glslc --target-env=vulkan1.3 -I$(FSR) -o $@ $<
 ../../out/fsr_rcas.spv: fsr_rcas.comp
 	glslc --target-env=vulkan1.3 -I$(FSR) -o $@ $<
+../../out/dlss_mv.spv: dlss_mv.comp
+	glslc --target-env=vulkan1.3 -o $@ $<

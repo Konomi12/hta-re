@@ -43,6 +43,22 @@ static const char *k_quality[5] = {"Native (100%)", "Quality (67%)", "Balanced (
 static const int k_fps[5] = {0, 60, 120, 144, 240};
 static int g_present_dirty; /* vsync changed: recreate swapchain */
 static ring_header *g_ring_hdr;
+/* DLSS (dlss.cpp or dlss_stub.c) */
+int hta_dlss_required_extensions(unsigned *ni, const char ***inst, unsigned *nd, const char ***devx);
+int hta_dlss_init(VkInstance, VkPhysicalDevice, VkDevice, PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr, const char *, const char *);
+int hta_dlss_available(void);
+int hta_dlss_create(VkCommandBuffer, unsigned, unsigned, unsigned, unsigned, int);
+int hta_dlss_eval(VkCommandBuffer, VkImage, VkImageView, VkFormat, VkImage, VkImageView, VkFormat, VkImage, VkImageView, VkFormat,
+                  VkImage, VkImageView, VkFormat, float, float, int, float);
+static int g_dlss_exts_ok;
+static int g_dlss_on, g_post;
+static float g_jx, g_jy;
+static void dlss_point(void);
+static void dlss_begin_frame(void);
+static int dlss_trace(void);
+/* after the DLSS point the back buffer is g_final: game viewports (render pixels) are scaled */
+static float post_sx(void);
+static float post_sy(void);
 static double now_s(void);
 static double g_t_gpu, g_t_idle;
 static double g_win_bytes; static uint32_t g_win_ops[64]; static double g_win_opbytes[64];
@@ -126,6 +142,7 @@ typedef struct {
     VkImageLayout layout;
     VkImageAspectFlags aspect;
 } image_t;
+static image_t g_final; /* DLSS output / post-processing target (output resolution) */
 
 static image_t make_image(VkFormat fmt, uint32_t w, uint32_t h, uint32_t levels, int cube, VkImageUsageFlags usage,
                           VkImageAspectFlags aspect, VkComponentMapping swz)
@@ -223,9 +240,29 @@ static void init_vulkan(void)
         if (!g_window) die("SDL_CreateWindow: %s", SDL_GetError());
         iext = SDL_Vulkan_GetInstanceExtensions(&next);
     }
+    /* DLSS (NGX) needs a few extra instance/device extensions: ask before creating them */
+    unsigned ngx_ni = 0, ngx_nd = 0;
+    const char **ngx_inst = NULL, **ngx_dev = NULL;
+    int want_dlss = g_live && !getenv("HTA_NO_DLSS") && hta_dlss_required_extensions(&ngx_ni, &ngx_inst, &ngx_nd, &ngx_dev);
+    const char *all_iext[64];
+    uint32_t n_iext = 0;
+    for (Uint32 i = 0; i < next && n_iext < 64; i++) all_iext[n_iext++] = iext[i];
+    if (want_dlss) {
+        uint32_t na = 0;
+        vkEnumerateInstanceExtensionProperties(NULL, &na, NULL);
+        VkExtensionProperties *av = calloc(na, sizeof *av);
+        vkEnumerateInstanceExtensionProperties(NULL, &na, av);
+        for (unsigned i = 0; i < ngx_ni && n_iext < 64; i++) {
+            int dup = 0, ok = 0;
+            for (uint32_t k = 0; k < n_iext; k++) if (!strcmp(all_iext[k], ngx_inst[i])) dup = 1;
+            for (uint32_t k = 0; k < na; k++) if (!strcmp(av[k].extensionName, ngx_inst[i])) ok = 1;
+            if (!dup && ok) all_iext[n_iext++] = ngx_inst[i];
+        }
+        free(av);
+    }
     VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
                                 .enabledLayerCount = validate ? 1 : 0, .ppEnabledLayerNames = layers,
-                                .enabledExtensionCount = next, .ppEnabledExtensionNames = (const char *const *)iext};
+                                .enabledExtensionCount = n_iext, .ppEnabledExtensionNames = all_iext};
     CHECK(vkCreateInstance(&ici, NULL, &inst));
     if (g_live && !SDL_Vulkan_CreateSurface(g_window, inst, NULL, &g_surface)) die("SDL_Vulkan_CreateSurface: %s", SDL_GetError());
     uint32_t n = 8;
@@ -269,13 +306,43 @@ static void init_vulkan(void)
     f2.features.fillModeNonSolid = VK_TRUE;
     f2.features.samplerAnisotropy = VK_TRUE;
     f2.features.shaderClipDistance = VK_TRUE;
-    const char *dext[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    const char *dext[64] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    uint32_t n_dext = g_live ? 1 : 0;
+    if (want_dlss && p.vendorID == 0x10DE) { /* NVIDIA only; all NGX device extensions must exist */
+        uint32_t na = 0;
+        vkEnumerateDeviceExtensionProperties(phys, NULL, &na, NULL);
+        VkExtensionProperties *av = calloc(na, sizeof *av);
+        vkEnumerateDeviceExtensionProperties(phys, NULL, &na, av);
+        int all = 1;
+        for (unsigned i = 0; i < ngx_nd; i++) {
+            int ok = 0;
+            for (uint32_t k = 0; k < na; k++) if (!strcmp(av[k].extensionName, ngx_dev[i])) ok = 1;
+            if (!ok) all = 0;
+        }
+        free(av);
+        if (all) {
+            for (unsigned i = 0; i < ngx_nd && n_dext < 64; i++) {
+                int dup = 0;
+                for (uint32_t k = 0; k < n_dext; k++) if (!strcmp(dext[k], ngx_dev[i])) dup = 1;
+                if (!dup) dext[n_dext++] = ngx_dev[i];
+            }
+            g_dlss_exts_ok = 1;
+        }
+    }
+    VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .bufferDeviceAddress = g_dlss_exts_ok ? VK_TRUE : VK_FALSE};
+    f13.pNext = &f12;
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
-                              .enabledExtensionCount = g_live ? 1 : 0, .ppEnabledExtensionNames = dext};
+                              .enabledExtensionCount = n_dext, .ppEnabledExtensionNames = dext};
     CHECK(vkCreateDevice(phys, &dci, NULL, &dev));
     vkGetDeviceQueue(dev, qfam, 0, &queue);
     VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = qfam};
     CHECK(vkCreateCommandPool(dev, &pci, NULL, &cpool));
+    if (g_dlss_exts_ok) {
+        char feat[1024], data[1024];
+        snprintf(feat, sizeof feat, "%s/out/ngx", g_root);
+        snprintf(data, sizeof data, "%s/out", g_root);
+        hta_dlss_init(inst, phys, dev, vkGetInstanceProcAddr, vkGetDeviceProcAddr, feat, data);
+    }
 }
 
 /* ================= object tables ================= */
@@ -942,7 +1009,10 @@ static void def_surface(const uint32_t *p)
 /* color target for a surface id: image + single-subresource view */
 static image_t *color_target(uint32_t id, VkImageView *view)
 {
-    if (id == backbuffer_id) { ensure_color(); *view = color.view; return &color; }
+    if (id == backbuffer_id) {
+        if (g_post) { *view = g_final.view; return &g_final; } /* after DLSS: output resolution */
+        ensure_color(); *view = color.view; return &color;
+    }
     obj_t *sf = get_obj(id, 7, 0);
     if (!sf) return NULL;
     if (sf->sf_tex) {
@@ -994,6 +1064,7 @@ static int ensure_pass(void)
     image_t *ci = color_target(cur_rt, &cview);
     if (!ci) return 0;
     image_t *di = cur_ds ? depth_target(cur_ds) : NULL;
+    if (ci == &g_final && di && (di->w < ci->w || di->h < ci->h)) di = NULL; /* post-DLSS: render-res depth does not fit */
     if (di && (di->w < ci->w >> (0) && 0)) di = NULL;
     to_layout(fcb, ci, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     if (di) to_layout(fcb, di, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
@@ -1049,6 +1120,7 @@ static void begin_frame(void)
     ubo_off = 0;
     pool_frame_done();
     dead_flush();
+    dlss_begin_frame();
     CHECK(vkResetDescriptorPool(dev, dpool, 0));
     frame_draws = frame_skipped_ffp = frame_skipped_rt = frame_skipped_other = 0;
 }
@@ -1057,6 +1129,8 @@ static void stretch(const uint32_t *p)
 {
     if (!fcb) return;
     if (getenv("HTA_VK_MAXDRAW") && frame_draws + frame_skipped_other >= atoi(getenv("HTA_VK_MAXDRAW"))) return;
+    if (p[0] == backbuffer_id && g_dlss_on && !g_post) dlss_point(); /* the scene is done: upscale now */
+    if (dlss_trace()) fprintf(stderr, "post stretch: %08x -> %08x rects %u/%u\n", p[0], p[1], p[2], p[7]);
     VkImageView v1, v2;
     image_t *src = color_target(p[0], &v1), *dst = color_target(p[1], &v2);
     if (!src || !dst) return;
@@ -1068,8 +1142,14 @@ static void stretch(const uint32_t *p)
                      .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, ds_ ? ds_->sf_level : 0, ds_ ? ds_->sf_face : 0, 1}};
     b.srcOffsets[1] = (VkOffset3D){(int32_t)sw, (int32_t)sh, 1};
     b.dstOffsets[1] = (VkOffset3D){(int32_t)dw, (int32_t)dh, 1};
-    if (p[2]) { b.srcOffsets[0] = (VkOffset3D){(int32_t)p[3], (int32_t)p[4], 0}; b.srcOffsets[1] = (VkOffset3D){(int32_t)p[5], (int32_t)p[6], 1}; }
-    if (p[7]) { b.dstOffsets[0] = (VkOffset3D){(int32_t)p[8], (int32_t)p[9], 0}; b.dstOffsets[1] = (VkOffset3D){(int32_t)p[10], (int32_t)p[11], 1}; }
+    {   /* rectangles are in game pixels; the back buffer may be the output-resolution image */
+        float ssx = (g_post && p[0] == backbuffer_id) ? (float)g_final.w / bb_w : 1.0f, ssy = (g_post && p[0] == backbuffer_id) ? (float)g_final.h / bb_h : 1.0f;
+        if (p[2]) { b.srcOffsets[0] = (VkOffset3D){(int32_t)(p[3] * ssx), (int32_t)(p[4] * ssy), 0}; b.srcOffsets[1] = (VkOffset3D){(int32_t)(p[5] * ssx), (int32_t)(p[6] * ssy), 1}; }
+    }
+    {
+        float dsx = (g_post && p[1] == backbuffer_id) ? (float)g_final.w / bb_w : 1.0f, dsy = (g_post && p[1] == backbuffer_id) ? (float)g_final.h / bb_h : 1.0f;
+        if (p[7]) { b.dstOffsets[0] = (VkOffset3D){(int32_t)(p[8] * dsx), (int32_t)(p[9] * dsy), 0}; b.dstOffsets[1] = (VkOffset3D){(int32_t)(p[10] * dsx), (int32_t)(p[11] * dsy), 1}; }
+    }
     if (getenv("HTA_VK_TRACE"))
         fprintf(stderr, "stretch %08x(%ux%u lvl%u) -> %08x(%ux%u) src_is_bb=%d dst_is_bb=%d rects %u/%u filter %u\n", p[0], sw, sh,
                 ss_ ? ss_->sf_level : 0, p[1], dw, dh, src == &color, dst == &color, p[2], p[7], p[12]);
@@ -1172,7 +1252,7 @@ static void settings_load(void)
     }
     fclose(f);
     if (g_set.quality < 0 || g_set.quality > 4) g_set.quality = 0;
-    if (g_set.upscaler > 1) g_set.upscaler = 1; /* DLSS not available yet: use FSR */
+    if (g_set.upscaler > 1 && !hta_dlss_available()) g_set.upscaler = 1; /* no DLSS here: use FSR */
 }
 static void settings_save(void)
 {
@@ -1300,6 +1380,197 @@ static void fsr_run(uint32_t w, uint32_t h)
     to_layout(fcb, &g_fsr_out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 }
 
+
+/* ======================= DLSS ======================= */
+static int g_dlss_on;          /* DLSS active for the current frame */
+static int g_post;             /* past the DLSS point: the back buffer is g_final (output resolution) */
+static image_t g_mv;
+static VkImage g_depth_view_img;
+static VkImageView g_depth_view;
+static float g_jx, g_jy;       /* jitter of this frame in render pixels (x right, y down) */
+static uint32_t g_dlss_index;
+static float g_cam_view[16], g_cam_proj[16], g_prev_vp[16];
+static int g_have_prev_vp, g_dlss_reset = 1;
+static uint32_t g_out_w, g_out_h; /* letterboxed output size */
+static VkPipeline g_mv_pipe;
+static VkPipelineLayout g_mv_layout;
+static VkDescriptorSetLayout g_mv_dsl;
+static VkDescriptorPool g_mv_pool;
+static VkDescriptorSet g_mv_set;
+
+static void mat4_mul(const float *a, const float *b, float *o) /* row-major o = a * b */
+{
+    float t[16];
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 4; c++) {
+            float v = 0;
+            for (int k = 0; k < 4; k++) v += a[r * 4 + k] * b[k * 4 + c];
+            t[r * 4 + c] = v;
+        }
+    memcpy(o, t, sizeof t);
+}
+static int mat4_inv(const float *m, float *o)
+{
+    float inv[16];
+    inv[0] = m[5]*m[10]*m[15]-m[5]*m[11]*m[14]-m[9]*m[6]*m[15]+m[9]*m[7]*m[14]+m[13]*m[6]*m[11]-m[13]*m[7]*m[10];
+    inv[4] = -m[4]*m[10]*m[15]+m[4]*m[11]*m[14]+m[8]*m[6]*m[15]-m[8]*m[7]*m[14]-m[12]*m[6]*m[11]+m[12]*m[7]*m[10];
+    inv[8] = m[4]*m[9]*m[15]-m[4]*m[11]*m[13]-m[8]*m[5]*m[15]+m[8]*m[7]*m[13]+m[12]*m[5]*m[11]-m[12]*m[7]*m[9];
+    inv[12] = -m[4]*m[9]*m[14]+m[4]*m[10]*m[13]+m[8]*m[5]*m[14]-m[8]*m[6]*m[13]-m[12]*m[5]*m[10]+m[12]*m[6]*m[9];
+    inv[1] = -m[1]*m[10]*m[15]+m[1]*m[11]*m[14]+m[9]*m[2]*m[15]-m[9]*m[3]*m[14]-m[13]*m[2]*m[11]+m[13]*m[3]*m[10];
+    inv[5] = m[0]*m[10]*m[15]-m[0]*m[11]*m[14]-m[8]*m[2]*m[15]+m[8]*m[3]*m[14]+m[12]*m[2]*m[11]-m[12]*m[3]*m[10];
+    inv[9] = -m[0]*m[9]*m[15]+m[0]*m[11]*m[13]+m[8]*m[1]*m[15]-m[8]*m[3]*m[13]-m[12]*m[1]*m[11]+m[12]*m[3]*m[9];
+    inv[13] = m[0]*m[9]*m[14]-m[0]*m[10]*m[13]-m[8]*m[1]*m[14]+m[8]*m[2]*m[13]+m[12]*m[1]*m[10]-m[12]*m[2]*m[9];
+    inv[2] = m[1]*m[6]*m[15]-m[1]*m[7]*m[14]-m[5]*m[2]*m[15]+m[5]*m[3]*m[14]+m[13]*m[2]*m[7]-m[13]*m[3]*m[6];
+    inv[6] = -m[0]*m[6]*m[15]+m[0]*m[7]*m[14]+m[4]*m[2]*m[15]-m[4]*m[3]*m[14]-m[12]*m[2]*m[7]+m[12]*m[3]*m[6];
+    inv[10] = m[0]*m[5]*m[15]-m[0]*m[7]*m[13]-m[4]*m[1]*m[15]+m[4]*m[3]*m[13]+m[12]*m[1]*m[7]-m[12]*m[3]*m[5];
+    inv[14] = -m[0]*m[5]*m[14]+m[0]*m[6]*m[13]+m[4]*m[1]*m[14]-m[4]*m[2]*m[13]-m[12]*m[1]*m[6]+m[12]*m[2]*m[5];
+    inv[3] = -m[1]*m[6]*m[11]+m[1]*m[7]*m[10]+m[5]*m[2]*m[11]-m[5]*m[3]*m[10]-m[9]*m[2]*m[7]+m[9]*m[3]*m[6];
+    inv[7] = m[0]*m[6]*m[11]-m[0]*m[7]*m[10]-m[4]*m[2]*m[11]+m[4]*m[3]*m[10]+m[8]*m[2]*m[7]-m[8]*m[3]*m[6];
+    inv[11] = -m[0]*m[5]*m[11]+m[0]*m[7]*m[9]+m[4]*m[1]*m[11]-m[4]*m[3]*m[9]-m[8]*m[1]*m[7]+m[8]*m[3]*m[5];
+    inv[15] = m[0]*m[5]*m[10]-m[0]*m[6]*m[9]-m[4]*m[1]*m[10]+m[4]*m[2]*m[9]+m[8]*m[1]*m[6]-m[8]*m[2]*m[5];
+    float det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    if (det == 0) return 0;
+    for (int i = 0; i < 16; i++) o[i] = inv[i] / det;
+    return 1;
+}
+static float halton(uint32_t i, uint32_t b)
+{
+    float f = 1, r = 0;
+    while (i > 0) { f /= b; r += f * (i % b); i /= b; }
+    return r;
+}
+
+/* decide at the start of a frame whether DLSS runs and pick this frame's jitter */
+static void dlss_begin_frame(void)
+{
+    g_post = 0;
+    g_dlss_on = 0;
+    if (!g_live || g_set.upscaler != 2 || !hta_dlss_available() || !g_swap_w || !bb_w) return;
+    float sx = (float)g_swap_w / bb_w, sy = (float)g_swap_h / bb_h, sc = sx < sy ? sx : sy;
+    g_out_w = (uint32_t)(bb_w * sc) & ~1u;
+    g_out_h = (uint32_t)(bb_h * sc) & ~1u;
+    if (g_out_w < bb_w) return; /* DLSS does not downscale */
+    float ratio = (float)g_out_w / bb_w;
+    uint32_t phases = (uint32_t)(8.0f * ratio * ratio + 0.5f);
+    if (phases < 8) phases = 8;
+    g_dlss_index++;
+    uint32_t i = 1 + g_dlss_index % phases;
+    g_jx = halton(i, 2) - 0.5f;
+    g_jy = halton(i, 3) - 0.5f;
+    g_dlss_on = 1;
+}
+
+static void mv_init(void)
+{
+    if (g_mv_pipe) return;
+    VkDescriptorSetLayoutBinding b[2] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+                                         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT}};
+    VkDescriptorSetLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = b};
+    CHECK(vkCreateDescriptorSetLayout(dev, &lci, NULL, &g_mv_dsl));
+    VkPushConstantRange pc = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 128};
+    VkPipelineLayoutCreateInfo pci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &g_mv_dsl,
+                                      .pushConstantRangeCount = 1, .pPushConstantRanges = &pc};
+    CHECK(vkCreatePipelineLayout(dev, &pci, NULL, &g_mv_layout));
+    VkShaderModule m = load_spv("dlss_mv.spv");
+    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                                      .stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"},
+                                      .layout = g_mv_layout};
+    CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, &g_mv_pipe));
+    vkDestroyShaderModule(dev, m, NULL);
+    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
+    VkDescriptorPoolCreateInfo dci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = ps};
+    CHECK(vkCreateDescriptorPool(dev, &dci, NULL, &g_mv_pool));
+    VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = g_mv_pool, .descriptorSetCount = 1, .pSetLayouts = &g_mv_dsl};
+    CHECK(vkAllocateDescriptorSets(dev, &ai, &g_mv_set));
+}
+
+static void dlss_images(void)
+{
+    VkComponentMapping id = SWZ_ID;
+    if (!g_final.img || g_final.w != g_out_w || g_final.h != g_out_h) {
+        vkDeviceWaitIdle(dev);
+        if (g_final.img) { vkDestroyImageView(dev, g_final.view, NULL); vkDestroyImage(dev, g_final.img, NULL); vkFreeMemory(dev, g_final.mem, NULL); }
+        g_final = make_image(VK_FORMAT_R8G8B8A8_UNORM, g_out_w, g_out_h, 1, 0,
+                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                             VK_IMAGE_ASPECT_COLOR_BIT, id);
+        g_dlss_reset = 1;
+    }
+    if (!g_mv.img || g_mv.w != bb_w || g_mv.h != bb_h) {
+        vkDeviceWaitIdle(dev);
+        if (g_mv.img) { vkDestroyImageView(dev, g_mv.view, NULL); vkDestroyImage(dev, g_mv.img, NULL); vkFreeMemory(dev, g_mv.mem, NULL); }
+        g_mv = make_image(VK_FORMAT_R16G16_SFLOAT, bb_w, bb_h, 1, 0, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                          VK_IMAGE_ASPECT_COLOR_BIT, id);
+    }
+}
+
+static image_t *depth_target(uint32_t id);
+static void end_pass(void);
+static int g_dlss_ran;
+
+/* The scene is complete (post-processing is about to read the back buffer): run DLSS now and
+   continue the frame at output resolution. Also called at the end of a frame without post-processing. */
+static void dlss_point(void)
+{
+    if (!g_dlss_on || g_post) return;
+    image_t *di = main_ds ? depth_target(main_ds) : NULL;
+    if (!di || !color.img) { g_dlss_on = 0; return; }
+    end_pass();
+    mv_init();
+    dlss_images();
+    if (g_depth_view_img != di->img) {
+        if (g_depth_view) dead_push(VK_NULL_HANDLE, g_depth_view, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = di->img, .viewType = VK_IMAGE_VIEW_TYPE_2D,
+                                    .format = di->fmt, .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+        CHECK(vkCreateImageView(dev, &vi, NULL, &g_depth_view));
+        g_depth_view_img = di->img;
+    }
+    /* camera motion vectors from depth */
+    float vp[16], inv[16];
+    mat4_mul(g_cam_view, g_cam_proj, vp);
+    if (!mat4_inv(vp, inv)) memcpy(inv, vp, sizeof inv);
+    if (!g_have_prev_vp) { memcpy(g_prev_vp, vp, sizeof vp); g_have_prev_vp = 1; g_dlss_reset = 1; }
+    to_layout(fcb, di, VK_IMAGE_LAYOUT_GENERAL);
+    to_layout(fcb, &g_mv, VK_IMAGE_LAYOUT_GENERAL);
+    to_layout(fcb, &color, VK_IMAGE_LAYOUT_GENERAL);
+    to_layout(fcb, &g_final, VK_IMAGE_LAYOUT_GENERAL);
+    VkDescriptorImageInfo din = {g_fsr_sampler ? g_fsr_sampler : VK_NULL_HANDLE, g_depth_view, VK_IMAGE_LAYOUT_GENERAL};
+    if (!din.sampler) { fsr_init(); din.sampler = g_fsr_sampler; }
+    VkDescriptorImageInfo dout = {VK_NULL_HANDLE, g_mv.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet wr[2] = {
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_mv_set, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &din},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_mv_set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &dout}};
+    vkUpdateDescriptorSets(dev, 2, wr, 0, NULL);
+    float pc[32];
+    memcpy(pc, inv, 64);       /* row-major D3D matrix read as GLSL column-major = transpose: mat * v works */
+    memcpy(pc + 16, g_prev_vp, 64);
+    vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_mv_pipe);
+    vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_mv_layout, 0, 1, &g_mv_set, 0, NULL);
+    vkCmdPushConstants(fcb, g_mv_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 128, pc);
+    vkCmdDispatch(fcb, (bb_w + 7) / 8, (bb_h + 7) / 8, 1);
+    VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
+    VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(fcb, &dep);
+    int q = g_set.quality; /* 0 native = DLAA */
+    float js = getenv("HTA_DLSS_JSIGN") ? -1.0f : 1.0f;
+    if (g_ring_hdr) g_ring_hdr->host_heartbeat++; /* feature creation can take seconds: tell the game we live */
+    int ok = hta_dlss_create(fcb, bb_w, bb_h, g_out_w, g_out_h, q) &&
+             hta_dlss_eval(fcb, color.img, color.view, color.fmt, di->img, g_depth_view, di->fmt, g_mv.img, g_mv.view, g_mv.fmt,
+                           g_final.img, g_final.view, g_final.fmt, js * g_jx, js * g_jy, g_dlss_reset, 0.0f);
+    vkCmdPipelineBarrier2(fcb, &dep);
+    memcpy(g_prev_vp, vp, sizeof vp);
+    g_dlss_reset = 0;
+    if (!ok) { g_dlss_on = 0; return; }
+    g_post = 1;
+    g_dlss_ran = 1;
+}
+
+static int dlss_trace(void) { static int on = -1; if (on < 0) on = getenv("HTA_DLSS_TRACE") != NULL; return on && g_post && (g_dlss_index % 4000) == 0; }
+static float post_sx(void) { return (g_post && cur_rt == backbuffer_id && bb_w) ? (float)g_final.w / bb_w : 1.0f; }
+static float post_sy(void) { return (g_post && cur_rt == backbuffer_id && bb_h) ? (float)g_final.h / bb_h : 1.0f; }
+
 /* ======================= F1 menu overlay ======================= */
 static int g_menu_open, g_menu_sel, g_menu_dirty = 1;
 static SDL_Surface *g_menu_surf;
@@ -1321,7 +1592,7 @@ static void menu_render(void)
     SDL_RenderClear(g_menu_ren);
     SDL_SetRenderDrawColor(g_menu_ren, 230, 170, 40, 255);
     SDL_RenderDebugText(g_menu_ren, 8, 6, "HTA Vulkan - ustawienia (F1)");
-    const char *ups[3] = {"wylaczony", "FSR 1", "DLSS"};
+    const char *ups[3] = {"wylaczony", "FSR 1", "DLSS (jakosc Native = DLAA)"};
     char line[MENU_ITEMS][96];
     snprintf(line[0], 96, "Upscaler:    %s", ups[g_set.upscaler]);
     snprintf(line[1], 96, "Jakosc:      %s *", k_quality[g_set.quality]);
@@ -1382,7 +1653,7 @@ static void menu_draw(VkImage swap_img)
 static void menu_change(int dir) /* dir -1/+1 changes the selected value */
 {
     switch (g_menu_sel) {
-    case 0: g_set.upscaler = !g_set.upscaler; break; /* DLSS joins once motion vectors exist */
+    case 0: { int n = hta_dlss_available() ? 3 : 2; g_set.upscaler = (g_set.upscaler + n + dir) % n; } break;
     case 1: g_set.quality = (g_set.quality + 5 + dir) % 5; break;
     case 2: g_set.sharpness = g_set.sharpness - dir; if (g_set.sharpness < 0) g_set.sharpness = 0; if (g_set.sharpness > 10) g_set.sharpness = 10; break;
     case 3: g_set.vsync = !g_set.vsync; g_present_dirty = 1; break;
@@ -1417,7 +1688,10 @@ static void present_frame(void)
         VkImageBlit bl = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}};
         bl.dstOffsets[0] = (VkOffset3D){ox, oy, 0};
         bl.dstOffsets[1] = (VkOffset3D){ox + dw, oy + dh, 1};
-        if (g_set.upscaler == 1 && dw > (int32_t)bb_w && dh > 0) { /* FSR only when upscaling */
+        if (g_post) { /* DLSS output (plus post-processing and UI at output resolution) */
+            bl.srcOffsets[1] = (VkOffset3D){(int32_t)g_final.w, (int32_t)g_final.h, 1};
+            vkCmdBlitImage(fcb, g_final.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, si, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+        } else if (g_set.upscaler == 1 && dw > (int32_t)bb_w && dh > 0) { /* FSR only when upscaling */
             /* FSR 1: EASU + RCAS straight to the output size, then a 1:1 copy into the window */
             fsr_run((uint32_t)dw, (uint32_t)dh);
             bl.srcOffsets[1] = (VkOffset3D){dw, dh, 1};
@@ -1465,7 +1739,10 @@ static void end_frame(uint32_t frame)
     if (g_live) {
         end_pass();
         ensure_color();
+        if (g_dlss_on && !g_post) dlss_point(); /* frame without post-processing (menus) */
+        end_pass();
         to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        if (g_post) to_layout(fcb, &g_final, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         /* HTA_VK_SNAP=<n>: also save every n-th live frame to out/live_<frame>.ppm (no desktop capture needed) */
         buffer_t snap = {0};
         static int snap_every = -1;
@@ -1502,6 +1779,18 @@ static void end_frame(uint32_t frame)
             snprintf(path, sizeof path, "%s/out/live_%06u.ppm", g_root, frame);
             write_ppm(path, snap.map, bb_w, bb_h);
             free_buffer(&snap);
+            if (g_post && g_final.img) { /* DLSS output (TRANSFER_SRC already) */
+                VkCommandBuffer cb = begin_once();
+                buffer_t o = make_buffer((VkDeviceSize)g_final.w * g_final.h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1);
+                VkBufferImageCopy c = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {g_final.w, g_final.h, 1}};
+                vkCmdCopyImageToBuffer(cb, g_final.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, o.buf, 1, &c);
+                end_once(cb);
+                uint8_t *px = o.map;
+                for (size_t k = 0; k < (size_t)g_final.w * g_final.h; k++) { uint8_t t = px[k * 4]; px[k * 4] = px[k * 4 + 2]; px[k * 4 + 2] = t; }
+                snprintf(path, sizeof path, "%s/out/live_%06u_dlss.ppm", g_root, frame);
+                write_ppm(path, o.map, g_final.w, g_final.h);
+                free_buffer(&o);
+            }
             if (g_set.upscaler == 1 && g_fsr_out.img && g_fsr_out.w > bb_w) { /* also the upscaled output */
                 VkCommandBuffer cb = begin_once();
                 buffer_t o = make_buffer((VkDeviceSize)g_fsr_out.w * g_fsr_out.h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1);
@@ -1745,6 +2034,10 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     vkCmdPushConstants(fcb, playout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pk, &pk);
     /* D3D9 samples at integer pixel coords, Vulkan at +0.5: move geometry +0.5 px right/down */
     float hp[4] = {vp[2] > 0 ? 1.0f / vp[2] : 0, vp[3] > 0 ? -1.0f / vp[3] : 0, 0, 0};
+    if (g_dlss_on && !g_post && cur_rt == backbuffer_id && vp[2] > 0 && vp[3] > 0) { /* DLSS sub-pixel jitter */
+        hp[0] += 2.0f * g_jx / vp[2];
+        hp[1] -= 2.0f * g_jy / vp[3];
+    }
     if (getenv("HTA_VK_NOHALFPX")) hp[0] = hp[1] = 0;
     vkCmdPushConstants(fcb, playout, VK_SHADER_STAGE_VERTEX_BIT, 80, sizeof hp, hp);
 
@@ -1763,10 +2056,13 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     vkCmdBindVertexBuffers2(fcb, 0, 17, bufs, offs, NULL, strides);
 
     /* dynamic state */
-    VkViewport v = {vp[0], vp[1] + vp[3], vp[2], -vp[3], vp[4], vp[5]};
+    float psx = post_sx(), psy = post_sy();
+    if (dlss_trace()) fprintf(stderr, "post draw: rt %08x%s vs %08x ps %08x vp %.0f,%.0f %.0fx%.0f scale %.2f pass %ux%u tex0 %08x\n", cur_rt,
+                              cur_rt == backbuffer_id ? "(bb)" : "", cur_vs, cur_ps, vp[0], vp[1], vp[2], vp[3], psx, pass_w, pass_h, cur_tex[0]);
+    VkViewport v = {vp[0] * psx, (vp[1] + vp[3]) * psy, vp[2] * psx, -vp[3] * psy, vp[4], vp[5]};
     vkCmdSetViewport(fcb, 0, 1, &v);
-    uint32_t sx = (uint32_t)vp[0] < pass_w ? (uint32_t)vp[0] : pass_w, sy = (uint32_t)vp[1] < pass_h ? (uint32_t)vp[1] : pass_h;
-    uint32_t sw2 = (uint32_t)vp[2], sh2 = (uint32_t)vp[3];
+    uint32_t sx = (uint32_t)(vp[0] * psx) < pass_w ? (uint32_t)(vp[0] * psx) : pass_w, sy = (uint32_t)(vp[1] * psy) < pass_h ? (uint32_t)(vp[1] * psy) : pass_h;
+    uint32_t sw2 = (uint32_t)(vp[2] * psx), sh2 = (uint32_t)(vp[3] * psy);
     if (sx + sw2 > pass_w) sw2 = pass_w - sx;
     if (sy + sh2 > pass_h) sh2 = pass_h - sy;
     VkRect2D sc = {{(int32_t)sx, (int32_t)sy}, {sw2, sh2}};
@@ -1828,10 +2124,14 @@ static void clear(uint32_t flags, uint32_t col, float z)
     VkImageAspectFlags dsa = ((flags & 2) ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | ((flags & 4) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
     if (dsa && g_pass_depth) at[n++] = (VkClearAttachment){dsa, 0, {.depthStencil = {z, stencil_clear}}};
     if (!n) return;
-    uint32_t cw = (uint32_t)vp[2], ch = (uint32_t)vp[3];
-    if (vp[0] + cw > pass_w) cw = pass_w - (uint32_t)vp[0];
-    if (vp[1] + ch > pass_h) ch = pass_h - (uint32_t)vp[1];
-    VkClearRect r = {{{(int32_t)vp[0], (int32_t)vp[1]}, {cw, ch}}, 0, 1};
+    float csx = post_sx(), csy = post_sy();
+    if (dlss_trace()) fprintf(stderr, "post clear: rt %08x flags %u vp %.0fx%.0f scale %.2f\n", cur_rt, flags, vp[2], vp[3], csx);
+    uint32_t cw = (uint32_t)(vp[2] * csx), ch = (uint32_t)(vp[3] * csy);
+    uint32_t cx = (uint32_t)(vp[0] * csx), cy = (uint32_t)(vp[1] * csy);
+    if (cx >= pass_w || cy >= pass_h) return;
+    if (cx + cw > pass_w) cw = pass_w - cx;
+    if (cy + ch > pass_h) ch = pass_h - cy;
+    VkClearRect r = {{{(int32_t)cx, (int32_t)cy}, {cw, ch}}, 0, 1};
     vkCmdClearAttachments(fcb, n, at, 1, &r);
 }
 
@@ -1914,6 +2214,10 @@ static void process_record_(uint32_t op, uint32_t len, const uint8_t *pb)
             if (p[0] == 256) memcpy(xf_world, &p[1], 64);
             else if (p[0] == 2) memcpy(xf_view, &p[1], 64);
             else if (p[0] == 3) memcpy(xf_proj, &p[1], 64);
+            if (cur_rt == backbuffer_id && !g_post) { /* main camera for DLSS motion vectors */
+                if (p[0] == 2) memcpy(g_cam_view, &p[1], 64);
+                else if (p[0] == 3) memcpy(g_cam_proj, &p[1], 64);
+            }
             break;
         case ST_VIEWPORT: for (int i = 0; i < 4; i++) vp[i] = (float)p[i]; memcpy(&vp[4], &p[4], 8); break;
         case ST_CLEAR: { float z; memcpy(&z, &p[2], 4); stencil_clear = p[3] & 0xFF; clear(p[0], p[1], z); } break;
@@ -2126,23 +2430,36 @@ static int handle_event(const SDL_Event *ev)
 }
 
 /* live: read records from the shared ring written by the game */
-static void live_loop(void)
+/* create the shared ring before the (slow) Vulkan/NGX init so the game finds it right away;
+   host_ready is set only when the renderer can consume */
+static uint8_t *g_ring_mem;
+static int g_ring_fd;
+static void ring_create(void)
 {
     const char *path = "/dev/shm/hta_vk_ring";
-    int fd = open(path, O_RDWR | O_CREAT, 0600);
-    if (fd < 0) die("open %s: %s", path, strerror(errno));
-    if (ftruncate(fd, RING_FILE_SIZE) != 0) die("ftruncate: %s", strerror(errno));
-    uint8_t *mem = mmap(NULL, RING_FILE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (mem == MAP_FAILED) die("mmap ring failed");
-    ring_header *rh = (ring_header *)mem;
-    g_ring_hdr = rh;
-    g_in = (ring_input *)(mem + RING_INPUT_OFFSET);
-    memset(g_in, 0, sizeof *g_in);
-    const uint8_t *data = mem + RING_DATA_OFFSET;
+    g_ring_fd = open(path, O_RDWR | O_CREAT, 0600);
+    if (g_ring_fd < 0) die("open %s: %s", path, strerror(errno));
+    if (ftruncate(g_ring_fd, RING_FILE_SIZE) != 0) die("ftruncate: %s", strerror(errno));
+    g_ring_mem = mmap(NULL, RING_FILE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, g_ring_fd, 0);
+    if (g_ring_mem == MAP_FAILED) die("mmap ring failed");
+    ring_header *rh = (ring_header *)g_ring_mem;
     memset(rh, 0, sizeof *rh);
+    memset(g_ring_mem + RING_INPUT_OFFSET, 0, sizeof(ring_input));
     rh->magic = RING_MAGIC;
     rh->version = RING_VERSION;
     rh->data_size = RING_DATA_SIZE;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+static void live_loop(void)
+{
+    const char *path = "/dev/shm/hta_vk_ring";
+    int fd = g_ring_fd;
+    uint8_t *mem = g_ring_mem;
+    ring_header *rh = (ring_header *)mem;
+    g_ring_hdr = rh;
+    g_in = (ring_input *)(mem + RING_INPUT_OFFSET);
+    const uint8_t *data = mem + RING_DATA_OFFSET;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     rh->host_ready = 1;
     settings_load();
@@ -2188,6 +2505,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "--live")) {
         g_live = 1;
         g_root = argv[2];
+        ring_create();
     } else {
         g_outdir = argv[2];
         if (argc > 3) g_root = argv[3];
