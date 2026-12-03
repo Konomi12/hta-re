@@ -628,6 +628,20 @@ static HRESULT WINAPI w_Present(IDirect3DDevice9 *d, const RECT *a, const RECT *
 {
     LOCK();
     if (ACTIVE) { if (!g_live) save_reference(d, g_frame); REC(ST_PRESENT, (uint32_t)g_frame); }
+    if (g_live && g_active) {
+        /* like D3D's frame latency limit: never run more than 2 frames ahead of the Vulkan window */
+        DWORD start = GetTickCount();
+        uint32_t hb = g_ring->host_heartbeat;
+        while ((int32_t)((uint32_t)g_frame - g_ring->host_frame) > 2) {
+            if (g_ring->host_heartbeat != hb) { hb = g_ring->host_heartbeat; start = GetTickCount(); }
+            if (GetTickCount() - start > 3000 || !g_ring->host_ready) {
+                g_ring->game_attached = 2;
+                g_live = 0; g_active = 0; g_done = 1;
+                break;
+            }
+            Sleep(0);
+        }
+    }
     g_frame++;
     if (g_ring && !g_done && !g_active && g_ring->host_ready && g_ring->game_attached == 0) {
         /* live: a host is waiting - start streaming with a full state snapshot */

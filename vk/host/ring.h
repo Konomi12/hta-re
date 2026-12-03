@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 #define RING_MAGIC 0x474e4952u /* 'RING' */
-#define RING_VERSION 1
+#define RING_VERSION 2
 #define RING_DATA_OFFSET 4096u
 #define RING_DATA_SIZE (256u << 20)
 #define RING_FILE_SIZE (RING_DATA_OFFSET + RING_DATA_SIZE)
@@ -21,5 +21,5 @@ typedef struct {
     volatile uint32_t host_ready;    /* host: 1 = waiting for / reading a stream */
     volatile uint32_t game_attached; /* game: 1 = streaming, 2 = gave up (host stalled) */
     volatile uint32_t host_heartbeat;/* host increments while alive */
-    volatile uint32_t pad1;
+    volatile uint32_t host_frame;    /* host: last frame number shown in the window */
 } ring_header;

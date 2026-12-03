@@ -170,7 +170,21 @@ static void keep_active_install(void)
     if (!w) return;
     g_game_wnd = w;
     g_orig_wndproc = (WNDPROC)SetWindowLongPtrA(w, GWLP_WNDPROC, (LONG_PTR)keep_active_proc);
+    /* the game may already have seen a deactivation: tell it it is active again */
+    PostMessageA(w, WM_ACTIVATEAPP, TRUE, 0);
+    PostMessageA(w, WM_ACTIVATE, WA_ACTIVE, 0);
     if (g_log) fprintf(g_log, "# keep-active: subclassed window %p\n", (void *)w);
+}
+
+/* polls for the game window from its own thread, so it works even if the game is already paused */
+static DWORD WINAPI keep_active_thread(LPVOID unused)
+{
+    (void)unused;
+    for (int i = 0; i < 1200 && !g_orig_wndproc; i++) {
+        keep_active_install();
+        Sleep(50);
+    }
+    return 0;
 }
 
 /* Keys are DirectInput scancodes (DIK_*), injected through the input proxy
@@ -369,7 +383,7 @@ void __cdecl rnd_log_call(void *self, int idx, uint32_t *args)
     if (idx == M_SET_PROJECTION && g_widescreen) fix_projection(self, args);
     if (idx == M_PRESENT) {
         g_frame++;
-        if (!g_orig_wndproc && (g_frame & 15) == 0) keep_active_install();
+        if (!g_orig_wndproc) keep_active_install();
         for (int i = 0; i < g_ncur; i++)
             if (g_cur_frame[i] == g_frame) do_cursor(i);
         for (int i = 0; i < g_nmouse; i++)
@@ -422,6 +436,7 @@ __declspec(dllexport) void *__cdecl createIRenderer(void *host)
         g_new_vtbl[i] = rnd_thunks[i];
     }
     *(void ***)obj = g_new_vtbl;   /* object layout untouched, only the vptr changes */
+    if (g_keep_active) CloseHandle(CreateThread(NULL, 0, keep_active_thread, NULL, 0, NULL));
 
     if (g_log) fprintf(g_log, "# createIRenderer(host=%p) -> obj=%p orig_vtbl=%p\n", host, obj, (void *)vt);
     return obj;

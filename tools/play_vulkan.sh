@@ -1,9 +1,9 @@
 #!/bin/bash
 # Play the work copy with the live Vulkan window (hta-vk) next to the game.
 # The game keeps running without focus (dxrender9 proxy); close either window to stop.
-# GPU for the Vulkan window: HTA_VK_DEVICE=integrated (default, safe) | discrete | cpu
+# GPU for the Vulkan window: HTA_VK_DEVICE=discrete (default, RTX) | integrated | cpu
 cd "$(dirname "$0")/.."
-DEV=${HTA_VK_DEVICE:-integrated}
+DEV=${HTA_VK_DEVICE:-discrete}
 case $DEV in
   integrated) ICD=/usr/share/vulkan/icd.d/intel_icd.json ;;
   cpu)        ICD=/usr/share/vulkan/icd.d/lvp_icd.json ;;

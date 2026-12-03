@@ -97,12 +97,14 @@ czasu, `robustBufferAccess`, przycinanie obszarów i wybór urządzenia.
 ### Okno na żywo (3.12.2026)
 
 ```bash
-tools/play_vulkan.sh                       # gra + okno Vulkana (domyślnie zintegrowane GPU)
-HTA_VK_DEVICE=discrete tools/play_vulkan.sh # na RTX (dopiero po testach na integrated)
+tools/play_vulkan.sh                         # gra + okno Vulkana na RTX
+HTA_VK_DEVICE=integrated tools/play_vulkan.sh # na zintegrowanym GPU
 ```
 
 Gra pisze strumień do `/dev/shm/hta_vk_ring`, host rysuje go w oknie SDL3. Zmierzone: ~61 kl./s
-(limit vsync) przy ~1800 draw callach na klatkę na Intel UHD 770. Gra działa bez fokusu
+(vsync) przy ~1800 draw callach na Intel UHD 770; **~156 kl./s na RTX 5080** (MAILBOX), bez Xid.
+Gra nie wyprzedza okna o więcej niż 2 klatki (jak limit kolejki klatek w D3D) - bez tego
+pierścień 256 MB pozwalał grze uciec o sekundy do przodu. Gra działa bez fokusu
 (proxy przechwytuje `WM_ACTIVATEAPP`/`WM_ACTIVATE`/`WM_KILLFOCUS`; `HTA_KEEP_ACTIVE=0` wyłącza).
 Bufory dynamiczne idą jako zapisy przy `Unlock` (bez odczytu z GPU); haki zasobów nigdy nie
 czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` → `out/live_*.ppm`.

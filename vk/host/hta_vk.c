@@ -29,6 +29,7 @@
 /* live mode (window) */
 static int g_live;
 static SDL_Window *g_window;
+static ring_header *g_ring_hdr;
 static VkSurfaceKHR g_surface;
 
 #define CHECK(x)                                                                              \
@@ -1014,7 +1015,7 @@ static VkSwapchainKHR g_swap;
 static VkImage g_swap_img[8];
 static uint32_t g_nswap, g_swap_w, g_swap_h;
 static VkFormat g_swap_fmt;
-static VkSemaphore g_acquire_sem, g_render_sem;
+static VkSemaphore g_acquire_sem, g_render_sem[8]; /* one "render done" semaphore per swapchain image */
 
 static void create_swapchain(void)
 {
@@ -1025,20 +1026,26 @@ static void create_swapchain(void)
     VkSurfaceFormatKHR fmts[32];
     vkGetPhysicalDeviceSurfaceFormatsKHR(phys, g_surface, &nf, fmts);
     VkSurfaceFormatKHR f = fmts[0];
-    for (uint32_t i = 0; i < nf; i++)
-        if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM) f = fmts[i];
+    for (uint32_t i = 0; i < nf; i++) /* only the core sRGB colour space (no VK_EXT_swapchain_colorspace) */
+        if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM && fmts[i].colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) f = fmts[i];
     int ww, wh;
     SDL_GetWindowSizeInPixels(g_window, &ww, &wh);
     VkExtent2D ext = caps.currentExtent.width != 0xFFFFFFFFu ? caps.currentExtent : (VkExtent2D){(uint32_t)ww, (uint32_t)wh};
     if (!ext.width || !ext.height) return;
     uint32_t count = caps.minImageCount + 1;
     if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
+    /* MAILBOX: newest frame wins, no tearing, lowest latency; FIFO is always available */
+    VkPresentModeKHR pmode = VK_PRESENT_MODE_FIFO_KHR, modes[8];
+    uint32_t nm = 8;
+    vkGetPhysicalDeviceSurfacePresentModesKHR(phys, g_surface, &nm, modes);
+    for (uint32_t i = 0; i < nm; i++)
+        if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) pmode = VK_PRESENT_MODE_MAILBOX_KHR;
     VkSwapchainKHR old = g_swap;
     VkSwapchainCreateInfoKHR ci = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = g_surface, .minImageCount = count,
                                    .imageFormat = f.format, .imageColorSpace = f.colorSpace, .imageExtent = ext, .imageArrayLayers = 1,
                                    .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                                    .preTransform = caps.currentTransform, .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
-                                   .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE, .oldSwapchain = old};
+                                   .presentMode = pmode, .clipped = VK_TRUE, .oldSwapchain = old};
     CHECK(vkCreateSwapchainKHR(dev, &ci, NULL, &g_swap));
     if (old) vkDestroySwapchainKHR(dev, old, NULL);
     g_nswap = 8;
@@ -1049,7 +1056,7 @@ static void create_swapchain(void)
     if (!g_acquire_sem) {
         VkSemaphoreCreateInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
         CHECK(vkCreateSemaphore(dev, &si, NULL, &g_acquire_sem));
-        CHECK(vkCreateSemaphore(dev, &si, NULL, &g_render_sem));
+        for (int i = 0; i < 8; i++) CHECK(vkCreateSemaphore(dev, &si, NULL, &g_render_sem[i]));
     }
 }
 
@@ -1092,12 +1099,12 @@ static void present_frame(void)
     VkPipelineStageFlags ws = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo sub = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = have ? 1 : 0, .pWaitSemaphores = &g_acquire_sem,
                         .pWaitDstStageMask = &ws, .commandBufferCount = 1, .pCommandBuffers = &fcb,
-                        .signalSemaphoreCount = have ? 1 : 0, .pSignalSemaphores = &g_render_sem};
+                        .signalSemaphoreCount = have ? 1 : 0, .pSignalSemaphores = &g_render_sem[idx]};
     CHECK(vkQueueSubmit(queue, 1, &sub, f));
     if (vkWaitForFences(dev, 1, &f, VK_TRUE, 2000000000ull) != VK_SUCCESS) die("GPU work did not finish - aborting to protect the system");
     vkDestroyFence(dev, f, NULL);
     if (have) {
-        VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_render_sem,
+        VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_render_sem[idx],
                                .swapchainCount = 1, .pSwapchains = &g_swap, .pImageIndices = &idx};
         VkResult pr = vkQueuePresentKHR(queue, &pi);
         if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) create_swapchain();
@@ -1125,6 +1132,7 @@ static void end_frame(uint32_t frame)
             vkCmdCopyImageToBuffer(fcb, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap.buf, 1, &c);
         }
         present_frame();
+        if (g_ring_hdr) __atomic_store_n(&g_ring_hdr->host_frame, frame, __ATOMIC_RELEASE);
         if (snap.buf) {
             char path[1024];
             snprintf(path, sizeof path, "%s/out/live_%06u.ppm", g_root, frame);
@@ -1520,6 +1528,7 @@ static void live_loop(void)
     uint8_t *mem = mmap(NULL, RING_FILE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (mem == MAP_FAILED) die("mmap ring failed");
     ring_header *rh = (ring_header *)mem;
+    g_ring_hdr = rh;
     const uint8_t *data = mem + RING_DATA_OFFSET;
     memset(rh, 0, sizeof *rh);
     rh->magic = RING_MAGIC;
