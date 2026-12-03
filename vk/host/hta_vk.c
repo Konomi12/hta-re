@@ -68,6 +68,8 @@ static void show_game_cursor(int show);
 static float post_sx(void);
 static float post_sy(void);
 static double now_s(void);
+static double g_t_pipe, g_t_shader; static int g_n_pipe, g_n_shader; /* this frame: pipeline / shader creation (hitch report) */
+static void hitch_report(uint32_t frame, double frame_s);
 static double g_t_gpu, g_t_idle;
 static double g_win_bytes; static uint32_t g_win_ops[64]; static double g_win_opbytes[64];
 static void in_push(uint32_t type, uint32_t a, uint32_t b);
@@ -368,6 +370,7 @@ typedef struct {
     int kind; /* 1 vb, 2 ib, 3 tex, 4 vs, 5 ps, 6 decl */
     buffer_t buf;
     uint8_t *cpu;     /* RAM copy of the buffer: never read mapped (write-combined) GPU memory */
+    uint32_t used_seq; /* g_frame_seq of the last frame that drew from this buffer */
     uint32_t cpu_cap;
     uint32_t size, format;
     image_t img;
@@ -503,6 +506,26 @@ static void cpu_copy_ensure(obj_t *o, uint32_t size)
     o->cpu_cap = o->cpu ? size : 0;
 }
 
+/* ---------- uploads without stalls ----------
+ * Frames are waited for at present, so everything in a frame's staging area is free again at the next
+ * begin_frame. Texture data is copied into this ring and the copy is recorded into the frame's command
+ * buffer (in order with the draws) instead of a separate submit + wait per mip level. */
+#define STAGE_SIZE (128u << 20)
+static buffer_t g_stage;
+static VkDeviceSize g_stage_off;
+static uint32_t g_frame_seq = 1;
+static void end_pass(void);
+static int stage_alloc(VkDeviceSize n, VkDeviceSize *off)
+{
+    if (!fcb || n > STAGE_SIZE) return 0;
+    if (!g_stage.buf) g_stage = make_buffer(STAGE_SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1);
+    VkDeviceSize o = (g_stage_off + 15) & ~(VkDeviceSize)15;
+    if (o + n > STAGE_SIZE) return 0; /* full this frame: caller uploads synchronously */
+    *off = o;
+    g_stage_off = o + n;
+    return 1;
+}
+
 static void upload_buffer(obj_t *o, const void *data, uint32_t size, VkBufferUsageFlags usage)
 {
     pool_put(&o->buf, usage, fcb != VK_NULL_HANDLE);
@@ -517,7 +540,7 @@ static void upload_buffer(obj_t *o, const void *data, uint32_t size, VkBufferUsa
 static void update_buffer(obj_t *o, uint32_t off, uint32_t flags, const void *data, uint32_t n, VkBufferUsageFlags usage)
 {
     if (!o || !o->buf.buf || (uint64_t)off + n > o->size) return;
-    if (fcb && !(flags & 0x1000)) {
+    if (fcb && !(flags & 0x1000) && o->used_seq == g_frame_seq) { /* only if a draw of this frame may read it */
         /* DISCARD: fresh buffer; plain write: copy-on-write - earlier draws of this frame keep the old data */
         buffer_t nb = pool_get(o->size, usage);
         if (!(flags & 0x2000) && o->cpu) memcpy(nb.map, o->cpu, o->size); /* source is the RAM copy */
@@ -616,13 +639,12 @@ static image_t solid_image(uint32_t rgba, int cube)
 static void def_tex(const uint32_t *p)
 {
     obj_t *o = get_obj(p[0], 3, 1);
-    if (o->has_img) {
-        vkDeviceWaitIdle(dev);
-        vkDestroyImageView(dev, o->img.view, NULL);
-        vkDestroyImage(dev, o->img.img, NULL);
-        vkFreeMemory(dev, o->img.mem, NULL);
+    if (o->has_img) { /* redefined: the old image dies after the frames that may use it */
+        dead_push(o->img.img, o->img.view, VK_NULL_HANDLE, o->img.mem, VK_NULL_HANDLE, VK_NULL_HANDLE);
+        memset(&o->img, 0, sizeof o->img);
         o->has_img = 0;
     }
+    if (o->hi.img) { dead_push(o->hi.img, o->hi.view, VK_NULL_HANDLE, o->hi.mem, VK_NULL_HANDLE, VK_NULL_HANDLE); memset(&o->hi, 0, sizeof o->hi); }
     o->tex_kind = p[1];
     o->tex_fmt = p[2];
     uint32_t usage = p[6];
@@ -634,13 +656,14 @@ static void def_tex(const uint32_t *p)
                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                             VK_IMAGE_ASPECT_COLOR_BIT, id);
         o->has_img = 1;
-        VkCommandBuffer cb = begin_once();
+        if (fcb) end_pass();
+        VkCommandBuffer cb = fcb ? fcb : begin_once();
         to_layout(cb, &o->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         VkClearColorValue black = {{0, 0, 0, 0}};
         VkImageSubresourceRange r = {VK_IMAGE_ASPECT_COLOR_BIT, 0, o->img.levels, 0, o->img.layers};
         vkCmdClearColorImage(cb, o->img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &r);
         to_layout(cb, &o->img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        end_once(cb);
+        if (cb != fcb) end_once(cb);
         return;
     }
     if (p[1] > 1 || o->is_rt || !tex_format(p[2], &fi)) {
@@ -654,9 +677,10 @@ static void def_tex(const uint32_t *p)
     o->img = make_image(fi.vk, w, h, levels, p[1] == 1, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                         VK_IMAGE_ASPECT_COLOR_BIT, fi.swz);
     o->has_img = 1;
-    VkCommandBuffer cb = begin_once();
+    if (fcb) end_pass();
+    VkCommandBuffer cb = fcb ? fcb : begin_once();
     to_layout(cb, &o->img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    end_once(cb);
+    if (cb != fcb) end_once(cb);
 }
 
 static void tex_level(const uint32_t *p, const uint8_t *data, uint32_t n)
@@ -667,8 +691,10 @@ static void tex_level(const uint32_t *p, const uint8_t *data, uint32_t n)
     fmtinfo fi;
     if (!tex_format(o->tex_fmt, &fi)) return;
     if (level >= o->img.levels) return;
-    buffer_t st = make_buffer(n, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1);
-    memcpy(st.map, data, n);
+    VkDeviceSize soff = 0;
+    int staged = stage_alloc(n, &soff);
+    buffer_t st = staged ? g_stage : make_buffer(n, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1);
+    memcpy((char *)st.map + soff, data, n);
     uint32_t row_texels = fi.block_bytes ? pitch / fi.block_bytes * 4 : pitch / fi.texel_bytes;
     uint32_t ew = w, eh = h;
     if (fi.block_bytes) { ew = (w + 3) & ~3u; eh = (h + 3) & ~3u; }
@@ -677,12 +703,14 @@ static void tex_level(const uint32_t *p, const uint8_t *data, uint32_t n)
     if (!mw) mw = 1;
     if (!mh) mh = 1;
     (void)ew; (void)eh;
-    VkBufferImageCopy c = {.bufferOffset = 0, .bufferRowLength = row_texels, .bufferImageHeight = 0,
+    VkBufferImageCopy c = {.bufferOffset = soff, .bufferRowLength = row_texels, .bufferImageHeight = 0,
                            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, face, 1}, .imageExtent = {mw, mh, 1}};
-    VkCommandBuffer cb = begin_once();
+    if (staged) end_pass(); /* transfers are recorded outside dynamic rendering */
+    VkCommandBuffer cb = staged ? fcb : begin_once();
     VkImageMemoryBarrier2 b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
-                               .dstAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                               .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                               .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .image = o->img.img,
                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, face, 1}};
     VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b};
@@ -691,8 +719,7 @@ static void tex_level(const uint32_t *p, const uint8_t *data, uint32_t n)
     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     vkCmdPipelineBarrier2(cb, &di);
-    end_once(cb);
-    free_buffer(&st);
+    if (!staged) { end_once(cb); free_buffer(&st); }
 }
 
 /* ---------- shaders ---------- */
@@ -727,6 +754,8 @@ static void def_shader(uint32_t id, int ps, const void *code, uint32_t n)
     snprintf(base, sizeof base, "%s_%08x_m1", ps ? "ps" : "vs", fnv(code, n)); /* _m1: generator with motion vectors */
     snprintf(path, sizeof path, "%s/%s.spv", dir, base);
     if (access(path, R_OK) != 0) {
+        double t0 = now_s();
+        g_n_shader++;
         char bin[1200];
         snprintf(bin, sizeof bin, "%s/%s.bin", dir, base);
         FILE *f = fopen(bin, "wb");
@@ -735,6 +764,7 @@ static void def_shader(uint32_t id, int ps, const void *code, uint32_t n)
         snprintf(cmd, sizeof cmd, "python3 %s/tools/dxso2glsl.py %s %s >/dev/null && glslc --target-env=vulkan1.3 -O -o %s %s/%s.%s",
                  g_root, bin, dir, path, dir, base, ps ? "frag" : "vert");
         if (system(cmd) != 0) { fprintf(stderr, "shader %s failed to translate\n", base); return; }
+        g_t_shader += now_s() - t0;
     }
     size_t sn;
     uint32_t *spv = read_file(path, &sn);
@@ -939,7 +969,9 @@ static VkPipeline get_pipeline(obj_t *vs, obj_t *ps, obj_t *decl, uint32_t primt
                                         .pRasterizationState = &rsci, .pMultisampleState = &ms, .pDepthStencilState = &ds,
                                         .pColorBlendState = &cb, .pDynamicState = &dy, .layout = playout};
     VkPipeline p;
+    double t0 = now_s();
     CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gci, NULL, &p));
+    g_t_pipe += now_s() - t0; g_n_pipe++;
     if (npipes < 4096) pipes[npipes++] = (pentry){k, p};
     return p;
 }
@@ -1167,6 +1199,8 @@ static void begin_frame(void)
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     CHECK(vkBeginCommandBuffer(fcb, &bi));
     ubo_off = 0;
+    g_stage_off = 0;
+    g_frame_seq++;
     pool_frame_done();
     dead_flush();
     dlss_begin_frame();
@@ -2001,7 +2035,7 @@ static void end_frame(uint32_t frame)
         static uint32_t nframes;
         static double t_win, t_last, worst, cpu0;
         double t = now_s();
-        if (t_last > 0) { double dt = t - t_last; if (dt > worst) worst = dt; }
+        if (t_last > 0) { double dt = t - t_last; if (dt > worst) worst = dt; hitch_report(frame, dt); }
         if (!t_win) { t_win = t; cpu0 = 0; }
         t_last = t;
         if (++nframes % 60 == 0) {
@@ -2292,6 +2326,7 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     VkDeviceSize offs[17], strides[17];
     for (int s = 0; s < 16; s++) {
         obj_t *vb = get_obj(stream_vb[s], 1, 0);
+        if (vb) vb->used_seq = g_frame_seq;
         bufs[s] = vb && vb->buf.buf ? vb->buf.buf : zero_vb.buf;
         offs[s] = vb && vb->buf.buf ? stream_off[s] : 0;
         strides[s] = vb && vb->buf.buf ? stream_stride[s] : 0;
@@ -2345,6 +2380,7 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     uint32_t nverts = prim_vertices(pt, count);
     if (indexed) {
         obj_t *ib = get_obj(cur_ib, 2, 0);
+        if (ib) ib->used_seq = g_frame_seq;
         if (!ib || !ib->buf.buf) { frame_skipped_other++; return; }
         uint32_t isz = ib->format == 102 ? 4 : 2;
         if ((uint64_t)(start + nverts) * isz > ib->size) { frame_skipped_other++; return; }
@@ -2391,11 +2427,30 @@ static double g_op_time[64];
 static uint32_t g_op_count[64];
 static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static void process_record_(uint32_t op, uint32_t len, const uint8_t *pb);
+static double g_fop_time[64];   /* this frame, for the hitch report */
+static uint32_t g_fop_count[64];
 static void process_record(uint32_t op, uint32_t len, const uint8_t *pb)
 {
     double t = now_s();
     process_record_(op, len, pb);
-    if (op < 64) { g_op_time[op] += now_s() - t; g_op_count[op]++; }
+    if (op < 64) { double d = now_s() - t; g_op_time[op] += d; g_op_count[op]++; g_fop_time[op] += d; g_fop_count[op]++; }
+}
+/* live: report frames that took long on the host and what they spent the time on */
+static void hitch_report(uint32_t frame, double frame_s)
+{
+    if (frame_s > 0.05) {
+        int top[3] = {-1, -1, -1};
+        for (int i = 0; i < 64; i++)
+            for (int k = 0; k < 3; k++)
+                if (top[k] < 0 || g_fop_time[i] > g_fop_time[top[k]]) { for (int m = 2; m > k; m--) top[m] = top[m - 1]; top[k] = i; break; }
+        fprintf(stderr, "hitch: frame %u took %.0f ms | shaders %d (%.0f ms) pipelines %d (%.0f ms)", frame, frame_s * 1000, g_n_shader,
+                g_t_shader * 1000, g_n_pipe, g_t_pipe * 1000);
+        for (int k = 0; k < 3; k++)
+            if (top[k] >= 0 && g_fop_time[top[k]] > 0.001) fprintf(stderr, " | op %d x%u %.0f ms", top[k], g_fop_count[top[k]], g_fop_time[top[k]] * 1000);
+        fprintf(stderr, "\n");
+    }
+    memset(g_fop_time, 0, sizeof g_fop_time); memset(g_fop_count, 0, sizeof g_fop_count);
+    g_t_pipe = g_t_shader = 0; g_n_pipe = g_n_shader = 0;
 }
 static void print_profile(void)
 {

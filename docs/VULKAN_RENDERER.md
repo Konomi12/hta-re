@@ -144,6 +144,16 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
 - Test bez DLSS: `HTA_VK_MVTEST=1` (z ruchem obiektów) / `=2` (tylko kamera) zapisuje
   `mv_<klatka>.ppm` (128 = brak ruchu, 8 poziomów na piksel; czerwony x, zielony y).
 
+### Przycięcia przy wczytywaniu (3.12.2026)
+
+- Przyczyna: każdy poziom mip tekstury był wysyłany osobnym command bufferem z czekaniem na GPU
+  (~0,7 ms), a każda aktualizacja vertex buffera alokowała nową pamięć — przy wczytywaniu
+  setek tekstur dawało to zatrzymania 0,5–1 s.
+- Teraz: dane tekstur idą przez pierścień staging (128 MB na klatkę) i kopie są nagrywane
+  w command bufferze klatki; bufor nieużyty jeszcze w tej klatce jest nadpisywany w miejscu;
+  ponowne `DEF_TEX` nie robi `vkDeviceWaitIdle`.
+- W logu hosta `hitch: ...` opisuje każdą klatkę > 50 ms (shadery, pipeline'y, najdroższe rekordy).
+
 Diagnostyka hosta: `HTA_VK_FLAT=1` (geometria jednolitym kolorem), `HTA_VK_NOCULL=1`.
 
 ## Narzędzia
