@@ -1,4 +1,35 @@
-# hta-re — Hard Truck Apocalypse / Ex Machina: rekompilacja i unowocześnienie
+# hta-re — Hard Truck Apocalypse / Ex Machina: Vulkan renderer, mod loader, reverse engineering
+
+**English summary.** A community project that modernizes *Hard Truck Apocalypse* (Ex Machina, Targem 2005)
+on Linux without touching the game logic:
+
+- **Vulkan renderer** (`vk/host/hta_vk`): the game's Direct3D 9 calls are streamed from the game process
+  (Wine/Proton) into a native 64-bit Vulkan program and rendered in its own window — matches the original
+  D3D9 image within ~1/255 per pixel, ~240+ FPS on an RTX 5080.
+- **FSR 1 upscaling** (AMD FidelityFX, MIT) with render-scale presets, **F1 settings menu** (upscaler,
+  quality, sharpness, VSync, fullscreen, FPS limit). DLSS is planned (needs motion vectors).
+- **Input from the Vulkan window** (keyboard, mouse, F10 mouse capture for the camera); the D3D9 window is hidden.
+- **Mod loader**: `game/mods/<name>/data/...` overrides any game file (missions, scripts, textures, models).
+- Tools: `.gam` → glTF model converter, D3D9 shader bytecode → GLSL translator, Ghidra scripts, notes.
+
+**No game files are included.** You need your own copy (Steam/GOG).
+
+### Quick start (Linux)
+Requirements: Vulkan driver, `umu-run` (umu-launcher), `python3` with `pefile`, `glslc` (shaderc), SDL3,
+`rsync`. Building from source also needs `i686-w64-mingw32-gcc` and `gcc`.
+
+```bash
+tools/install_game.sh "/path/to/Hard Truck Apocalypse"   # makes a modded copy in ./game (original untouched)
+tools/play_vulkan.sh                                      # game + Vulkan window; F1 = settings, F10 = mouse capture
+```
+Set `PROTONPATH` (or put it in `local.env`) to choose the Proton build; default is the latest GE-Proton.
+
+License: GPL-3.0 (see `LICENSE`). Third party: AMD FidelityFX FSR 1 headers (MIT, `vk/third_party/fsr1`).
+This project is not affiliated with Targem, Buka or 1C.
+
+---
+
+## Opis po polsku
 
 Projekt odtwarzania i unowocześniania silnika gry *Hard Truck Apocalypse* (Targem, 2005,
 wersja Steam v1.03). Repozytorium **nie zawiera żadnych plików gry** — do działania potrzebna

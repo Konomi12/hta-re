@@ -15,3 +15,9 @@ prefix/
 run_proton.log
 ghidra/log_*.txt
 hta_ref_*.bgra
+local.env
+dist/
+game/
+prefix/
+ext/
+out/

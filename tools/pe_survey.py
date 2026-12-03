@@ -1,3 +1,4 @@
+import os
 #!/usr/bin/env python3
 """Survey PE binaries: sections, imports, exports, RTTI class names, source file refs.
 usage: pe_survey.py <file.exe|dll> [...]"""
@@ -51,7 +52,7 @@ if __name__ == "__main__":
     for p in sys.argv[1:]:
         rtti, srcs = survey(p)
         base = p.split("/")[-1]
-        with open(f"/home/konomi/hta-re/notes/{base}.rtti.txt", "w") as f:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "notes", f"{base}.rtti.txt"), "w") as f:
             f.write("\n".join(rtti))
-        with open(f"/home/konomi/hta-re/notes/{base}.sources.txt", "w") as f:
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "notes", f"{base}.sources.txt"), "w") as f:
             f.write("\n".join(srcs))

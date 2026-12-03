@@ -29,6 +29,19 @@
 /* live mode (window) */
 static int g_live;
 static SDL_Window *g_window;
+typedef struct {
+    int upscaler;   /* 0 off (bilinear), 1 FSR 1, 2 DLSS */
+    int quality;    /* render scale: 0 native, 1 quality 67%, 2 balanced 58%, 3 performance 50%, 4 ultra perf 33% */
+    int sharpness;  /* RCAS 0..10 (0 = sharpest) */
+    int vsync;      /* 0 off (mailbox), 1 on (fifo) */
+    int fullscreen;
+    int fps_limit;  /* 0 none, else frames per second */
+} hta_settings;
+static hta_settings g_set = {1, 0, 2, 0, 0, 0};
+static const float k_scale[5] = {1.0f, 0.667f, 0.58f, 0.5f, 0.333f};
+static const char *k_quality[5] = {"Native (100%)", "Quality (67%)", "Balanced (58%)", "Performance (50%)", "Ultra perf. (33%)"};
+static const int k_fps[5] = {0, 60, 120, 144, 240};
+static int g_present_dirty; /* vsync changed: recreate swapchain */
 static ring_header *g_ring_hdr;
 static double now_s(void);
 static double g_t_gpu, g_t_idle;
@@ -1114,7 +1127,7 @@ static void create_swapchain(void)
     VkPresentModeKHR pmode = VK_PRESENT_MODE_FIFO_KHR, modes[8];
     uint32_t nm = 8;
     vkGetPhysicalDeviceSurfacePresentModesKHR(phys, g_surface, &nm, modes);
-    for (uint32_t i = 0; i < nm; i++)
+    for (uint32_t i = 0; i < nm && !g_set.vsync; i++)
         if (modes[i] == VK_PRESENT_MODE_MAILBOX_KHR) pmode = VK_PRESENT_MODE_MAILBOX_KHR;
     VkSwapchainKHR old = g_swap;
     VkSwapchainCreateInfoKHR ci = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = g_surface, .minImageCount = count,
@@ -1137,9 +1150,253 @@ static void create_swapchain(void)
 }
 
 /* finishes the frame command buffer: game image -> window (aspect kept), submit, present */
+
+/* ======================= settings (F1 menu) ======================= */
+
+static void settings_path(char *out, size_t n) { snprintf(out, n, "%s/game/hta_vk.cfg", g_root); }
+static void settings_load(void)
+{
+    char path[1024];
+    settings_path(path, sizeof path);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+        int v;
+        if (sscanf(line, "upscaler=%d", &v) == 1) g_set.upscaler = v;
+        else if (sscanf(line, "quality=%d", &v) == 1) g_set.quality = v;
+        else if (sscanf(line, "sharpness=%d", &v) == 1) g_set.sharpness = v;
+        else if (sscanf(line, "vsync=%d", &v) == 1) g_set.vsync = v;
+        else if (sscanf(line, "fullscreen=%d", &v) == 1) g_set.fullscreen = v;
+        else if (sscanf(line, "fps_limit=%d", &v) == 1) g_set.fps_limit = v;
+    }
+    fclose(f);
+    if (g_set.quality < 0 || g_set.quality > 4) g_set.quality = 0;
+    if (g_set.upscaler > 1) g_set.upscaler = 1; /* DLSS not available yet: use FSR */
+}
+static void settings_save(void)
+{
+    char path[1024];
+    settings_path(path, sizeof path);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    int ow = 0, oh = 0;
+    SDL_DisplayID d = g_window ? SDL_GetDisplayForWindow(g_window) : 0;
+    const SDL_DisplayMode *m = d ? SDL_GetDesktopDisplayMode(d) : NULL;
+    if (m) { ow = (int)(m->w * m->pixel_density); oh = (int)(m->h * m->pixel_density); }
+    fprintf(f, "# hta-vk settings (F1 menu). quality = render scale, applied when the game starts\n");
+    fprintf(f, "upscaler=%d\nquality=%d\nsharpness=%d\nvsync=%d\nfullscreen=%d\nfps_limit=%d\n", g_set.upscaler, g_set.quality,
+            g_set.sharpness, g_set.vsync, g_set.fullscreen, g_set.fps_limit);
+    if (ow) fprintf(f, "output_w=%d\noutput_h=%d\nrender_w=%d\nrender_h=%d\n", ow, oh, (int)(ow * k_scale[g_set.quality]) & ~1,
+                    (int)(oh * k_scale[g_set.quality]) & ~1);
+    fclose(f);
+}
+
+/* ======================= FSR 1 ======================= */
+void hta_fsr_easu_con(uint32_t c[16], float in_w, float in_h, float out_w, float out_h);
+void hta_fsr_rcas_con(uint32_t c[4], float sharpness_stops);
+static VkPipeline g_fsr_easu, g_fsr_rcas;
+static VkPipelineLayout g_fsr_layout;
+static VkDescriptorSetLayout g_fsr_dsl;
+static VkDescriptorPool g_fsr_pool;
+static VkDescriptorSet g_fsr_set[2];
+static VkSampler g_fsr_sampler;
+static image_t g_fsr_mid, g_fsr_out;
+
+static VkShaderModule load_spv(const char *name)
+{
+    char path[1024];
+    snprintf(path, sizeof path, "%s/out/%s", g_root, name);
+    size_t sn;
+    uint32_t *spv = read_file(path, &sn);
+    if (!spv) die("missing %s (make -C vk/host shaders)", path);
+    VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sn, .pCode = spv};
+    VkShaderModule m;
+    CHECK(vkCreateShaderModule(dev, &ci, NULL, &m));
+    free(spv);
+    return m;
+}
+
+static void fsr_init(void)
+{
+    if (g_fsr_easu) return;
+    VkDescriptorSetLayoutBinding b[2] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT},
+                                         {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT}};
+    VkDescriptorSetLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = b};
+    CHECK(vkCreateDescriptorSetLayout(dev, &lci, NULL, &g_fsr_dsl));
+    VkPushConstantRange pc = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 64};
+    VkPipelineLayoutCreateInfo pci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &g_fsr_dsl,
+                                      .pushConstantRangeCount = 1, .pPushConstantRanges = &pc};
+    CHECK(vkCreatePipelineLayout(dev, &pci, NULL, &g_fsr_layout));
+    const char *names[2] = {"fsr_easu.spv", "fsr_rcas.spv"};
+    VkPipeline *out[2] = {&g_fsr_easu, &g_fsr_rcas};
+    for (int i = 0; i < 2; i++) {
+        VkShaderModule m = load_spv(names[i]);
+        VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                                          .stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main"},
+                                          .layout = g_fsr_layout};
+        CHECK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, NULL, out[i]));
+        vkDestroyShaderModule(dev, m, NULL);
+    }
+    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2}};
+    VkDescriptorPoolCreateInfo dci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 2, .poolSizeCount = 2, .pPoolSizes = ps};
+    CHECK(vkCreateDescriptorPool(dev, &dci, NULL, &g_fsr_pool));
+    VkDescriptorSetLayout ls[2] = {g_fsr_dsl, g_fsr_dsl};
+    VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = g_fsr_pool, .descriptorSetCount = 2, .pSetLayouts = ls};
+    CHECK(vkAllocateDescriptorSets(dev, &ai, g_fsr_set));
+    VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
+                               .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                               .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .maxLod = 0};
+    CHECK(vkCreateSampler(dev, &sci, NULL, &g_fsr_sampler));
+}
+
+static void fsr_images(uint32_t w, uint32_t h)
+{
+    if (g_fsr_out.img && g_fsr_out.w == w && g_fsr_out.h == h) return;
+    vkDeviceWaitIdle(dev);
+    image_t *ims[2] = {&g_fsr_mid, &g_fsr_out};
+    for (int i = 0; i < 2; i++)
+        if (ims[i]->img) { vkDestroyImageView(dev, ims[i]->view, NULL); vkDestroyImage(dev, ims[i]->img, NULL); vkFreeMemory(dev, ims[i]->mem, NULL); }
+    VkComponentMapping id = SWZ_ID;
+    g_fsr_mid = make_image(VK_FORMAT_R8G8B8A8_UNORM, w, h, 1, 0, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, id);
+    g_fsr_out = make_image(VK_FORMAT_R8G8B8A8_UNORM, w, h, 1, 0, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, id);
+}
+
+/* color (game resolution) -> EASU -> RCAS -> g_fsr_out (w x h, TRANSFER_SRC) */
+static void fsr_run(uint32_t w, uint32_t h)
+{
+    fsr_init();
+    fsr_images(w, h);
+    to_layout(fcb, &color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    to_layout(fcb, &g_fsr_mid, VK_IMAGE_LAYOUT_GENERAL);
+    to_layout(fcb, &g_fsr_out, VK_IMAGE_LAYOUT_GENERAL);
+    VkDescriptorImageInfo in0 = {g_fsr_sampler, color.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo out0 = {VK_NULL_HANDLE, g_fsr_mid.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo in1 = {g_fsr_sampler, g_fsr_mid.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo out1 = {VK_NULL_HANDLE, g_fsr_out.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet wr[4] = {
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_fsr_set[0], .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &in0},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_fsr_set[0], .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &out0},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_fsr_set[1], .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &in1},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_fsr_set[1], .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &out1}};
+    vkUpdateDescriptorSets(dev, 4, wr, 0, NULL);
+    uint32_t con[16];
+    hta_fsr_easu_con(con, (float)bb_w, (float)bb_h, (float)w, (float)h);
+    vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_fsr_easu);
+    vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_fsr_layout, 0, 1, &g_fsr_set[0], 0, NULL);
+    vkCmdPushConstants(fcb, g_fsr_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 64, con);
+    vkCmdDispatch(fcb, (w + 7) / 8, (h + 7) / 8, 1);
+    VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                           .srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                           .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT};
+    VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
+    vkCmdPipelineBarrier2(fcb, &di);
+    uint32_t rc[16] = {0};
+    hta_fsr_rcas_con(rc, g_set.sharpness * 0.2f);
+    vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_fsr_rcas);
+    vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_fsr_layout, 0, 1, &g_fsr_set[1], 0, NULL);
+    vkCmdPushConstants(fcb, g_fsr_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 64, rc);
+    vkCmdDispatch(fcb, (w + 7) / 8, (h + 7) / 8, 1);
+    to_layout(fcb, &g_fsr_out, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+}
+
+/* ======================= F1 menu overlay ======================= */
+static int g_menu_open, g_menu_sel, g_menu_dirty = 1;
+static SDL_Surface *g_menu_surf;
+static SDL_Renderer *g_menu_ren;
+static image_t g_menu_img;
+static buffer_t g_menu_stage;
+#define MENU_W 560
+#define MENU_H 300
+#define MENU_ITEMS 7
+
+static void menu_render(void)
+{
+    if (!g_menu_surf) {
+        g_menu_surf = SDL_CreateSurface(MENU_W, MENU_H, SDL_PIXELFORMAT_ARGB8888);
+        g_menu_ren = SDL_CreateSoftwareRenderer(g_menu_surf);
+        SDL_SetRenderScale(g_menu_ren, 2.0f, 2.0f);
+    }
+    SDL_SetRenderDrawColor(g_menu_ren, 18, 18, 22, 255);
+    SDL_RenderClear(g_menu_ren);
+    SDL_SetRenderDrawColor(g_menu_ren, 230, 170, 40, 255);
+    SDL_RenderDebugText(g_menu_ren, 8, 6, "HTA Vulkan - ustawienia (F1)");
+    const char *ups[3] = {"wylaczony", "FSR 1", "DLSS"};
+    char line[MENU_ITEMS][96];
+    snprintf(line[0], 96, "Upscaler:    %s", ups[g_set.upscaler]);
+    snprintf(line[1], 96, "Jakosc:      %s *", k_quality[g_set.quality]);
+    snprintf(line[2], 96, "Ostrosc:     %d / 10", 10 - g_set.sharpness);
+    snprintf(line[3], 96, "VSync:       %s", g_set.vsync ? "wl." : "wyl.");
+    snprintf(line[4], 96, "Pelny ekran: %s", g_set.fullscreen ? "tak" : "nie");
+    if (g_set.fps_limit) snprintf(line[5], 96, "Limit kl/s:  %d", g_set.fps_limit);
+    else snprintf(line[5], 96, "Limit kl/s:  brak");
+    snprintf(line[6], 96, "Zamknij menu");
+    for (int i = 0; i < MENU_ITEMS; i++) {
+        if (i == g_menu_sel) SDL_SetRenderDrawColor(g_menu_ren, 255, 255, 255, 255);
+        else SDL_SetRenderDrawColor(g_menu_ren, 170, 170, 170, 255);
+        SDL_RenderDebugText(g_menu_ren, 8, 24 + i * 13, line[i]);
+        if (i == g_menu_sel) SDL_RenderDebugText(g_menu_ren, 0, 24 + i * 13, ">");
+    }
+    SDL_SetRenderDrawColor(g_menu_ren, 120, 120, 120, 255);
+    SDL_RenderDebugTextFormat(g_menu_ren, 8, 24 + MENU_ITEMS * 13 + 4, "gra: %ux%u  okno: %ux%u", bb_w, bb_h, g_swap_w, g_swap_h);
+    SDL_RenderDebugText(g_menu_ren, 8, 24 + MENU_ITEMS * 13 + 15, "* po restarcie gry. Strzalki, Enter, F1");
+    SDL_RenderPresent(g_menu_ren);
+    g_menu_dirty = 0;
+}
+
+/* blit the opaque menu panel into the top-left of the swapchain image (TRANSFER_DST) */
+static void menu_draw(VkImage swap_img)
+{
+    if (!g_menu_open) return;
+    if (!g_menu_img.img) {
+        VkComponentMapping id = SWZ_ID;
+        g_menu_img = make_image(VK_FORMAT_B8G8R8A8_UNORM, MENU_W, MENU_H, 1, 0, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT, id);
+        g_menu_stage = make_buffer(MENU_W * MENU_H * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1);
+        g_menu_dirty = 1;
+    }
+    if (g_menu_dirty) {
+        menu_render();
+        SDL_LockSurface(g_menu_surf);
+        for (int y = 0; y < MENU_H; y++)
+            memcpy((uint8_t *)g_menu_stage.map + y * MENU_W * 4, (uint8_t *)g_menu_surf->pixels + y * g_menu_surf->pitch, MENU_W * 4);
+        SDL_UnlockSurface(g_menu_surf);
+        to_layout(fcb, &g_menu_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy c = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {MENU_W, MENU_H, 1}};
+        vkCmdCopyBufferToImage(fcb, g_menu_stage.buf, g_menu_img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+    }
+    to_layout(fcb, &g_menu_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    uint32_t mw = MENU_W < g_swap_w ? MENU_W : g_swap_w, mh = MENU_H < g_swap_h ? MENU_H : g_swap_h;
+    VkImageCopy ic = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                      .dstOffset = {24, 24, 0}, .extent = {mw > 48 ? mw - 24 : mw, mh > 48 ? mh - 24 : mh, 1}};
+    if (g_swap_fmt == VK_FORMAT_B8G8R8A8_UNORM) vkCmdCopyImage(fcb, g_menu_img.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swap_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    else {
+        VkImageBlit bl = {.srcSubresource = ic.srcSubresource, .dstSubresource = ic.dstSubresource};
+        bl.srcOffsets[1] = (VkOffset3D){(int32_t)ic.extent.width, (int32_t)ic.extent.height, 1};
+        bl.dstOffsets[0] = (VkOffset3D){24, 24, 0};
+        bl.dstOffsets[1] = (VkOffset3D){24 + (int32_t)ic.extent.width, 24 + (int32_t)ic.extent.height, 1};
+        vkCmdBlitImage(fcb, g_menu_img.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swap_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_NEAREST);
+    }
+}
+
+static void menu_change(int dir) /* dir -1/+1 changes the selected value */
+{
+    switch (g_menu_sel) {
+    case 0: g_set.upscaler = !g_set.upscaler; break; /* DLSS joins once motion vectors exist */
+    case 1: g_set.quality = (g_set.quality + 5 + dir) % 5; break;
+    case 2: g_set.sharpness = g_set.sharpness - dir; if (g_set.sharpness < 0) g_set.sharpness = 0; if (g_set.sharpness > 10) g_set.sharpness = 10; break;
+    case 3: g_set.vsync = !g_set.vsync; g_present_dirty = 1; break;
+    case 4: g_set.fullscreen = !g_set.fullscreen; SDL_SetWindowFullscreen(g_window, g_set.fullscreen); break;
+    case 5: { int i = 0; while (i < 5 && k_fps[i] != g_set.fps_limit) i++; i = (i + 5 + dir) % 5; g_set.fps_limit = k_fps[i]; } break;
+    case 6: g_menu_open = 0; break;
+    }
+    g_menu_dirty = 1;
+    settings_save();
+}
+
 static void present_frame(void)
 {
-    if (!g_swap) create_swapchain();
+    if (!g_swap || g_present_dirty) { g_present_dirty = 0; create_swapchain(); }
     uint32_t idx = 0;
     VkResult r = g_swap ? vkAcquireNextImageKHR(dev, g_swap, 2000000000ull, g_acquire_sem, VK_NULL_HANDLE, &idx) : VK_ERROR_OUT_OF_DATE_KHR;
     int have = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
@@ -1158,10 +1415,19 @@ static void present_frame(void)
         float sx = (float)g_swap_w / bb_w, sy = (float)g_swap_h / bb_h, sc = sx < sy ? sx : sy;
         int32_t dw = (int32_t)(bb_w * sc), dh = (int32_t)(bb_h * sc), ox = ((int32_t)g_swap_w - dw) / 2, oy = ((int32_t)g_swap_h - dh) / 2;
         VkImageBlit bl = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}};
-        bl.srcOffsets[1] = (VkOffset3D){(int32_t)bb_w, (int32_t)bb_h, 1};
         bl.dstOffsets[0] = (VkOffset3D){ox, oy, 0};
         bl.dstOffsets[1] = (VkOffset3D){ox + dw, oy + dh, 1};
-        vkCmdBlitImage(fcb, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, si, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+        if (g_set.upscaler == 1 && dw > (int32_t)bb_w && dh > 0) { /* FSR only when upscaling */
+            /* FSR 1: EASU + RCAS straight to the output size, then a 1:1 copy into the window */
+            fsr_run((uint32_t)dw, (uint32_t)dh);
+            bl.srcOffsets[1] = (VkOffset3D){dw, dh, 1};
+            vkCmdBlitImage(fcb, g_fsr_out.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, si, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_NEAREST);
+        } else {
+            to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            bl.srcOffsets[1] = (VkOffset3D){(int32_t)bb_w, (int32_t)bb_h, 1};
+            vkCmdBlitImage(fcb, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, si, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+        }
+        menu_draw(si);
         b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
         b.dstAccessMask = 0;
         b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
@@ -1210,6 +1476,12 @@ static void end_frame(uint32_t frame)
             vkCmdCopyImageToBuffer(fcb, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap.buf, 1, &c);
         }
         present_frame();
+        if (g_set.fps_limit > 0) { /* simple frame limiter */
+            static double next;
+            double t = now_s(), period = 1.0 / g_set.fps_limit;
+            if (next > t) { struct timespec ts = {0, (long)((next - t) * 1e9)}; nanosleep(&ts, NULL); }
+            next = (next > t ? next : t) + period;
+        }
         if (g_ring_hdr) __atomic_store_n(&g_ring_hdr->host_frame, frame, __ATOMIC_RELEASE);
         /* test hook: HTA_VK_INPUT_SCRIPT="frame:type:a:b,..." injects input like the window would */
         static char *script;
@@ -1230,6 +1502,18 @@ static void end_frame(uint32_t frame)
             snprintf(path, sizeof path, "%s/out/live_%06u.ppm", g_root, frame);
             write_ppm(path, snap.map, bb_w, bb_h);
             free_buffer(&snap);
+            if (g_set.upscaler == 1 && g_fsr_out.img && g_fsr_out.w > bb_w) { /* also the upscaled output */
+                VkCommandBuffer cb = begin_once();
+                buffer_t o = make_buffer((VkDeviceSize)g_fsr_out.w * g_fsr_out.h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1);
+                VkBufferImageCopy c = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {g_fsr_out.w, g_fsr_out.h, 1}};
+                vkCmdCopyImageToBuffer(cb, g_fsr_out.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, o.buf, 1, &c);
+                end_once(cb);
+                uint8_t *px = o.map; /* RGBA -> BGRA for write_ppm */
+                for (size_t k = 0; k < (size_t)g_fsr_out.w * g_fsr_out.h; k++) { uint8_t t = px[k * 4]; px[k * 4] = px[k * 4 + 2]; px[k * 4 + 2] = t; }
+                snprintf(path, sizeof path, "%s/out/live_%06u_fsr.ppm", g_root, frame);
+                write_ppm(path, o.map, g_fsr_out.w, g_fsr_out.h);
+                free_buffer(&o);
+            }
         }
         /* stats over the last 60 frames: real fps, worst frame, and where the time went */
         static uint32_t nframes;
@@ -1786,6 +2070,24 @@ static int handle_event(const SDL_Event *ev)
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {
         int down = ev->type == SDL_EVENT_KEY_DOWN;
+        if (down && ev->key.scancode == SDL_SCANCODE_F1) {
+            g_menu_open = !g_menu_open;
+            g_menu_dirty = 1;
+            if (g_menu_open) release_all_keys();
+            return 1;
+        }
+        if (g_menu_open) { /* the menu owns the keyboard while open */
+            if (!down) return 1;
+            switch (ev->key.scancode) {
+            case SDL_SCANCODE_UP: g_menu_sel = (g_menu_sel + MENU_ITEMS - 1) % MENU_ITEMS; g_menu_dirty = 1; break;
+            case SDL_SCANCODE_DOWN: g_menu_sel = (g_menu_sel + 1) % MENU_ITEMS; g_menu_dirty = 1; break;
+            case SDL_SCANCODE_LEFT: menu_change(-1); break;
+            case SDL_SCANCODE_RIGHT: case SDL_SCANCODE_RETURN: menu_change(+1); break;
+            case SDL_SCANCODE_ESCAPE: g_menu_open = 0; break;
+            default: break;
+            }
+            return 1;
+        }
         if (down && ev->key.scancode == SDL_SCANCODE_F10 && !ev->key.repeat) {
             /* F10: capture the mouse for the camera / release it for menus */
             g_rel_mouse = !g_rel_mouse;
@@ -1843,6 +2145,9 @@ static void live_loop(void)
     rh->data_size = RING_DATA_SIZE;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     rh->host_ready = 1;
+    settings_load();
+    if (g_set.fullscreen) SDL_SetWindowFullscreen(g_window, true);
+    settings_save();
     fprintf(stderr, "live: waiting for the game (start it with HTA_STREAM=live)\n");
     int running = 1, attached = 0;
     while (running) {

@@ -1,0 +1,20 @@
+#version 450
+// FSR 1 RCAS (robust contrast adaptive sharpening) using AMD FidelityFX ffx_fsr1.h (MIT)
+#define A_GPU 1
+#define A_GLSL 1
+#include "ffx_a.h"
+layout(set = 0, binding = 0) uniform sampler2D InputTexture;
+layout(set = 0, binding = 1, rgba8) uniform writeonly image2D OutputTexture;
+layout(push_constant) uniform Con { uvec4 c0, c1, c2, c3; } con;
+AF4 FsrRcasLoadF(ASU2 p) { return texelFetch(InputTexture, p, 0); }
+void FsrRcasInputF(inout AF1 r, inout AF1 g, inout AF1 b) {}
+#define FSR_RCAS_F 1
+#include "ffx_fsr1.h"
+layout(local_size_x = 8, local_size_y = 8) in;
+void main() {
+    AU2 ip = AU2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(ip, AU2(imageSize(OutputTexture))))) return;
+    AF1 r, g, b;
+    FsrRcasF(r, g, b, ip, con.c0);
+    imageStore(OutputTexture, ASU2(ip), AF4(r, g, b, 1.0));
+}
