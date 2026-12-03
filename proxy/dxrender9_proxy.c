@@ -1,0 +1,246 @@
+/*
+ * Logging proxy for Ex Machina's dxrender9.dll.
+ *
+ * Loads the original as dxrender9_orig.dll, calls its createIRenderer(host),
+ * then replaces the returned object's vtable pointer with a copy whose entries
+ * point at generated thunks (thunks.S). Each thunk records the call and jumps
+ * to the original method with the stack untouched, so no signatures are needed.
+ *
+ * Output (next to the exe):
+ *   render_trace.log   first N calls per method with raw stack dwords, startup sequence
+ *   render_counts.tsv  per-method call counts, rewritten every few seconds and at exit
+ */
+#define COBJMACROS
+#include <windows.h>
+#include <d3d9.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define NMETHODS 347
+#define SEQ_LIMIT 4000     /* log every call for the first N calls (startup order) */
+#define PER_METHOD 8       /* then at most this many detailed lines per method */
+#define ARG_DWORDS 6
+
+typedef void *(__cdecl *create_fn)(void *host);
+
+void *rnd_orig_vtbl[NMETHODS];
+extern void *rnd_thunks[NMETHODS];
+static void *g_new_vtbl[NMETHODS];
+static unsigned char g_argbytes[NMETHODS];
+static volatile LONG g_counts[NMETHODS];
+static volatile LONG g_total;
+static FILE *g_log;
+static CRITICAL_SECTION g_cs;
+static DWORD g_last_dump;
+
+static void load_argbytes(void)
+{
+    /* generated from notes/irenderer_vtable.tsv (bytes of stack args per method) */
+    FILE *f = fopen("irenderer_vtable.tsv", "r");
+    char line[128];
+    if (!f) return;
+    while (fgets(line, sizeof line, f)) {
+        int idx, ab; unsigned addr;
+        if (sscanf(line, "%d\t0x%x\t%d", &idx, &addr, &ab) == 3 && idx >= 0 && idx < NMETHODS)
+            g_argbytes[idx] = (unsigned char)ab;
+    }
+    fclose(f);
+}
+
+static void dump_counts(void)
+{
+    FILE *f = fopen("render_counts.tsv", "w");
+    if (!f) return;
+    fprintf(f, "# total calls: %ld\n", g_total);
+    for (int i = 0; i < NMETHODS; i++)
+        if (g_counts[i]) fprintf(f, "%d\t0x%p\t%ld\n", i, rnd_orig_vtbl[i], g_counts[i]);
+    fclose(f);
+}
+
+/* ---- frame capture: HTA_CAPTURE="300,900,1500" -> shot_<frame>.bmp before Present (m222) ---- */
+#define M_PRESENT 222
+#define DEVICE_OFFSET 0x100
+static long g_capture_frames[32];
+static int g_ncapture;
+static long g_frame;
+
+static void parse_capture_env(void)
+{
+    char buf[512];
+    DWORD n = GetEnvironmentVariableA("HTA_CAPTURE", buf, sizeof buf);
+    if (!n || n >= sizeof buf) return;
+    for (char *t = strtok(buf, ","); t && g_ncapture < 32; t = strtok(NULL, ","))
+        g_capture_frames[g_ncapture++] = atol(t);
+}
+
+static void write_bmp(const char *path, const uint8_t *bits, int pitch, int w, int h)
+{
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    int row = w * 3, pad = (4 - row % 4) % 4, size = (row + pad) * h;
+    uint8_t hdr[54] = {'B', 'M'};
+    *(uint32_t *)(hdr + 2) = 54 + size; *(uint32_t *)(hdr + 10) = 54; *(uint32_t *)(hdr + 14) = 40;
+    *(int32_t *)(hdr + 18) = w; *(int32_t *)(hdr + 22) = h; *(uint16_t *)(hdr + 26) = 1;
+    *(uint16_t *)(hdr + 28) = 24; *(uint32_t *)(hdr + 34) = size;
+    fwrite(hdr, 1, 54, f);
+    uint8_t zero[3] = {0};
+    for (int y = h - 1; y >= 0; y--) {
+        const uint8_t *src = bits + (size_t)y * pitch;
+        for (int x = 0; x < w; x++) fwrite(src + x * 4, 1, 3, f);   /* X8R8G8B8 -> BGR */
+        fwrite(zero, 1, pad, f);
+    }
+    fclose(f);
+}
+
+static void capture(void *self)
+{
+    IDirect3DDevice9 *dev = *(IDirect3DDevice9 **)((char *)self + DEVICE_OFFSET);
+    IDirect3DSurface9 *bb = NULL, *sys = NULL;
+    D3DSURFACE_DESC d;
+    D3DLOCKED_RECT lr;
+    if (!dev || FAILED(IDirect3DDevice9_GetBackBuffer(dev, 0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) return;
+    IDirect3DSurface9_GetDesc(bb, &d);
+    if ((d.Format == D3DFMT_X8R8G8B8 || d.Format == D3DFMT_A8R8G8B8) &&
+        SUCCEEDED(IDirect3DDevice9_CreateOffscreenPlainSurface(dev, d.Width, d.Height, d.Format, D3DPOOL_SYSTEMMEM, &sys, NULL)) &&
+        SUCCEEDED(IDirect3DDevice9_GetRenderTargetData(dev, bb, sys)) &&
+        SUCCEEDED(IDirect3DSurface9_LockRect(sys, &lr, NULL, D3DLOCK_READONLY))) {
+        char name[64];
+        snprintf(name, sizeof name, "shot_%06ld.bmp", g_frame);
+        write_bmp(name, lr.pBits, lr.Pitch, d.Width, d.Height);
+        IDirect3DSurface9_UnlockRect(sys);
+    }
+    if (sys) IDirect3DSurface9_Release(sys);
+    IDirect3DSurface9_Release(bb);
+}
+
+/* ---- key injection: HTA_KEYS="300:13,320:13" -> post WM_KEYDOWN/UP(vk) to the game window at frame ---- */
+static long g_key_frames[64];
+static int g_key_vk[64];
+static int g_nkeys;
+
+static void parse_keys_env(void)
+{
+    char buf[1024];
+    DWORD n = GetEnvironmentVariableA("HTA_KEYS", buf, sizeof buf);
+    if (!n || n >= sizeof buf) return;
+    for (char *t = strtok(buf, ","); t && g_nkeys < 64; t = strtok(NULL, ",")) {
+        long fr; int vk;
+        if (sscanf(t, "%ld:%i", &fr, &vk) == 2) { g_key_frames[g_nkeys] = fr; g_key_vk[g_nkeys++] = vk; }
+    }
+}
+
+static BOOL CALLBACK find_wnd(HWND w, LPARAM out)
+{
+    DWORD pid;
+    GetWindowThreadProcessId(w, &pid);
+    if (pid == GetCurrentProcessId() && IsWindowVisible(w)) { *(HWND *)out = w; return FALSE; }
+    return TRUE;
+}
+
+/* Keys are DirectInput scancodes (DIK_*), injected through the input proxy
+ * (input_di8.dll export hta_inject_key). Press now, release a few frames later. */
+typedef int(__cdecl *inject_fn)(int dik, int pressed);
+static int g_release_dik[8];
+static long g_release_frame[8];
+
+static void inject_key(int dik)
+{
+    static inject_fn inj;
+    if (!inj) {
+        HMODULE h = GetModuleHandleA("input_di8.dll");
+        if (h) inj = (inject_fn)GetProcAddress(h, "hta_inject_key");
+    }
+    int ok = inj ? inj(dik, 1) : 0;
+    for (int i = 0; i < 8; i++)
+        if (!g_release_frame[i]) { g_release_frame[i] = g_frame + 4; g_release_dik[i] = dik; break; }
+    if (g_log) fprintf(g_log, "# frame %ld: inject DIK 0x%02x -> %s\n", g_frame, dik, ok ? "ok" : "NO INPUT PROXY");
+}
+
+static void release_keys(void)
+{
+    static inject_fn inj;
+    if (!inj) {
+        HMODULE h = GetModuleHandleA("input_di8.dll");
+        if (h) inj = (inject_fn)GetProcAddress(h, "hta_inject_key");
+    }
+    for (int i = 0; i < 8; i++)
+        if (g_release_frame[i] && g_release_frame[i] <= g_frame) {
+            if (inj) inj(g_release_dik[i], 0);
+            g_release_frame[i] = 0;
+        }
+}
+
+void __cdecl rnd_log_call(void *self, int idx, uint32_t *args)
+{
+    if (idx == M_PRESENT) {
+        g_frame++;
+        for (int i = 0; i < g_ncapture; i++)
+            if (g_capture_frames[i] == g_frame) capture(self);
+        release_keys();
+        for (int i = 0; i < g_nkeys; i++)
+            if (g_key_frames[i] == g_frame) inject_key(g_key_vk[i]);
+    }
+    LONG n = InterlockedIncrement(&g_counts[idx]);
+    LONG t = InterlockedIncrement(&g_total);
+    if (t <= SEQ_LIMIT || n <= PER_METHOD) {
+        int nargs = g_argbytes[idx] / 4;
+        if (nargs > ARG_DWORDS) nargs = ARG_DWORDS;
+        EnterCriticalSection(&g_cs);
+        if (g_log) {
+            fprintf(g_log, "%ld\tm%d\tthis=%p\tn=%ld", t, idx, self, n);
+            for (int a = 0; a < nargs; a++) fprintf(g_log, "\t%08x", args[a]);
+            fputc('\n', g_log);
+            if (t % 256 == 0) fflush(g_log);
+        }
+        LeaveCriticalSection(&g_cs);
+    }
+    if ((t & 0xFFF) == 0) {
+        DWORD now = GetTickCount();
+        if (now - g_last_dump > 3000) {
+            g_last_dump = now;
+            EnterCriticalSection(&g_cs);
+            dump_counts();
+            if (g_log) fflush(g_log);
+            LeaveCriticalSection(&g_cs);
+        }
+    }
+}
+
+__declspec(dllexport) void *__cdecl createIRenderer(void *host)
+{
+    HMODULE h = LoadLibraryA("dxrender9_orig.dll");
+    if (!h) { MessageBoxA(NULL, "dxrender9_orig.dll not found", "proxy", MB_OK); return NULL; }
+    create_fn create = (create_fn)GetProcAddress(h, "createIRenderer");
+    if (!create) return NULL;
+    void *obj = create(host);
+    if (!obj) return NULL;
+
+    void **vt = *(void ***)obj;
+    for (int i = 0; i < NMETHODS; i++) {
+        rnd_orig_vtbl[i] = vt[i];
+        g_new_vtbl[i] = rnd_thunks[i];
+    }
+    *(void ***)obj = g_new_vtbl;   /* object layout untouched, only the vptr changes */
+
+    if (g_log) fprintf(g_log, "# createIRenderer(host=%p) -> obj=%p orig_vtbl=%p\n", host, obj, (void *)vt);
+    return obj;
+}
+
+BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
+{
+    (void)inst; (void)reserved;
+    if (reason == DLL_PROCESS_ATTACH) {
+        InitializeCriticalSection(&g_cs);
+        g_log = fopen("render_trace.log", "w");
+        load_argbytes();
+        parse_capture_env();
+        parse_keys_env();
+        g_last_dump = GetTickCount();
+    } else if (reason == DLL_PROCESS_DETACH) {
+        dump_counts();
+        if (g_log) { fclose(g_log); g_log = NULL; }
+    }
+    return TRUE;
+}
