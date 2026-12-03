@@ -1007,7 +1007,6 @@ void stream_install(void **vtbl, IDirect3DDevice9 *dev)
         if (!g_ring || g_ring->magic != RING_MAGIC || g_ring->version != RING_VERSION) { g_ring = NULL; return; }
         g_ring_data = (uint8_t *)g_ring + RING_DATA_OFFSET;
         g_in = (ring_input *)((uint8_t *)g_ring + RING_INPUT_OFFSET);
-        }
         char d3d[8];
         g_no_d3d_draw = !(GetEnvironmentVariableA("HTA_D3D9_DRAW", d3d, sizeof d3d) && d3d[0] == '1');
     } else {
