@@ -44,4 +44,6 @@ enum {
     ST_IB_UPDATE,        /* id, offset, lock flags, data */
     ST_CLIPPLANE,        /* index, float[4] (clip space with shaders, world space with fixed function) */
     ST_DESTROY,          /* id, kind (1 vb, 2 ib, 3 texture, 4 vs, 5 ps, 6 decl, 7 surface) - the game released it */
+    ST_CURSOR,           /* hotspot x, y, w, h, BGRA pixels[w*h] (D3D SetCursorProperties) */
+    ST_CURSOR_SHOW,      /* show (D3D ShowCursor) */
 };

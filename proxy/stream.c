@@ -30,6 +30,7 @@ static FILE *g_out;
 static ring_header *g_ring; /* live mode */
 static uint8_t *g_ring_data;
 static int g_live;
+static void send_cursor(void);
 /* game-side profile (live): QPC ticks per category, written to stream_perf.log every 120 frames */
 static LARGE_INTEGER g_qf;
 static LONGLONG g_p_wait, g_p_ring, g_p_flush, g_p_rec;
@@ -785,6 +786,7 @@ static void snapshot(IDirect3DDevice9 *dev)
         float pl[4];
         if (SUCCEEDED(ORIG(56, pf_getclip)(dev, i, pl))) rec(ST_CLIPPLANE, &i, 4, pl, 16);
     }
+    send_cursor(); /* cursor set before streaming started */
     D3DVIEWPORT9 vp;
     if (SUCCEEDED(ORIG(48, pf_getvp)(dev, &vp))) REC(ST_VIEWPORT, vp.X, vp.Y, vp.Width, vp.Height, *(uint32_t *)&vp.MinZ, *(uint32_t *)&vp.MaxZ);
     IDirect3DSurface9 *rt = NULL;
@@ -1133,6 +1135,45 @@ static HRESULT WINAPI w_LightEnable(IDirect3DDevice9 *d, DWORD i, BOOL e)
     return ORIG(53, HRESULT(WINAPI *)(IDirect3DDevice9 *, DWORD, BOOL))(d, i, e);
 }
 
+/* ---- D3D hardware cursor -> shown by the Vulkan window as the system cursor ---- */
+static uint32_t *g_cur_px;
+static uint32_t g_cur_hdr[4]; /* hx, hy, w, h */
+static int g_cur_show = 1;
+static void send_cursor(void)
+{
+    if (g_cur_px) rec(ST_CURSOR, g_cur_hdr, sizeof g_cur_hdr, g_cur_px, g_cur_hdr[2] * g_cur_hdr[3] * 4);
+    uint32_t sh = (uint32_t)g_cur_show;
+    rec(ST_CURSOR_SHOW, &sh, 4, NULL, 0);
+}
+static HRESULT WINAPI w_SetCursorProperties(IDirect3DDevice9 *d, UINT hx, UINT hy, IDirect3DSurface9 *bmp)
+{
+    LOCK();
+    if (bmp) {
+        D3DSURFACE_DESC desc;
+        D3DLOCKED_RECT lr;
+        IDirect3DSurface9_GetDesc(bmp, &desc);
+        if (desc.Format == D3DFMT_A8R8G8B8 && desc.Width <= 256 && desc.Height <= 256 &&
+            SUCCEEDED(IDirect3DSurface9_LockRect(bmp, &lr, NULL, D3DLOCK_READONLY))) {
+            free(g_cur_px);
+            g_cur_px = malloc(desc.Width * desc.Height * 4);
+            for (UINT y = 0; y < desc.Height; y++) memcpy(g_cur_px + y * desc.Width, (char *)lr.pBits + y * lr.Pitch, desc.Width * 4);
+            IDirect3DSurface9_UnlockRect(bmp);
+            g_cur_hdr[0] = hx; g_cur_hdr[1] = hy; g_cur_hdr[2] = desc.Width; g_cur_hdr[3] = desc.Height;
+            if (ACTIVE) send_cursor();
+        }
+    }
+    UNLOCK();
+    return ORIG(10, HRESULT(WINAPI *)(IDirect3DDevice9 *, UINT, UINT, IDirect3DSurface9 *))(d, hx, hy, bmp);
+}
+static BOOL WINAPI w_ShowCursor(IDirect3DDevice9 *d, BOOL show)
+{
+    LOCK();
+    g_cur_show = show ? 1 : 0;
+    if (ACTIVE) { uint32_t sh = (uint32_t)g_cur_show; rec(ST_CURSOR_SHOW, &sh, 4, NULL, 0); }
+    UNLOCK();
+    return ORIG(12, BOOL(WINAPI *)(IDirect3DDevice9 *, BOOL))(d, show);
+}
+
 static HRESULT WINAPI w_SetClipPlane(IDirect3DDevice9 *d, DWORD i, const float *pl)
 {
     LOCK();
@@ -1198,4 +1239,6 @@ void stream_install(void **vtbl, IDirect3DDevice9 *dev)
     vtbl[53] = w_LightEnable;
     vtbl[34] = w_StretchRect;
     vtbl[55] = w_SetClipPlane;
+    vtbl[10] = w_SetCursorProperties;
+    vtbl[12] = w_ShowCursor;
 }

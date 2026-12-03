@@ -10,7 +10,10 @@ on Linux without touching the game logic:
   render-scale presets, **F1 settings menu** (upscaler, quality, sharpness, VSync, fullscreen, FPS limit).
   DLSS gets sub-pixel camera jitter and depth-reprojected motion vectors; post-processing and the whole
   HUD are drawn after DLSS at output resolution.
-- **Input from the Vulkan window** (keyboard, mouse, F10 mouse capture for the camera); the D3D9 window is hidden.
+- **Input from the Vulkan window** (keyboard, mouse, F10 mouse capture for the camera) with the **game's own
+  cursor**, and **gamepad support** (SDL3): RT/LT throttle/brake, left stick steering, right stick aim/camera
+  (and the menu cursor), RB/LB weapons (RB clicks in menus), A all weapons, X hand brake, Y camera, B/Start
+  Esc, Back book, D-pad map/inventory/quests/pick up, L3 horn, R3 reload, Guide = settings menu.
 - **Mod loader**: `game/mods/<name>/data/...` overrides any game file (missions, scripts, textures, models).
 - Tools: `.gam` → glTF model converter, D3D9 shader bytecode → GLSL translator, Ghidra scripts, notes.
 

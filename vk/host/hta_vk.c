@@ -25,6 +25,7 @@
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <time.h>
+#include <math.h>
 
 /* live mode (window) */
 static int g_live;
@@ -36,8 +37,9 @@ typedef struct {
     int vsync;      /* 0 off (mailbox), 1 on (fifo) */
     int fullscreen;
     int fps_limit;  /* 0 none, else frames per second */
+    int pad_sens;   /* gamepad right stick speed 1..10 */
 } hta_settings;
-static hta_settings g_set = {1, 0, 2, 0, 0, 0};
+static hta_settings g_set = {1, 0, 2, 0, 0, 0, 5};
 static const float k_scale[5] = {1.0f, 0.667f, 0.58f, 0.5f, 0.333f};
 static const char *k_quality[5] = {"Native (100%)", "Quality (67%)", "Balanced (58%)", "Performance (50%)", "Ultra perf. (33%)"};
 static const int k_fps[5] = {0, 60, 120, 144, 240};
@@ -56,6 +58,8 @@ static float g_jx, g_jy;
 static void dlss_point(void);
 static void dlss_begin_frame(void);
 static int dlss_trace(void);
+static void set_game_cursor(const uint32_t *hdr, const uint8_t *px);
+static void show_game_cursor(int show);
 /* after the DLSS point the back buffer is g_final: game viewports (render pixels) are scaled */
 static float post_sx(void);
 static float post_sy(void);
@@ -235,7 +239,7 @@ static void init_vulkan(void)
     Uint32 next = 0;
     const char *const *iext = NULL;
     if (g_live) {
-        if (!SDL_Init(SDL_INIT_VIDEO)) die("SDL_Init: %s", SDL_GetError());
+        if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) die("SDL_Init: %s", SDL_GetError());
         g_window = SDL_CreateWindow("Hard Truck Apocalypse (Vulkan) - F10: mysz do kamery", 1600, 900, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
         if (!g_window) die("SDL_CreateWindow: %s", SDL_GetError());
         iext = SDL_Vulkan_GetInstanceExtensions(&next);
@@ -1249,6 +1253,7 @@ static void settings_load(void)
         else if (sscanf(line, "vsync=%d", &v) == 1) g_set.vsync = v;
         else if (sscanf(line, "fullscreen=%d", &v) == 1) g_set.fullscreen = v;
         else if (sscanf(line, "fps_limit=%d", &v) == 1) g_set.fps_limit = v;
+        else if (sscanf(line, "pad_sens=%d", &v) == 1) g_set.pad_sens = v < 1 ? 1 : v > 10 ? 10 : v;
     }
     fclose(f);
     if (g_set.quality < 0 || g_set.quality > 4) g_set.quality = 0;
@@ -1265,8 +1270,8 @@ static void settings_save(void)
     const SDL_DisplayMode *m = d ? SDL_GetDesktopDisplayMode(d) : NULL;
     if (m) { ow = (int)(m->w * m->pixel_density); oh = (int)(m->h * m->pixel_density); }
     fprintf(f, "# hta-vk settings (F1 menu). quality = render scale, applied when the game starts\n");
-    fprintf(f, "upscaler=%d\nquality=%d\nsharpness=%d\nvsync=%d\nfullscreen=%d\nfps_limit=%d\n", g_set.upscaler, g_set.quality,
-            g_set.sharpness, g_set.vsync, g_set.fullscreen, g_set.fps_limit);
+    fprintf(f, "upscaler=%d\nquality=%d\nsharpness=%d\nvsync=%d\nfullscreen=%d\nfps_limit=%d\npad_sens=%d\n", g_set.upscaler, g_set.quality,
+            g_set.sharpness, g_set.vsync, g_set.fullscreen, g_set.fps_limit, g_set.pad_sens);
     if (ow) fprintf(f, "output_w=%d\noutput_h=%d\nrender_w=%d\nrender_h=%d\n", ow, oh, (int)(ow * k_scale[g_set.quality]) & ~1,
                     (int)(oh * k_scale[g_set.quality]) & ~1);
     fclose(f);
@@ -1578,8 +1583,8 @@ static SDL_Renderer *g_menu_ren;
 static image_t g_menu_img;
 static buffer_t g_menu_stage;
 #define MENU_W 560
-#define MENU_H 300
-#define MENU_ITEMS 7
+#define MENU_H 326
+#define MENU_ITEMS 8
 
 static void menu_render(void)
 {
@@ -1601,7 +1606,8 @@ static void menu_render(void)
     snprintf(line[4], 96, "Pelny ekran: %s", g_set.fullscreen ? "tak" : "nie");
     if (g_set.fps_limit) snprintf(line[5], 96, "Limit kl/s:  %d", g_set.fps_limit);
     else snprintf(line[5], 96, "Limit kl/s:  brak");
-    snprintf(line[6], 96, "Zamknij menu");
+    snprintf(line[6], 96, "Pad czulosc: %d / 10", g_set.pad_sens);
+    snprintf(line[7], 96, "Zamknij menu");
     for (int i = 0; i < MENU_ITEMS; i++) {
         if (i == g_menu_sel) SDL_SetRenderDrawColor(g_menu_ren, 255, 255, 255, 255);
         else SDL_SetRenderDrawColor(g_menu_ren, 170, 170, 170, 255);
@@ -1659,7 +1665,8 @@ static void menu_change(int dir) /* dir -1/+1 changes the selected value */
     case 3: g_set.vsync = !g_set.vsync; g_present_dirty = 1; break;
     case 4: g_set.fullscreen = !g_set.fullscreen; SDL_SetWindowFullscreen(g_window, g_set.fullscreen); break;
     case 5: { int i = 0; while (i < 5 && k_fps[i] != g_set.fps_limit) i++; i = (i + 5 + dir) % 5; g_set.fps_limit = k_fps[i]; } break;
-    case 6: g_menu_open = 0; break;
+    case 6: g_set.pad_sens += dir; if (g_set.pad_sens < 1) g_set.pad_sens = 1; if (g_set.pad_sens > 10) g_set.pad_sens = 10; break;
+    case 7: g_menu_open = 0; break;
     }
     g_menu_dirty = 1;
     settings_save();
@@ -2249,6 +2256,8 @@ static void process_record_(uint32_t op, uint32_t len, const uint8_t *pb)
             o->format = p[2];
         } break;
         case ST_DESTROY: if (!getenv("HTA_VK_NODESTROY")) destroy_obj(p[0], p[1]); break;
+        case ST_CURSOR: if (g_live && len >= 16) set_game_cursor(p, pb + 16); break;
+        case ST_CURSOR_SHOW: if (g_live) show_game_cursor((int)p[0]); break;
         case ST_CLIPPLANE: if (p[0] < 6) memcpy(clip_planes[p[0]], &p[1], 16); break;
         case ST_VB_UPDATE: update_buffer(get_obj(p[0], 1, 0), p[1], p[2], pb + 12, len - 12, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT); break;
         case ST_IB_UPDATE: update_buffer(get_obj(p[0], 2, 0), p[1], p[2], pb + 12, len - 12, VK_BUFFER_USAGE_INDEX_BUFFER_BIT); break;
@@ -2342,11 +2351,135 @@ static int sdl_to_dik(SDL_Scancode sc)
     }
 }
 
+/* key state merged from several sources (1 keyboard, 2 gamepad): press on first, release on last */
+static uint8_t g_key_src[512];
+static uint32_t g_mouse_btn, g_pad_btn;
+static void key_set(int dik, int src, int down)
+{
+    if (dik <= 0 || dik >= 512) return;
+    uint8_t old = g_key_src[dik];
+    uint8_t now = down ? (old | src) : (old & ~src);
+    g_key_src[dik] = now;
+    if (!old && now) in_push(IN_KEY, (uint32_t)dik, 1);
+    else if (old && !now) in_push(IN_KEY, (uint32_t)dik, 0);
+    g_keydown[dik] = now != 0;
+}
+static void buttons_push(void) { in_push(IN_BUTTONS, g_mouse_btn | g_pad_btn, 0); }
+
 static void release_all_keys(void)
 {
     for (int k = 0; k < 512; k++)
-        if (g_keydown[k]) { in_push(IN_KEY, (uint32_t)k, 0); g_keydown[k] = 0; }
-    in_push(IN_BUTTONS, 0, 0);
+        if (g_key_src[k]) { in_push(IN_KEY, (uint32_t)k, 0); g_key_src[k] = 0; g_keydown[k] = 0; }
+    g_mouse_btn = g_pad_btn = 0;
+    buttons_push();
+}
+
+/* ---- gamepad (SDL3): driving on triggers/left stick, aiming on the right stick ---- */
+static SDL_Gamepad *g_pad;
+static float g_axis[SDL_GAMEPAD_AXIS_COUNT];
+static float g_vcur_x = -1, g_vcur_y = -1, g_rel_acc_x, g_rel_acc_y;
+#define DIK_W 0x11
+#define DIK_S 0x1F
+#define DIK_A 0x1E
+#define DIK_D 0x20
+static int pad_button_dik(int b)
+{
+    switch (b) {
+    case SDL_GAMEPAD_BUTTON_SOUTH: return 0x39;         /* A: all weapons (Space) */
+    case SDL_GAMEPAD_BUTTON_WEST: return 0x25;          /* X: hand brake (K) */
+    case SDL_GAMEPAD_BUTTON_NORTH: return 0x2E;         /* Y: camera (C) */
+    case SDL_GAMEPAD_BUTTON_EAST: return 0x01;          /* B: Esc */
+    case SDL_GAMEPAD_BUTTON_START: return 0x01;         /* Start: game menu (Esc) */
+    case SDL_GAMEPAD_BUTTON_BACK: return 0x0F;          /* Back: book (Tab) */
+    case SDL_GAMEPAD_BUTTON_DPAD_UP: return 0x32;       /* map (M) */
+    case SDL_GAMEPAD_BUTTON_DPAD_DOWN: return 0x17;     /* inventory (I) */
+    case SDL_GAMEPAD_BUTTON_DPAD_LEFT: return 0x10;     /* quest log (Q) */
+    case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: return 0x22;    /* pick up all (G) */
+    case SDL_GAMEPAD_BUTTON_LEFT_STICK: return 0x23;    /* horn (H) */
+    case SDL_GAMEPAD_BUTTON_RIGHT_STICK: return 0x13;   /* reload (R) */
+    }
+    return 0;
+}
+static int pad_button_mouse(int b)
+{
+    if (b == SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER) return 1; /* RB: primary weapon / click */
+    if (b == SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) return 2;  /* LB: secondary weapon */
+    return 0;
+}
+static float stick(float v) { float a = fabsf(v); if (a < 0.15f) return 0; a = (a - 0.15f) / 0.85f; return copysignf(a * a, v); }
+
+static void window_to_game(float x, float y, uint32_t *gx, uint32_t *gy);
+/* called every loop iteration with the elapsed time */
+static void pad_update(double dt)
+{
+    if (!g_pad || g_menu_open) return;
+    float lx = g_axis[SDL_GAMEPAD_AXIS_LEFTX], ly = g_axis[SDL_GAMEPAD_AXIS_LEFTY];
+    float rt = g_axis[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER], lt = g_axis[SDL_GAMEPAD_AXIS_LEFT_TRIGGER];
+    /* digital keys with hysteresis */
+    #define HYST(cond_on, cond_off, dik) do { int on = g_key_src[dik] & 2; if (!on && (cond_on)) key_set(dik, 2, 1); else if (on && (cond_off)) key_set(dik, 2, 0); } while (0)
+    HYST(rt > 0.30f || ly < -0.45f, rt < 0.20f && ly > -0.30f, DIK_W);
+    HYST(lt > 0.30f || ly > 0.45f, lt < 0.20f && ly < 0.30f, DIK_S);
+    HYST(lx < -0.40f, lx > -0.25f, DIK_A);
+    HYST(lx > 0.40f, lx < 0.25f, DIK_D);
+    /* right stick -> mouse */
+    float sx = stick(g_axis[SDL_GAMEPAD_AXIS_RIGHTX]), sy = stick(g_axis[SDL_GAMEPAD_AXIS_RIGHTY]);
+    if (sx == 0 && sy == 0) return;
+    float speed = 150.0f * g_set.pad_sens; /* pixels per second at full tilt */
+    g_rel_acc_x += sx * speed * (float)dt;
+    g_rel_acc_y += sy * speed * (float)dt;
+    int dx = (int)g_rel_acc_x, dy = (int)g_rel_acc_y;
+    if (!dx && !dy) return;
+    g_rel_acc_x -= dx;
+    g_rel_acc_y -= dy;
+    in_push(IN_REL, (uint32_t)dx, (uint32_t)dy);
+    if (!g_rel_mouse && bb_w) { /* also move the menu/UI cursor */
+        if (g_vcur_x < 0) { g_vcur_x = bb_w / 2.0f; g_vcur_y = bb_h / 2.0f; }
+        g_vcur_x += dx; g_vcur_y += dy;
+        if (g_vcur_x < 0) g_vcur_x = 0;
+        if (g_vcur_y < 0) g_vcur_y = 0;
+        if (g_vcur_x > bb_w - 1) g_vcur_x = bb_w - 1;
+        if (g_vcur_y > bb_h - 1) g_vcur_y = bb_h - 1;
+        in_push(IN_CURSOR, (uint32_t)g_vcur_x, (uint32_t)g_vcur_y);
+        /* keep the system pointer over the same spot so the cursor image follows */
+        int ww, wh;
+        SDL_GetWindowSize(g_window, &ww, &wh);
+        float scx = (float)ww / bb_w, scy = (float)wh / bb_h, sc = scx < scy ? scx : scy;
+        float ox = (ww - bb_w * sc) / 2, oy = (wh - bb_h * sc) / 2;
+        SDL_WarpMouseInWindow(g_window, ox + g_vcur_x * sc, oy + g_vcur_y * sc);
+    }
+}
+
+/* ---- game cursor (D3D SetCursorProperties) shown as the window's system cursor ---- */
+static SDL_Cursor *g_game_cursor;
+static int g_game_cursor_show = 1;
+static void set_game_cursor(const uint32_t *hdr, const uint8_t *px)
+{
+    uint32_t hx = hdr[0], hy = hdr[1], w = hdr[2], h = hdr[3];
+    if (!w || !h || w > 256 || h > 256) return;
+    SDL_Surface *src = SDL_CreateSurfaceFrom((int)w, (int)h, SDL_PIXELFORMAT_ARGB8888, (void *)px, (int)w * 4);
+    if (!src) return;
+    float sc = 1.0f;
+    int ww, wh;
+    if (g_window && bb_w && SDL_GetWindowSizeInPixels(g_window, &ww, &wh)) {
+        float a = (float)ww / bb_w, b = (float)wh / bb_h;
+        sc = a < b ? a : b;
+    }
+    SDL_Surface *use = src;
+    if (sc > 1.05f || sc < 0.95f) use = SDL_ScaleSurface(src, (int)(w * sc + 0.5f), (int)(h * sc + 0.5f), SDL_SCALEMODE_LINEAR);
+    SDL_Cursor *c = use ? SDL_CreateColorCursor(use, (int)(hx * sc), (int)(hy * sc)) : NULL;
+    if (use && use != src) SDL_DestroySurface(use);
+    SDL_DestroySurface(src);
+    if (!c) return;
+    SDL_SetCursor(c);
+    { static int n; if (n++ < 3) fprintf(stderr, "live: game cursor %ux%u (hotspot %u,%u) scale %.2f\n", w, h, hx, hy, sc); }
+    if (g_game_cursor) SDL_DestroyCursor(g_game_cursor);
+    g_game_cursor = c;
+}
+static void show_game_cursor(int show)
+{
+    g_game_cursor_show = show;
+    if (g_rel_mouse) return;
+    if (show) SDL_ShowCursor(); else SDL_HideCursor();
 }
 
 /* window coordinates -> game back-buffer pixels (same letterboxing as present_frame) */
@@ -2368,7 +2501,6 @@ static void window_to_game(float x, float y, uint32_t *gx, uint32_t *gy)
 
 static int handle_event(const SDL_Event *ev)
 {
-    static uint32_t buttons;
     switch (ev->type) {
     case SDL_EVENT_QUIT: return 0;
     case SDL_EVENT_KEY_DOWN:
@@ -2396,12 +2528,12 @@ static int handle_event(const SDL_Event *ev)
             /* F10: capture the mouse for the camera / release it for menus */
             g_rel_mouse = !g_rel_mouse;
             SDL_SetWindowRelativeMouseMode(g_window, g_rel_mouse);
+            if (!g_rel_mouse) show_game_cursor(g_game_cursor_show);
             fprintf(stderr, "live: mouse %s\n", g_rel_mouse ? "captured (F10 releases)" : "released");
             return 1;
         }
         if (ev->key.repeat) return 1;
-        int dik = sdl_to_dik(ev->key.scancode);
-        if (dik && (g_keydown[dik] != down)) { g_keydown[dik] = (uint8_t)down; in_push(IN_KEY, (uint32_t)dik, (uint32_t)down); }
+        key_set(sdl_to_dik(ev->key.scancode), 1, down);
         return 1;
     }
     case SDL_EVENT_MOUSE_MOTION: {
@@ -2419,12 +2551,40 @@ static int handle_event(const SDL_Event *ev)
         uint32_t bit = ev->button.button == SDL_BUTTON_LEFT ? 1 : ev->button.button == SDL_BUTTON_RIGHT ? 2 : ev->button.button == SDL_BUTTON_MIDDLE ? 4 : 0;
         if (!bit) return 1;
         if (!g_rel_mouse) { uint32_t gx, gy; window_to_game(ev->button.x, ev->button.y, &gx, &gy); in_push(IN_CURSOR, gx, gy); }
-        buttons = ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN ? (buttons | bit) : (buttons & ~bit);
-        in_push(IN_BUTTONS, buttons, 0);
+        g_mouse_btn = ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN ? (g_mouse_btn | bit) : (g_mouse_btn & ~bit);
+        buttons_push();
         return 1;
     }
     case SDL_EVENT_MOUSE_WHEEL: in_push(IN_WHEEL, (uint32_t)(int)(ev->wheel.y * 120), 0); return 1;
-    case SDL_EVENT_WINDOW_FOCUS_LOST: buttons = 0; release_all_keys(); return 1;
+    case SDL_EVENT_WINDOW_FOCUS_LOST: release_all_keys(); return 1;
+    case SDL_EVENT_GAMEPAD_ADDED:
+        if (!g_pad) { g_pad = SDL_OpenGamepad(ev->gdevice.which); if (g_pad) fprintf(stderr, "live: gamepad %s\n", SDL_GetGamepadName(g_pad)); }
+        return 1;
+    case SDL_EVENT_GAMEPAD_REMOVED:
+        if (g_pad && SDL_GetGamepadID(g_pad) == ev->gdevice.which) { SDL_CloseGamepad(g_pad); g_pad = NULL; release_all_keys(); }
+        return 1;
+    case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+        if (ev->gaxis.axis < SDL_GAMEPAD_AXIS_COUNT) g_axis[ev->gaxis.axis] = ev->gaxis.value / 32767.0f;
+        return 1;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP: {
+        int down = ev->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+        if (g_menu_open && down) { /* the pad drives the F1 menu while it is open */
+            switch (ev->gbutton.button) {
+            case SDL_GAMEPAD_BUTTON_DPAD_UP: g_menu_sel = (g_menu_sel + MENU_ITEMS - 1) % MENU_ITEMS; g_menu_dirty = 1; break;
+            case SDL_GAMEPAD_BUTTON_DPAD_DOWN: g_menu_sel = (g_menu_sel + 1) % MENU_ITEMS; g_menu_dirty = 1; break;
+            case SDL_GAMEPAD_BUTTON_DPAD_LEFT: menu_change(-1); break;
+            case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: case SDL_GAMEPAD_BUTTON_SOUTH: menu_change(+1); break;
+            case SDL_GAMEPAD_BUTTON_EAST: case SDL_GAMEPAD_BUTTON_GUIDE: g_menu_open = 0; break;
+            }
+            return 1;
+        }
+        if (down && ev->gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE) { g_menu_open = 1; g_menu_dirty = 1; release_all_keys(); return 1; }
+        int mb = pad_button_mouse(ev->gbutton.button);
+        if (mb) { g_pad_btn = down ? (g_pad_btn | mb) : (g_pad_btn & ~mb); buttons_push(); return 1; }
+        key_set(pad_button_dik(ev->gbutton.button), 2, down);
+        return 1;
+    }
     }
     return 1;
 }
@@ -2467,8 +2627,10 @@ static void live_loop(void)
     settings_save();
     fprintf(stderr, "live: waiting for the game (start it with HTA_STREAM=live)\n");
     int running = 1, attached = 0;
+    double t_prev = now_s();
     while (running) {
         rh->host_heartbeat++;
+        { double t = now_s(); pad_update(t - t_prev); t_prev = t; }
         SDL_Event ev;
         while (SDL_PollEvent(&ev))
             if (!handle_event(&ev)) running = 0;
