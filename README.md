@@ -1,0 +1,57 @@
+# hta-re — Hard Truck Apocalypse / Ex Machina: rekompilacja i unowocześnienie
+
+Projekt odtwarzania i unowocześniania silnika gry *Hard Truck Apocalypse* (Targem, 2005,
+wersja Steam v1.03). Repozytorium **nie zawiera żadnych plików gry** — do działania potrzebna
+jest własna kopia (Steam/GOG).
+
+## Struktura
+
+| Ścieżka | Co to jest |
+|---|---|
+| `ROZPOZNANIE.md` | analiza plików wykonywalnych i danych |
+| `RAPORT_2026-12-03.md` | raport z nocnej sesji |
+| `docs/formats/gam.md` | format modeli `.gam` |
+| `notes/` | mapy interfejsów (IRenderer), listy klas/źródeł, liczniki wywołań |
+| `tools/ecbnt.py` | czytnik kontenera `ecbnt,t` (`.gam`, `.tile`) |
+| `tools/gam2gltf.py` | konwerter modeli `.gam` → glTF (`.glb`) z teksturami PNG |
+| `tools/render_glb.py` | podgląd `.glb` przez Blendera (headless) |
+| `tools/annotate_vtable.py` | opis metod vtable na podstawie dekompilacji Ghidry |
+| `tools/run_game.sh`, `tools/to_gameplay.sh` | uruchamianie kopii roboczej gry pod Protonem z automatycznym sterowaniem |
+| `proxy/` | DLL-e pośredniczące: `dxrender9.dll` (log, zrzuty, sterowanie, widescreen), `input_di8.dll` (wstrzykiwanie wejścia) |
+| `ghidra/scripts/` | skrypty Ghidry: eksport dekompilacji, tworzenie funkcji z vtable/adresów |
+
+Katalogi lokalne (poza gitem): `game/` (kopia robocza gry), `ext/` (Ghidra 12.2 + JDK 25),
+`ghidra/proj/` (projekt Ghidry), `decomp/` (24,5 tys. zdekompilowanych funkcji), `prefix/` (prefiks Wine), `out/`.
+
+## Szybki start
+
+```bash
+# konwersja modelu
+.venv/bin/python tools/gam2gltf.py game/data/models/vehicles/ural/cab01.gam out/cab01.glb --tex-dir textures
+
+# zbudowanie DLL-i pośredniczących (MinGW i686)
+cd proxy && python3 gen_thunks.py rnd 347 > thunks.S && \
+  i686-w64-mingw32-gcc -O2 -shared -static-libgcc -o dxrender9.dll dxrender9_proxy.c thunks.S dxrender9.def -Wl,--enable-stdcall-fixup && \
+  i686-w64-mingw32-gcc -O2 -shared -static-libgcc -o input_di8.dll input_di8_proxy.c input_di8.def
+
+# gra bez udziału człowieka aż do pierwszego poziomu, zrzut w klatce 16000
+tools/to_gameplay.sh 200 16000
+```
+
+Instalacja proxy w kopii roboczej: oryginały jako `dxrender9_orig.dll` / `input_di8_orig.dll`,
+proxy pod oryginalnymi nazwami, plus `irenderer_vtable.tsv` obok `hta.exe`.
+
+### Zmienne środowiskowe proxy
+
+| Zmienna | Działanie |
+|---|---|
+| `HTA_CAPTURE="300,900"` | zrzut bufora ramki (BMP) w podanych klatkach |
+| `HTA_KEYS="300:0x1c"` | naciśnięcie klawisza (kod DirectInput) w klatce |
+| `HTA_CURSOR="2500:838:223"` | pozycja kursora (WM_MOUSEMOVE) w klatce |
+| `HTA_MOUSE="2600:0:0:1"` | ruch myszy dx, dy i maska przycisków (DirectInput) |
+| `HTA_WIDESCREEN=0` | wyłącza poprawkę Hor+ |
+
+## Zasady
+
+- Nie commitujemy plików gry ani surowego wyjścia dekompilatora.
+- Kod piszemy od nowa na podstawie analizy działania gry.
