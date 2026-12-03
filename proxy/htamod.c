@@ -18,6 +18,8 @@
 #include <windows.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
+#include <stdint.h>
 
 #define MAX_MODS 64
 static char g_mods[MAX_MODS][96]; /* "mods\\name\\" */
@@ -319,6 +321,49 @@ static void load_modlist(void)
     for (int i = 0; i < n; i++) add_mod(names[i]);
 }
 
+/* ---- widescreen (Hor+) inside the game ----
+ * hta.exe builds the camera projection in FUN_0041d770; at 0x41d7d3 it computes
+ * m[0] = 1.0 / tan(FovX/4) with "fdivr dword ptr [0x9e6a94]" (a shared 1.0 constant).
+ * We point that one instruction at our own constant (4/3)/aspect, so the game's own matrix
+ * - and the view-frustum culling derived from it - covers the wider screen. */
+static float g_hor_scale = 1.0f;
+
+static int cfg_int(const char *txt, const char *key)
+{
+    const char *p = strstr(txt, key);
+    return p ? atoi(p + strlen(key)) : 0;
+}
+
+static void apply_widescreen(void)
+{
+    char ws[8];
+    /* off by default: at 16:9 the game already widens the view itself (measured m5/m0 ~ 2.03
+       for the driving camera); forcing Hor+ on top squeezes the image horizontally */
+    if (!(GetEnvironmentVariableA("HTA_HORPLUS", ws, sizeof ws) && ws[0] == '1')) return;
+    FILE *f = fopen("data\\config.cfg", "rb");
+    if (!f) return;
+    static char txt[65536];
+    size_t n = fread(txt, 1, sizeof txt - 1, f);
+    fclose(f);
+    txt[n] = 0;
+    int w = cfg_int(txt, "r_width=\""), h = cfg_int(txt, "r_height=\"");
+    if (w <= 0 || h <= 0) return;
+    float aspect = (float)w / (float)h;
+    if (aspect < 1.34f) return;
+    unsigned char *ins = (unsigned char *)0x41d7d3;
+    if (ins[0] != 0xd8 || ins[1] != 0x3d || *(DWORD *)(ins + 2) != 0x9e6a94) {
+        logf_("widescreen: unexpected code at 0x41d7d3, not patched\n");
+        return;
+    }
+    g_hor_scale = (4.0f / 3.0f) / aspect;
+    DWORD old;
+    VirtualProtect(ins + 2, 4, PAGE_EXECUTE_READWRITE, &old);
+    *(DWORD *)(ins + 2) = (DWORD)(uintptr_t)&g_hor_scale;
+    VirtualProtect(ins + 2, 4, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), ins, 6);
+    logf_("widescreen: %dx%d aspect %.3f, Hor+ scale %.4f\n", w, h, aspect, g_hor_scale);
+}
+
 __declspec(dllexport) int __cdecl htamod_init(void) { return g_nmods; }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
@@ -342,6 +387,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
     load_modlist();
     logf_("htamod: %d mod(s) active, game dir %s\n", g_nmods, g_cwd);
     for (int i = 0; i < g_nmods; i++) logf_("  [%d] %s\n", i, g_mods[i]);
+    apply_widescreen();
 
     const char *mods[] = {NULL, "msvcr71.dll", "msvcp71.dll", "mfc71.dll", "dxrender9_orig.dll",
                           "dxrender9.dll", "input_di8.dll", "sound.dll", "fmod.dll"};

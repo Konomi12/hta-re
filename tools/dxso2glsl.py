@@ -430,6 +430,8 @@ class Translator:
             for kind, n in sorted(self.ps_inputs):
                 loc = n if kind == "v" else 2 + n
                 L.append(f"layout(location = {loc}) in vec4 in_{kind}{n};")
+            L.append("layout(location = 10) in vec4 in_fog;")
+            L.append("layout(push_constant) uniform PK { int alphaFunc; float alphaRef; int fogOn; float pad; vec4 fogColor; } pk;")
             L.append("layout(location = 0) out vec4 out_frag;")
         else:
             for reg, (u, idx) in sorted(self.inputs.items()):
@@ -440,8 +442,12 @@ class Translator:
                 elif o.startswith("out_t"):
                     L.append(f"layout(location = {2 + int(o[5:])}) out vec4 {o};")
                 elif o == "out_fog":
-                    L.append("layout(location = 10) out vec4 out_fog;")
+                    pass
+        if not self.is_ps:
+            L.append("layout(location = 10) out vec4 out_fog;")
         L.append("void main() {")
+        if not self.is_ps:
+            L.append("    out_fog = vec4(1.0);")
         for t in sorted(self.temps):
             L.append(f"    vec4 r{t} = vec4(0.0);")
         if self.is_ps and self.major < 2:
@@ -460,10 +466,14 @@ class Translator:
                     L.append(f"    vec4 {o} = vec4(0.0);")
         L += ["    " + b for b in body if b]
         if self.is_ps:
-            if self.major < 2:
-                L.append("    out_frag = r0;")
-            else:
-                L.append("    out_frag = out_c0;")
+            L.append("    vec4 col = %s;" % ("r0" if self.major < 2 else "out_c0"))
+            L.append("    if (pk.fogOn != 0) col.rgb = mix(pk.fogColor.rgb, col.rgb, clamp(in_fog.x, 0.0, 1.0));")
+            L.append("    float a = col.a, ar = pk.alphaRef;")
+            L.append("    switch (pk.alphaFunc) { case 1: discard; case 2: if (!(a < ar)) discard; break;"
+                     " case 3: if (!(a == ar)) discard; break; case 4: if (!(a <= ar)) discard; break;"
+                     " case 5: if (!(a > ar)) discard; break; case 6: if (!(a != ar)) discard; break;"
+                     " case 7: if (!(a >= ar)) discard; break; default: break; }")
+            L.append("    out_frag = col;")
         else:
             L.append("    gl_Position = out_pos;")
             if "out_psize" in self.outputs:
@@ -495,6 +505,12 @@ def convert(path, out_dir):
     out = os.path.join(out_dir, base + ext)
     open(out, "w").write(glsl)
     json.dump(meta, open(os.path.join(out_dir, base + ".json"), "w"), indent=1)
+    with open(os.path.join(out_dir, base + ".meta"), "w") as m:
+        for r, info in meta["inputs"].items():
+            m.write(f"in {r} {USAGE.index(info['usage']) if info['usage'] in USAGE else 99} {info['index']}\n")
+        for st, t in meta["samplers"].items():
+            m.write(f"sampler {st} {t}\n")
+        m.write(f"fog {1 if 'out_fog' in meta['outputs'] else 0}\n")
     return out
 
 

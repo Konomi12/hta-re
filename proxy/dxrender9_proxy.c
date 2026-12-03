@@ -309,6 +309,8 @@ static void dump_dev_counts(void)
     fclose(f);
 }
 
+void stream_install(void **vtbl, IDirect3DDevice9 *dev);
+
 static void hook_device(void *self)
 {
     void *dev = *(void **)((char *)self + DEVICE_OFFSET);
@@ -316,6 +318,7 @@ static void hook_device(void *self)
     void **vt = *(void ***)dev;
     if (vt == g_dev_vtbl) return;
     for (int i = 0; i < DEV_METHODS; i++) { dev_orig_vtbl[i] = vt[i]; g_dev_vtbl[i] = dev_thunks[i]; }
+    stream_install(g_dev_vtbl, dev);
     *(void ***)dev = g_dev_vtbl;
     g_hooked_dev = dev;
     if (g_log) fprintf(g_log, "# device %p hooked\n", dev);
@@ -324,6 +327,12 @@ static void hook_device(void *self)
 void __cdecl rnd_log_call(void *self, int idx, uint32_t *args)
 {
     if (g_dev_census && !g_hooked_dev) hook_device(self);
+    if (idx == M_SET_PROJECTION) {
+        static int nlog;
+        const float *m = (const float *)(uintptr_t)args[0];
+        if (g_log && m && nlog < 40 && (nlog++ % 4) == 0)
+            fprintf(g_log, "# proj m0=%.4f m5=%.4f m5/m0=%.4f screen=%.4f\n", m[0], m[5], m[5] / m[0], screen_aspect(self));
+    }
     if (idx == M_SET_PROJECTION && g_widescreen) fix_projection(self, args);
     if (idx == M_PRESENT) {
         g_frame++;
@@ -397,8 +406,11 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         parse_cursor_env();
         {
             char ws[8];
-            if (GetEnvironmentVariableA("HTA_WIDESCREEN", ws, sizeof ws) && ws[0] == '0') g_widescreen = 0;
+            /* Hor+ now lives in htamod.dll (game-side, culling included); the old
+               renderer-side matrix fix stays available as HTA_WIDESCREEN=1 */
+            g_widescreen = GetEnvironmentVariableA("HTA_WIDESCREEN", ws, sizeof ws) && ws[0] == '1';
             if (GetEnvironmentVariableA("HTA_DEVICE_CENSUS", ws, sizeof ws) && ws[0] == '1') g_dev_census = 1;
+            if (GetEnvironmentVariableA("HTA_STREAM", ws, sizeof ws)) g_dev_census = 1;
         }
         g_last_dump = GetTickCount();
     } else if (reason == DLL_PROCESS_DETACH) {

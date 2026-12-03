@@ -56,6 +56,26 @@ więc natywny proces widzi te same strony. Synchronizacja: atomowe wskaźniki ri
 5. **Remaster**: shadery PBR pisane od nowa (podmieniane po nazwie pliku `.fx`, więc modowalne
    przez `mods/`), RT przez ray query (cienie, odbicia, AO/GI), HDR, upscaling, skalowanie UI.
 
+## Stan etapu 2–3 (strumień + host)
+
+- `proxy/stream.c`: `HTA_STREAM="pierwsza:ile"` nagrywa klatki do `game/hta_stream.bin`:
+  migawka całego stanu urządzenia na starcie, zasoby wysyłane leniwie przy pierwszym użyciu
+  (bufory, tekstury z poziomami mip, shadery, deklaracje, powierzchnie RT), ponowna wysyłka po
+  `Lock` (bufory dynamiczne), `StretchRect`.
+- `vk/host/hta_vk.c`: natywny host Vulkan 1.3 (dynamic rendering, synchronization2):
+  odtwarza strumień offscreen i zapisuje klatki (`vk_frame_*.ppm`); pipeline cache po stanie
+  blendingu/formacie celu, stany dynamiczne (cull, depth, topologia, stride), samplery z
+  `SetSamplerState`, formaty DXT1/3/5 natywnie (BC1–3), render targety i `StretchRect`,
+  alpha test + mgła w push constants.
+- `tools/stream_info.py`: statystyki strumienia.
+
+```bash
+HTA_STREAM=16000:3 tools/to_gameplay.sh 230 16001      # nagranie 3 klatek z misji
+make -C vk/host && vk/host/hta_vk game/hta_stream.bin out/vkframes .
+```
+
+Diagnostyka hosta: `HTA_VK_FLAT=1` (geometria jednolitym kolorem), `HTA_VK_NOCULL=1`.
+
 ## Narzędzia
 
 | Plik | Rola |
