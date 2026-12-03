@@ -42,9 +42,12 @@ typedef struct {
     int fullscreen;
     int fps_limit;  /* 0 none, else frames per second */
     int pad_sens;   /* gamepad right stick speed 1..10 */
-    int rt;         /* ray tracing 0 off, 1 shadows, 2 shadows + AO (menu / hta_vk.cfg: RT_PLAN stage 5) */
+    int rt;         /* ray tracing mode: 0 off, 1 shadows (RT_PLAN stage 7 adds 2 = shadows + AO) */
+    int rt_shadow;  /* shadow strength 0..10 */
 } hta_settings;
-static hta_settings g_set = {1, 0, 2, 0, 0, 0, 5};
+static hta_settings g_set = {1, 0, 2, 0, 0, 0, 5, 0, 5};
+#define RT_MODES 2
+static const char *k_rt[RT_MODES] = {"wyl.", "cienie"};
 static const float k_scale[5] = {1.0f, 0.667f, 0.58f, 0.5f, 0.333f};
 static const char *k_quality[5] = {"Native (100%)", "Quality (67%)", "Balanced (58%)", "Performance (50%)", "Ultra perf. (33%)"};
 static const int k_fps[5] = {0, 60, 120, 144, 240};
@@ -76,6 +79,9 @@ static void rt_points_write(uint32_t frame);
 static void rt_vis_write(uint32_t frame);
 static void rt_mask_write(uint32_t frame);
 static void rt_timing(uint32_t frame);
+static void rt_live_timing(void);
+static double g_rt_ms;  /* live statistics (rt_live_timing) */
+static int g_rt_frames;
 /* HTA_VK_RTDEBUG (replay): 1 = view-space depth reconstructed from the depth buffer,
    2 = captured vertices projected back onto the frame, 3 = primary rays vs the depth buffer, 4 = shadow mask */
 static int rt_debug(void) { static int t = -1; if (t < 0) t = getenv("HTA_VK_RTDEBUG") ? atoi(getenv("HTA_VK_RTDEBUG")) : 0; return t; }
@@ -390,7 +396,7 @@ static void init_vulkan(void)
             for (uint32_t k = 0; k < na; k++)
                 if (!strcmp(av[k].extensionName, rtx[i])) { have++; break; }
         free(av);
-        if (have == 3) {
+        if (have == 3 && !getenv("HTA_NO_RT")) { /* HTA_NO_RT: run as on a device without ray query */
             VkPhysicalDeviceVulkan12Features s12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &fas};
             VkPhysicalDeviceFeatures2 s2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &s12};
             vkGetPhysicalDeviceFeatures2(phys, &s2);
@@ -1499,6 +1505,9 @@ static void settings_load(void)
         else if (sscanf(line, "fullscreen=%d", &v) == 1) g_set.fullscreen = v;
         else if (sscanf(line, "fps_limit=%d", &v) == 1) g_set.fps_limit = v;
         else if (sscanf(line, "pad_sens=%d", &v) == 1) g_set.pad_sens = v < 1 ? 1 : v > 10 ? 10 : v;
+        /* kept as written on a device without ray query: the menu then shows it as unavailable */
+        else if (sscanf(line, "rt=%d", &v) == 1) g_set.rt = v < 0 ? 0 : v >= RT_MODES ? RT_MODES - 1 : v;
+        else if (sscanf(line, "rt_shadow=%d", &v) == 1) g_set.rt_shadow = v < 0 ? 0 : v > 10 ? 10 : v;
     }
     fclose(f);
     if (g_set.quality < 0 || g_set.quality > 4) g_set.quality = 0;
@@ -1517,6 +1526,7 @@ static void settings_save(void)
     fprintf(f, "# hta-vk settings (F1 menu). quality = render scale, applied when the game starts\n");
     fprintf(f, "upscaler=%d\nquality=%d\nsharpness=%d\nvsync=%d\nfullscreen=%d\nfps_limit=%d\npad_sens=%d\n", g_set.upscaler, g_set.quality,
             g_set.sharpness, g_set.vsync, g_set.fullscreen, g_set.fps_limit, g_set.pad_sens);
+    fprintf(f, "rt=%d\nrt_shadow=%d\n", g_set.rt, g_set.rt_shadow);
     if (ow) fprintf(f, "output_w=%d\noutput_h=%d\nrender_w=%d\nrender_h=%d\n", ow, oh, (int)(ow * k_scale[g_set.quality]) & ~1,
                     (int)(oh * k_scale[g_set.quality]) & ~1);
     fclose(f);
@@ -2227,9 +2237,11 @@ static void rt_points_write(uint32_t frame)
 
 static void rt_begin_frame(void)
 {
-    static int env = -1; /* HTA_VK_RT=1|2: RT on a replayed stream; live uses the setting */
-    if (env < 0) env = getenv("HTA_VK_RT") ? atoi(getenv("HTA_VK_RT")) : 0;
-    int mode = g_live ? g_set.rt : env;
+    /* the mode is fixed for a whole frame: a menu change takes effect with the next one.
+       HTA_VK_RT overrides the setting (tests). */
+    static int env = -2;
+    if (env == -2) env = getenv("HTA_VK_RT") ? atoi(getenv("HTA_VK_RT")) : -1;
+    int mode = env >= 0 ? env : g_set.rt;
     static int warned;
     if (mode && !g_rt_supported && !warned) { fprintf(stderr, "rt: requested, but the device has no ray query - off\n"); warned = 1; }
     g_rt_on = g_rt_supported ? mode : 0;
@@ -2745,17 +2757,38 @@ static void rt_vis_write(uint32_t frame)
             n[4] + n[5], n[5], n[6], 100.0 * ((double)n[3] + n[4] + n[5]) / all, path);
 }
 
-/* GPU times of the last submitted RT work (call after its fence) */
-static void rt_timing(uint32_t frame)
+/* Timestamps of the last submitted RT work (call after its fence). Returns the written slots, 0 when
+   there is nothing or (without `wait`) a result is not ready: the CPU never stalls in live mode. */
+static uint32_t rt_read_times(uint64_t t[8], VkQueryResultFlags wait)
 {
     uint32_t mask = g_rt_qmask;
     g_rt_qmask = 0;
-    if (!g_rt_queries || (mask & 15) != 15) return;
-    uint64_t t[8] = {0};
+    if (!g_rt_queries || (mask & 15) != 15) return 0;
     for (uint32_t i = 0; i < 8; i++) /* only written slots: waiting for the others would never end */
         if ((mask & (1u << i)) &&
-            vkGetQueryPoolResults(dev, g_rt_queries, i, 1, 8, &t[i], 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS)
-            return;
+            vkGetQueryPoolResults(dev, g_rt_queries, i, 1, 8, &t[i], 8, VK_QUERY_RESULT_64_BIT | wait) != VK_SUCCESS)
+            return 0;
+    return mask;
+}
+
+/* live statistics: GPU milliseconds of AS build + shadows, summed over the frames that ran RT
+   (g_rt_ms, g_rt_frames) */
+
+static void rt_live_timing(void)
+{
+    uint64_t t[8] = {0};
+    uint32_t mask = rt_read_times(t, 0);
+    if (!mask) return;
+    double ticks = (double)(t[3] - t[0]) + ((mask & 0xC0) == 0xC0 ? (double)(t[7] - t[6]) : 0.0);
+    g_rt_ms += ticks * g_ts_period * 1e-6;
+    g_rt_frames++;
+}
+
+static void rt_timing(uint32_t frame) /* replay: one line per frame */
+{
+    uint64_t t[8] = {0};
+    uint32_t mask = rt_read_times(t, VK_QUERY_RESULT_WAIT_BIT);
+    if (!mask) return;
     double ms = g_ts_period * 1e-6;
     char vis[128] = "";
     if ((mask & 0x30) == 0x30) snprintf(vis, sizeof vis, ", visibility test %.3f ms", (t[5] - t[4]) * ms);
@@ -2774,15 +2807,13 @@ static buffer_t g_shadow_mask, g_shadow_nomask;
 static uint32_t g_mask_w, g_mask_h;
 static int g_mask_pending;
 
-/* HTA_VK_RT_SHADOW=0..10 (strength; the menu setting comes in stage 5), default 4.5 */
+/* shadow strength 0..1: the menu setting (rt_shadow, 0..10), overridden by HTA_VK_RT_SHADOW (tests) */
 static float rt_shadow_strength(void)
 {
-    static float s = -1;
-    if (s < 0) {
-        s = getenv("HTA_VK_RT_SHADOW") ? (float)atof(getenv("HTA_VK_RT_SHADOW")) : 4.5f;
-        s = (s < 0 ? 0 : s > 10 ? 10 : s) * 0.1f;
-    }
-    return s;
+    static float env = -2;
+    if (env == -2) env = getenv("HTA_VK_RT_SHADOW") ? (float)atof(getenv("HTA_VK_RT_SHADOW")) : -1;
+    float s = env >= 0 ? env : (float)g_set.rt_shadow;
+    return (s > 10 ? 10 : s) * 0.1f;
 }
 
 static void rt_shadows(void)
@@ -2923,8 +2954,10 @@ static SDL_Renderer *g_menu_ren;
 static image_t g_menu_img;
 static buffer_t g_menu_stage;
 #define MENU_W 560
-#define MENU_H 326
-#define MENU_ITEMS 8
+#define MENU_H 378
+#define MENU_ITEMS 10
+enum { MI_UPSCALER, MI_QUALITY, MI_SHARPNESS, MI_VSYNC, MI_FULLSCREEN, MI_FPS, MI_PAD, MI_RT, MI_RT_SHADOW, MI_CLOSE };
+static char g_menu_line[MENU_ITEMS][96];
 
 static void menu_render(void)
 {
@@ -2938,7 +2971,7 @@ static void menu_render(void)
     SDL_SetRenderDrawColor(g_menu_ren, 230, 170, 40, 255);
     SDL_RenderDebugText(g_menu_ren, 8, 6, "HTA Vulkan - ustawienia (F1)");
     const char *ups[3] = {"wylaczony", "FSR 1", "DLSS (jakosc Native = DLAA)"};
-    char line[MENU_ITEMS][96];
+    char (*line)[96] = g_menu_line;
     snprintf(line[0], 96, "Upscaler:    %s", ups[g_set.upscaler]);
     snprintf(line[1], 96, "Jakosc:      %s *", k_quality[g_set.quality]);
     snprintf(line[2], 96, "Ostrosc:     %d / 10", 10 - g_set.sharpness);
@@ -2947,7 +2980,9 @@ static void menu_render(void)
     if (g_set.fps_limit) snprintf(line[5], 96, "Limit kl/s:  %d", g_set.fps_limit);
     else snprintf(line[5], 96, "Limit kl/s:  brak");
     snprintf(line[6], 96, "Pad czulosc: %d / 10", g_set.pad_sens);
-    snprintf(line[7], 96, "Zamknij menu");
+    snprintf(line[MI_RT], 96, "Ray tracing: %s", g_rt_supported ? k_rt[g_set.rt] : "niedostepny");
+    snprintf(line[MI_RT_SHADOW], 96, "Sila cieni:  %d / 10", g_set.rt_shadow);
+    snprintf(line[MI_CLOSE], 96, "Zamknij menu");
     for (int i = 0; i < MENU_ITEMS; i++) {
         if (i == g_menu_sel) SDL_SetRenderDrawColor(g_menu_ren, 255, 255, 255, 255);
         else SDL_SetRenderDrawColor(g_menu_ren, 170, 170, 170, 255);
@@ -3006,10 +3041,60 @@ static void menu_change(int dir) /* dir -1/+1 changes the selected value */
     case 4: g_set.fullscreen = !g_set.fullscreen; SDL_SetWindowFullscreen(g_window, g_set.fullscreen); break;
     case 5: { int i = 0; while (i < 5 && k_fps[i] != g_set.fps_limit) i++; i = (i + 5 + dir) % 5; g_set.fps_limit = k_fps[i]; } break;
     case 6: g_set.pad_sens += dir; if (g_set.pad_sens < 1) g_set.pad_sens = 1; if (g_set.pad_sens > 10) g_set.pad_sens = 10; break;
-    case 7: g_menu_open = 0; break;
+    case MI_RT: if (g_rt_supported) g_set.rt = (g_set.rt + RT_MODES + dir) % RT_MODES; break; /* from the next frame */
+    case MI_RT_SHADOW: g_set.rt_shadow += dir; if (g_set.rt_shadow < 0) g_set.rt_shadow = 0; if (g_set.rt_shadow > 10) g_set.rt_shadow = 10; break;
+    case MI_CLOSE: g_menu_open = 0; break;
     }
     g_menu_dirty = 1;
     settings_save();
+}
+
+/* one key of the open menu, from the keyboard, the pad or the test hook */
+enum { MK_UP, MK_DOWN, MK_LEFT, MK_RIGHT, MK_CLOSE };
+static void menu_key(int k)
+{
+    switch (k) {
+    case MK_UP: g_menu_sel = (g_menu_sel + MENU_ITEMS - 1) % MENU_ITEMS; g_menu_dirty = 1; break;
+    case MK_DOWN: g_menu_sel = (g_menu_sel + 1) % MENU_ITEMS; g_menu_dirty = 1; break;
+    case MK_LEFT: menu_change(-1); break;
+    case MK_RIGHT: menu_change(+1); break;
+    case MK_CLOSE: g_menu_open = 0; break;
+    }
+}
+
+/* Test hook for a replay (only with HTA_VK_CFG=1, which also loads <repo_root>/game/hta_vk.cfg: point
+   repo_root at a copy, menu changes are saved there). HTA_VK_MENUTEST="<frame>:<keys>,...": after the
+   frame has started press the menu keys U D L R (C closes); the menu is printed and saved as
+   menu_<frame>.ppm. */
+static void menu_test(uint32_t frame)
+{
+    const char *p = getenv("HTA_VK_CFG") ? getenv("HTA_VK_MENUTEST") : NULL;
+    while (p && *p) {
+        char *keys;
+        uint32_t f = (uint32_t)strtoul(p, &keys, 10);
+        if (*keys == ':') keys++;
+        const char *end = strchr(keys, ',');
+        if (!end) end = keys + strlen(keys);
+        if (f == frame) {
+            g_menu_open = 1;
+            for (const char *k = keys; k < end; k++)
+                menu_key(*k == 'U' ? MK_UP : *k == 'D' ? MK_DOWN : *k == 'L' ? MK_LEFT : *k == 'R' ? MK_RIGHT : MK_CLOSE);
+            menu_render();
+            char path[1100];
+            snprintf(path, sizeof path, "%s/menu_%06u.ppm", g_outdir, frame);
+            SDL_LockSurface(g_menu_surf);
+            uint8_t *px = malloc((size_t)MENU_W * MENU_H * 4);
+            for (int y = 0; y < MENU_H; y++) memcpy(px + (size_t)y * MENU_W * 4, (uint8_t *)g_menu_surf->pixels + y * g_menu_surf->pitch, MENU_W * 4);
+            SDL_UnlockSurface(g_menu_surf);
+            write_ppm(path, px, MENU_W, MENU_H);
+            free(px);
+            fprintf(stderr, "menutest: frame %u, keys %.*s, selected %d:", frame, (int)(end - keys), keys, g_menu_sel);
+            for (int i = 0; i < MENU_ITEMS; i++) fprintf(stderr, " [%s]", g_menu_line[i]);
+            fprintf(stderr, " -> rt=%d rt_shadow=%d\n", g_set.rt, g_set.rt_shadow);
+            g_menu_open = 0;
+        }
+        p = *end ? end + 1 : NULL;
+    }
 }
 
 static void present_frame(void)
@@ -3100,7 +3185,8 @@ static void end_frame(uint32_t frame)
             VkBufferImageCopy c = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {bb_w, bb_h, 1}};
             vkCmdCopyImageToBuffer(fcb, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap.buf, 1, &c);
         }
-        present_frame();
+        present_frame(); /* waits for the frame's fence */
+        rt_live_timing();
         if (g_set.fps_limit > 0) { /* simple frame limiter */
             static double next;
             double t = now_s(), period = 1.0 / g_set.fps_limit;
@@ -3163,8 +3249,12 @@ static void end_frame(uint32_t frame)
         if (++nframes % 60 == 0) {
             double span = t - t_win;
             double cpu = span - g_t_gpu - g_t_idle;
-            fprintf(stderr, "live: frame %u, %d draws | %.0f fps, worst %.1f ms | host cpu %.1f, gpu wait %.1f, waiting for game %.1f ms/frame\n",
-                    frame, frame_draws, 60.0 / span, worst * 1000, cpu * 1000 / 60, g_t_gpu * 1000 / 60, g_t_idle * 1000 / 60);
+            char rt[64] = "";
+            if (g_rt_frames) snprintf(rt, sizeof rt, " | ray tracing %.2f ms/frame (GPU)", g_rt_ms / g_rt_frames);
+            g_rt_ms = 0;
+            g_rt_frames = 0;
+            fprintf(stderr, "live: frame %u, %d draws | %.0f fps, worst %.1f ms | host cpu %.1f, gpu wait %.1f, waiting for game %.1f ms/frame%s\n",
+                    frame, frame_draws, 60.0 / span, worst * 1000, cpu * 1000 / 60, g_t_gpu * 1000 / 60, g_t_idle * 1000 / 60, rt);
             fprintf(stderr, "      stream %.2f MB/frame; per frame: DEF_VB %.1f (%.2f MB), VB_UPDATE %.1f (%.2f MB), DEF_TEX %.1f, TEX_LEVEL %.1f (%.2f MB), DEF_IB %.1f\n",
                     g_win_bytes / 60 / 1e6, g_win_ops[ST_DEF_VB] / 60.0, g_win_opbytes[ST_DEF_VB] / 60 / 1e6, g_win_ops[ST_VB_UPDATE] / 60.0,
                     g_win_opbytes[ST_VB_UPDATE] / 60 / 1e6, g_win_ops[ST_DEF_TEX] / 60.0, g_win_ops[ST_TEX_LEVEL] / 60.0,
@@ -3739,6 +3829,7 @@ static void replay(const uint8_t *d, size_t n)
         if (pos + 8 + len > n) break;
         if (op == ST_FRAME) last_frame = pos;
         process_record(op, len, d + pos + 8);
+        if (op == ST_FRAME) menu_test(*(const uint32_t *)(d + pos + 8));
         pos += 8 + len;
     }
     /* HTA_VK_REPEAT=n: replay the last frame n more times (temporal upscalers converge on a still scene) */
@@ -3995,11 +4086,11 @@ static int handle_event(const SDL_Event *ev)
         if (g_menu_open) { /* the menu owns the keyboard while open */
             if (!down) return 1;
             switch (ev->key.scancode) {
-            case SDL_SCANCODE_UP: g_menu_sel = (g_menu_sel + MENU_ITEMS - 1) % MENU_ITEMS; g_menu_dirty = 1; break;
-            case SDL_SCANCODE_DOWN: g_menu_sel = (g_menu_sel + 1) % MENU_ITEMS; g_menu_dirty = 1; break;
-            case SDL_SCANCODE_LEFT: menu_change(-1); break;
-            case SDL_SCANCODE_RIGHT: case SDL_SCANCODE_RETURN: menu_change(+1); break;
-            case SDL_SCANCODE_ESCAPE: g_menu_open = 0; break;
+            case SDL_SCANCODE_UP: menu_key(MK_UP); break;
+            case SDL_SCANCODE_DOWN: menu_key(MK_DOWN); break;
+            case SDL_SCANCODE_LEFT: menu_key(MK_LEFT); break;
+            case SDL_SCANCODE_RIGHT: case SDL_SCANCODE_RETURN: menu_key(MK_RIGHT); break;
+            case SDL_SCANCODE_ESCAPE: menu_key(MK_CLOSE); break;
             default: break;
             }
             return 1;
@@ -4050,11 +4141,11 @@ static int handle_event(const SDL_Event *ev)
         int down = ev->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
         if (g_menu_open && down) { /* the pad drives the F1 menu while it is open */
             switch (ev->gbutton.button) {
-            case SDL_GAMEPAD_BUTTON_DPAD_UP: g_menu_sel = (g_menu_sel + MENU_ITEMS - 1) % MENU_ITEMS; g_menu_dirty = 1; break;
-            case SDL_GAMEPAD_BUTTON_DPAD_DOWN: g_menu_sel = (g_menu_sel + 1) % MENU_ITEMS; g_menu_dirty = 1; break;
-            case SDL_GAMEPAD_BUTTON_DPAD_LEFT: menu_change(-1); break;
-            case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: case SDL_GAMEPAD_BUTTON_SOUTH: menu_change(+1); break;
-            case SDL_GAMEPAD_BUTTON_EAST: case SDL_GAMEPAD_BUTTON_GUIDE: g_menu_open = 0; break;
+            case SDL_GAMEPAD_BUTTON_DPAD_UP: menu_key(MK_UP); break;
+            case SDL_GAMEPAD_BUTTON_DPAD_DOWN: menu_key(MK_DOWN); break;
+            case SDL_GAMEPAD_BUTTON_DPAD_LEFT: menu_key(MK_LEFT); break;
+            case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: case SDL_GAMEPAD_BUTTON_SOUTH: menu_key(MK_RIGHT); break;
+            case SDL_GAMEPAD_BUTTON_EAST: case SDL_GAMEPAD_BUTTON_GUIDE: menu_key(MK_CLOSE); break;
             }
             return 1;
         }
@@ -4203,7 +4294,10 @@ int main(int argc, char **argv)
     g_black = solid_image(0xFF000000, 0);
     g_white_cube = solid_image(0xFFFFFFFF, 1);
     if (g_live) live_loop();
-    else replay(d, st.st_size);
+    else {
+        if (getenv("HTA_VK_CFG")) settings_load(); /* test: the settings file of repo_root */
+        replay(d, st.st_size);
+    }
     print_profile();
     vkDeviceWaitIdle(dev);
     return 0;

@@ -394,3 +394,12 @@ znak jest właściwy.
 - drzewa i wiatrak nie rzucają cieni (etap 6);
 - dalekie cienie nie uwzględniają mgły gry;
 - jednostki świata nadal nieustalone.
+
+### Etap 5 (3.12.2026, bez testu na żywo)
+
+Menu F1, `rt=` / `rt_shadow=` w cfg i statystyka czasu RT w linii `live:` (opis:
+`docs/VULKAN_RENDERER.md`). Domyślna siła cieni to teraz **5 → 0,5** (menu ma liczby całkowite;
+w etapie 4 było 4,5). Sprawdzone w replayu: przełączenie przez te same klawisze menu w klatce N
+działa od N+1, a klatki są bajt w bajt takie jak przy stałym RT wł./wył. Test na żywo (fps,
+`hitch:`, pierwsze włączenie, linia `live:`) — przed nami.
+

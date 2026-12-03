@@ -164,8 +164,8 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
   (`g_rt_supported`).
 - `scene_end()` — wspólny punkt „scena 3D gotowa” (pierwsze rysowanie `rhw` po rysowaniach
   z testem głębi, awaryjnie `end_frame()`): najpierw RT, potem DLSS (`dlss_point()`).
-- `HTA_VK_RT=1|2` włącza RT w replayu (na żywo: `g_set.rt`, na razie zawsze 0). Na tym etapie
-  nie ma jeszcze promieni: log `rt:` pokazuje P, View, zgodność `View*P` z `c0..c3` i słońce.
+- Tryb RT to ustawienie `g_set.rt` (menu F1, etap 5), a `HTA_VK_RT` je nadpisuje (testy). Log `rt:`
+  pokazuje P, View, zgodność `View*P` z `c0..c3` i słońce.
 - `HTA_VK_RTDEBUG=1` (replay): `rtdbg_<klatka>.ppm` (`z_view` z bufora głębi, skala log,
   czarne = blisko) i `.pfm` z tymi samymi wartościami jako float.
 
@@ -196,10 +196,23 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
 
 - `rt_shadows()` po zbudowaniu TLAS i przed DLSS: `rt_shadow.comp` przyciemnia w buforze `color`
   piksele, z których promień do słońca w coś trafia (przez kopię w obrazie RGBA8).
-- `HTA_VK_RT=1` (lub 2) włącza; `HTA_VK_RT_SHADOW=0..10` siła (domyślnie 4,5).
+- Siła: `rt_shadow` 0..10 (domyślnie 5 → 0,5), nadpisywana przez `HTA_VK_RT_SHADOW`.
 - `HTA_VK_RTDEBUG=4` (replay): `rtmask_<klatka>.ppm` (białe oświetlone, czarne w cieniu, szare
   odwrócone od słońca, niebieskie niebo, żółte trafienie bez przyciemnienia).
 - Szczegóły, liczby i ograniczenia: `docs/RT_PLAN.md`.
+
+### Ray tracing — menu, konfiguracja, statystyki (etap 5)
+
+- Menu F1: „Ray tracing: wyl. / cienie” (bez ray query: „niedostepny”) i „Sila cieni: N / 10”.
+  `game/hta_vk.cfg`: `rt=` (domyślnie 0) i `rt_shadow=`. Na sprzęcie bez ray query `rt=1`
+  zostaje w pliku, tylko nie działa. Zmiana działa od następnej klatki; bufory i pipeline'y RT
+  powstają przy pierwszym włączeniu i zostają.
+- Env (testy) ma pierwszeństwo przed cfg: `HTA_VK_RT`, `HTA_VK_RT_SHADOW`; `HTA_NO_RT=1` udaje
+  urządzenie bez ray query.
+- Linia `live: frame ...` ma na końcu `ray tracing X ms/frame (GPU)` (budowa AS + cienie, średnia
+  z klatek z RT; znaczniki czasu czytane po fence klatki, bez czekania).
+- Test menu bez gry: `HTA_VK_CFG=1` (replay czyta `<repo_root>/game/hta_vk.cfg` i zapisuje do niego -
+  wskaż kopię) i `HTA_VK_MENUTEST="<klatka>:<U|D|L|R|C...>,..."` → `menu_<klatka>.ppm`.
 
 Diagnostyka hosta: `HTA_VK_FLAT=1` (geometria jednolitym kolorem), `HTA_VK_NOCULL=1`.
 
