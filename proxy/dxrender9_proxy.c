@@ -127,8 +127,10 @@ static void parse_keys_env(void)
     DWORD n = GetEnvironmentVariableA("HTA_KEYS", buf, sizeof buf);
     if (!n || n >= sizeof buf) return;
     for (char *t = strtok(buf, ","); t && g_nkeys < 64; t = strtok(NULL, ",")) {
-        long fr; int vk;
-        if (sscanf(t, "%ld:%i", &fr, &vk) == 2) { g_key_frames[g_nkeys] = fr; g_key_vk[g_nkeys++] = vk; }
+        long fr; int vk; char h = 0;
+        /* "frame:dik" taps the key; "frame:dik:h" holds it down (no release) */
+        int n = sscanf(t, "%ld:%i:%c", &fr, &vk, &h);
+        if (n >= 2) { g_key_frames[g_nkeys] = fr; g_key_vk[g_nkeys++] = (n == 3 && h == 'h') ? (vk | 0x10000) : vk; }
     }
 }
 
@@ -200,8 +202,10 @@ static void inject_key(int dik)
         HMODULE h = GetModuleHandleA("input_di8.dll");
         if (h) inj = (inject_fn)GetProcAddress(h, "hta_inject_key");
     }
+    int hold = dik & 0x10000;
+    dik &= 0xFFFF;
     int ok = inj ? inj(dik, 1) : 0;
-    for (int i = 0; i < 8; i++)
+    for (int i = 0; i < 8 && !hold; i++)
         if (!g_release_frame[i]) { g_release_frame[i] = g_frame + 4; g_release_dik[i] = dik; break; }
     if (g_log) fprintf(g_log, "# frame %ld: inject DIK 0x%02x -> %s\n", g_frame, dik, ok ? "ok" : "NO INPUT PROXY");
 }

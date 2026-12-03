@@ -114,6 +114,7 @@ typedef struct {
     int idx;            /* position in g_objs */
     uint32_t kind;      /* host object kind, 0 = unknown yet */
     void *container;    /* surfaces: owning texture */
+    int dead;           /* released by the game but maybe still bound: destroyed once unbound */
 } objinfo;
 static objinfo **g_objs;   /* all objects (stable pointers) */
 static int g_nobjs, g_capobjs;
@@ -301,7 +302,7 @@ static void pending_apply(void) /* call with g_scs held */
 {
     LONG nd = InterlockedExchange(&g_ndead, 0);
     if (nd > PENDING_MAX) nd = PENDING_MAX; /* lost entries only cost a stale table entry */
-    for (LONG i = 0; i < nd; i++) forget_obj(g_dead[i]);
+    for (LONG i = 0; i < nd; i++) { objinfo *o = find_obj(g_dead[i], 0); if (o && o->kind != 7) o->dead = 1; }
     LONG n = InterlockedExchange(&g_npending, 0);
     if (n > PENDING_MAX) {
         /* overflow: everything may be stale - resend all on next use */
@@ -441,7 +442,15 @@ static void patch_slot(void **vt, int idx, void *hook, void **orig);
 typedef ULONG(WINAPI *pf_release)(IUnknown *);
 static void obj_released(void *p)
 {
-    if (TryEnterCriticalSection(&g_scs)) { forget_obj(p); LeaveCriticalSection(&g_scs); return; }
+    /* D3D9 allows releasing an object that is still bound and drawing with it: only mark it here */
+    if (TryEnterCriticalSection(&g_scs)) {
+        objinfo *o = find_obj(p, 0);
+        /* surfaces: Wine keeps device surfaces (render targets, depth, back buffer) with a public
+           refcount of 0 - never treat them as released; texture surfaces die with their texture */
+        if (o && o->kind != 7) o->dead = 1;
+        LeaveCriticalSection(&g_scs);
+        return;
+    }
     LONG i = InterlockedIncrement(&g_ndead) - 1;
     if (i < PENDING_MAX) g_dead[i] = p;
 }
@@ -474,6 +483,7 @@ static void patch_slot(void **vt, int idx, void *hook, void **orig)
 static void send_vb(IDirect3DVertexBuffer9 *vb)
 {
     objinfo *o = find_obj(vb, 1);
+    if (o->dead) return; /* released but still bound: the host keeps its copy */
     if (o->sent && !o->dirty) return;
     D3DVERTEXBUFFER_DESC d;
     IDirect3DVertexBuffer9_GetDesc(vb, &d);
@@ -495,6 +505,7 @@ static void send_vb(IDirect3DVertexBuffer9 *vb)
 static void send_ib(IDirect3DIndexBuffer9 *ib)
 {
     objinfo *o = find_obj(ib, 1);
+    if (o->dead) return; /* released but still bound: the host keeps its copy */
     if (o->sent && !o->dirty) return;
     D3DINDEXBUFFER_DESC d;
     IDirect3DIndexBuffer9_GetDesc(ib, &d);
@@ -529,6 +540,7 @@ static void send_level(uint32_t id, uint32_t face, uint32_t level, D3DSURFACE_DE
 static void send_tex(IDirect3DBaseTexture9 *bt)
 {
     objinfo *o = find_obj(bt, 1);
+    if (o->dead) return; /* released but still bound: the host keeps its copy */
     if (o->sent && !o->dirty) return;
     D3DRESOURCETYPE type = IDirect3DBaseTexture9_GetType(bt);
     uint32_t id = (uint32_t)(uintptr_t)bt;
@@ -661,7 +673,6 @@ static void send_surface(IDirect3DSurface9 *sf)
         IDirect3DCubeTexture9_Release(ct);
     }
     REC(ST_DEF_SURFACE, (uint32_t)(uintptr_t)sf, tex, face, level, d.Width, d.Height, d.Format, d.Usage);
-    hook_rel_surf(sf);
     o->kind = 7;
     o->container = (void *)(uintptr_t)tex;
     o->sent = 1;
@@ -671,6 +682,32 @@ static void send_surface(IDirect3DSurface9 *sf)
 static IDirect3DVertexBuffer9 *g_streams[16];
 static IDirect3DIndexBuffer9 *g_indices;
 static IDirect3DBaseTexture9 *g_textures[16];
+static void *g_cur_vs, *g_cur_ps, *g_cur_decl, *g_cur_rt[4], *g_cur_ds;
+
+static int is_bound(void *p)
+{
+    if (p == g_indices || p == g_cur_vs || p == g_cur_ps || p == g_cur_decl || p == g_cur_ds) return 1;
+    for (int i = 0; i < 16; i++) if (p == g_streams[i] || p == g_textures[i]) return 1;
+    for (int i = 0; i < 4; i++) if (p == g_cur_rt[i]) return 1;
+    return 0;
+}
+/* end of frame: dead objects that are no longer bound are really gone (host gets ST_DESTROY) */
+static void sweep_dead(void)
+{
+    pending_apply();
+    for (int k = g_nobjs - 1; k >= 0; k--) {
+        if (k >= g_nobjs) continue;
+        objinfo *o = g_objs[k];
+        if (o->dead && !is_bound(o->obj)) forget_obj(o->obj);
+    }
+}
+/* the game passes a pointer explicitly: if our entry is dead, this is a new object at a reused address */
+static void revive_check(void *p)
+{
+    if (!p) return;
+    objinfo *o = find_obj(p, 0);
+    if (o && o->dead) forget_obj(p);
+}
 
 static void flush_bindings_(void);
 static void flush_bindings(void)
@@ -742,6 +779,11 @@ static void snapshot(IDirect3DDevice9 *dev)
     if (SUCCEEDED(ORIG(110, pf_getconst)(dev, 0, c, 32))) {
         uint32_t h[2] = {0, 32};
         rec(ST_PSCONST, h, 8, c, 32 * 16);
+    }
+    for (DWORD i = 0; i < 6; i++) {
+        typedef HRESULT(WINAPI *pf_getclip)(IDirect3DDevice9 *, DWORD, float *);
+        float pl[4];
+        if (SUCCEEDED(ORIG(56, pf_getclip)(dev, i, pl))) rec(ST_CLIPPLANE, &i, 4, pl, 16);
     }
     D3DVIEWPORT9 vp;
     if (SUCCEEDED(ORIG(48, pf_getvp)(dev, &vp))) REC(ST_VIEWPORT, vp.X, vp.Y, vp.Width, vp.Height, *(uint32_t *)&vp.MinZ, *(uint32_t *)&vp.MaxZ);
@@ -842,6 +884,7 @@ static void save_reference(IDirect3DDevice9 *d, int frame)
 static HRESULT WINAPI w_Present(IDirect3DDevice9 *d, const RECT *a, const RECT *b, HWND c, const RGNDATA *e)
 {
     LOCK();
+    sweep_dead();
     if (ACTIVE) { if (!g_live) save_reference(d, g_frame); REC(ST_PRESENT, (uint32_t)g_frame); }
     if (g_live && g_active) {
         pump_input();
@@ -969,6 +1012,7 @@ static HRESULT WINAPI w_SetPSConstF(IDirect3DDevice9 *d, UINT start, const float
 static HRESULT WINAPI w_SetVertexShader(IDirect3DDevice9 *d, IDirect3DVertexShader9 *sh)
 {
     LOCK();
+    revive_check(sh); g_cur_vs = sh;
     if (ACTIVE) { if (sh) send_shader(sh, 0); REC(ST_SET_VS, (uint32_t)(uintptr_t)sh); }
     UNLOCK();
     return ORIG(92, HRESULT(WINAPI *)(IDirect3DDevice9 *, IDirect3DVertexShader9 *))(d, sh);
@@ -976,6 +1020,7 @@ static HRESULT WINAPI w_SetVertexShader(IDirect3DDevice9 *d, IDirect3DVertexShad
 static HRESULT WINAPI w_SetPixelShader(IDirect3DDevice9 *d, IDirect3DPixelShader9 *sh)
 {
     LOCK();
+    revive_check(sh); g_cur_ps = sh;
     if (ACTIVE) { if (sh) send_shader(sh, 1); REC(ST_SET_PS, (uint32_t)(uintptr_t)sh); }
     UNLOCK();
     return ORIG(107, HRESULT(WINAPI *)(IDirect3DDevice9 *, IDirect3DPixelShader9 *))(d, sh);
@@ -983,6 +1028,7 @@ static HRESULT WINAPI w_SetPixelShader(IDirect3DDevice9 *d, IDirect3DPixelShader
 static HRESULT WINAPI w_SetVertexDeclaration(IDirect3DDevice9 *d, IDirect3DVertexDeclaration9 *dc)
 {
     LOCK();
+    revive_check(dc); g_cur_decl = dc;
     if (ACTIVE) { if (dc) send_decl(dc); REC(ST_SET_DECL, (uint32_t)(uintptr_t)dc); }
     UNLOCK();
     return ORIG(87, HRESULT(WINAPI *)(IDirect3DDevice9 *, IDirect3DVertexDeclaration9 *))(d, dc);
@@ -990,6 +1036,7 @@ static HRESULT WINAPI w_SetVertexDeclaration(IDirect3DDevice9 *d, IDirect3DVerte
 static HRESULT WINAPI w_SetStreamSource(IDirect3DDevice9 *d, UINT s, IDirect3DVertexBuffer9 *vb, UINT off, UINT stride)
 {
     LOCK();
+    revive_check(vb);
     if (s < 16) g_streams[s] = vb;
     if (ACTIVE) REC(ST_SET_STREAM, s, (uint32_t)(uintptr_t)vb, off, stride);
     UNLOCK();
@@ -998,6 +1045,7 @@ static HRESULT WINAPI w_SetStreamSource(IDirect3DDevice9 *d, UINT s, IDirect3DVe
 static HRESULT WINAPI w_SetIndices(IDirect3DDevice9 *d, IDirect3DIndexBuffer9 *ib)
 {
     LOCK();
+    revive_check(ib);
     g_indices = ib;
     if (ACTIVE) REC(ST_SET_INDICES, (uint32_t)(uintptr_t)ib);
     UNLOCK();
@@ -1006,6 +1054,7 @@ static HRESULT WINAPI w_SetIndices(IDirect3DDevice9 *d, IDirect3DIndexBuffer9 *i
 static HRESULT WINAPI w_SetTexture(IDirect3DDevice9 *d, DWORD st, IDirect3DBaseTexture9 *t)
 {
     LOCK();
+    revive_check(t);
     if (st < 16) g_textures[st] = t;
     if (ACTIVE) REC(ST_SET_TEXTURE, st, (uint32_t)(uintptr_t)t);
     UNLOCK();
@@ -1029,12 +1078,20 @@ static HRESULT WINAPI w_DrawIndexedPrimitive(IDirect3DDevice9 *d, D3DPRIMITIVETY
 }
 static HRESULT WINAPI w_SetRenderTarget(IDirect3DDevice9 *d, DWORD i, IDirect3DSurface9 *s)
 {
-    LOCK(); if (ACTIVE) { send_surface(s); REC(ST_SET_RT, i, (uint32_t)(uintptr_t)s); } UNLOCK();
+    LOCK();
+    revive_check(s);
+    if (i < 4) g_cur_rt[i] = s;
+    if (ACTIVE) { send_surface(s); REC(ST_SET_RT, i, (uint32_t)(uintptr_t)s); }
+    UNLOCK();
     return ORIG(37, HRESULT(WINAPI *)(IDirect3DDevice9 *, DWORD, IDirect3DSurface9 *))(d, i, s);
 }
 static HRESULT WINAPI w_SetDepthStencilSurface(IDirect3DDevice9 *d, IDirect3DSurface9 *s)
 {
-    LOCK(); if (ACTIVE) { send_surface(s); REC(ST_SET_DS, (uint32_t)(uintptr_t)s); } UNLOCK();
+    LOCK();
+    revive_check(s);
+    g_cur_ds = s;
+    if (ACTIVE) { send_surface(s); REC(ST_SET_DS, (uint32_t)(uintptr_t)s); }
+    UNLOCK();
     return ORIG(39, HRESULT(WINAPI *)(IDirect3DDevice9 *, IDirect3DSurface9 *))(d, s);
 }
 static HRESULT WINAPI w_SetMaterial(IDirect3DDevice9 *d, const D3DMATERIAL9 *m)
@@ -1051,6 +1108,14 @@ static HRESULT WINAPI w_LightEnable(IDirect3DDevice9 *d, DWORD i, BOOL e)
 {
     LOCK(); if (ACTIVE) REC(ST_LIGHT_ENABLE, i, (uint32_t)e); UNLOCK();
     return ORIG(53, HRESULT(WINAPI *)(IDirect3DDevice9 *, DWORD, BOOL))(d, i, e);
+}
+
+static HRESULT WINAPI w_SetClipPlane(IDirect3DDevice9 *d, DWORD i, const float *pl)
+{
+    LOCK();
+    if (ACTIVE && pl) rec(ST_CLIPPLANE, &i, 4, pl, 16);
+    UNLOCK();
+    return ORIG(55, HRESULT(WINAPI *)(IDirect3DDevice9 *, DWORD, const float *))(d, i, pl);
 }
 
 static HRESULT WINAPI w_StretchRect(IDirect3DDevice9 *d, IDirect3DSurface9 *src, const RECT *sr, IDirect3DSurface9 *dst, const RECT *dr, D3DTEXTUREFILTERTYPE f)
@@ -1117,4 +1182,5 @@ void stream_install(void **vtbl, IDirect3DDevice9 *dev)
     vtbl[51] = w_SetLight;
     vtbl[53] = w_LightEnable;
     vtbl[34] = w_StretchRect;
+    vtbl[55] = w_SetClipPlane;
 }

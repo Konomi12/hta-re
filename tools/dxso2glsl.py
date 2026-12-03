@@ -460,6 +460,9 @@ class Translator:
             L.append("layout(location = 10) out vec4 out_fog;")
             # D3D9 samples pixel centres at integer coordinates: shift by -0.5 px (host supplies hp)
             L.append("layout(push_constant) uniform VK { layout(offset = 80) vec4 hp; } vk;")
+            # D3D9 user clip planes (D3DRS_CLIPPLANEENABLE); with shaders they are in clip space
+            L.append("layout(set = 0, binding = 10, std140) uniform VSClip { vec4 plane[6]; ivec4 mask; } vclip;")
+            L.append("out float gl_ClipDistance[6];")
         L.append("void main() {")
         if not self.is_ps:
             L.append("    out_fog = vec4(1.0);")
@@ -495,6 +498,7 @@ class Translator:
                 if o.startswith("out_d"):
                     L.append(f"    {o} = clamp({o}, 0.0, 1.0);")
             L.append("    gl_Position = out_pos;")
+            L.append("    for (int i = 0; i < 6; i++) gl_ClipDistance[i] = ((vclip.mask.x >> i) & 1) != 0 ? dot(vclip.plane[i], out_pos) : 1.0;")
             L.append("    gl_Position.xy += vk.hp.xy * gl_Position.w;")
             if "out_psize" in self.outputs:
                 L.append("    gl_PointSize = out_psize.x;")

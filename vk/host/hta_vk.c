@@ -255,6 +255,7 @@ static void init_vulkan(void)
     f2.features.robustBufferAccess = VK_TRUE; /* out-of-range vertex/index/uniform reads become harmless */
     f2.features.fillModeNonSolid = VK_TRUE;
     f2.features.samplerAnisotropy = VK_TRUE;
+    f2.features.shaderClipDistance = VK_TRUE;
     const char *dext[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
                               .enabledExtensionCount = g_live ? 1 : 0, .ppEnabledExtensionNames = dext};
@@ -671,6 +672,7 @@ static void def_shader(uint32_t id, int ps, const void *code, uint32_t n)
 static uint32_t rs[256];
 static uint32_t ss[16][16];
 static float vsc[256][4], psc[32][4];
+static float clip_planes[6][4];
 static uint32_t tss[8][33];
 static float xf_world[16], xf_view[16], xf_proj[16];
 static float mat9[17];                    /* D3DMATERIAL9: diffuse, ambient, specular, emissive, power */
@@ -889,18 +891,19 @@ static int frame_draws, frame_skipped_ffp, frame_skipped_rt, frame_skipped_other
 
 static void init_pipeline_layout(void)
 {
-    VkDescriptorSetLayoutBinding b[10];
+    VkDescriptorSetLayoutBinding b[11];
     b[0] = (VkDescriptorSetLayoutBinding){0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT};
     b[1] = (VkDescriptorSetLayoutBinding){1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT};
     for (int i = 0; i < 8; i++)
         b[2 + i] = (VkDescriptorSetLayoutBinding){(uint32_t)(2 + i), VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT};
-    VkDescriptorSetLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 10, .pBindings = b};
+    b[10] = (VkDescriptorSetLayoutBinding){10, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT};
+    VkDescriptorSetLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 11, .pBindings = b};
     CHECK(vkCreateDescriptorSetLayout(dev, &lci, NULL, &dsl));
     VkPushConstantRange pc[2] = {{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 80}, {VK_SHADER_STAGE_VERTEX_BIT, 80, 16}};
     VkPipelineLayoutCreateInfo pci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl,
                                       .pushConstantRangeCount = 2, .pPushConstantRanges = pc};
     CHECK(vkCreatePipelineLayout(dev, &pci, NULL, &playout));
-    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * 8192}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * 8192}};
+    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3 * 8192}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * 8192}};
     VkDescriptorPoolCreateInfo dci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 8192, .poolSizeCount = 2, .pPoolSizes = ps};
     CHECK(vkCreateDescriptorPool(dev, &dci, NULL, &dpool));
     VkPhysicalDeviceProperties p;
@@ -1407,7 +1410,17 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     VkDescriptorBufferInfo vbi = {ubo_ring.buf, push_ubo(vdata, vbytes), vbytes};
     VkDescriptorBufferInfo pbi = {ubo_ring.buf, push_ubo(psc, sizeof psc), sizeof psc};
     VkDescriptorImageInfo ii[8];
-    VkWriteDescriptorSet w[10];
+    VkWriteDescriptorSet w[11];
+    struct { float plane[6][4]; int32_t mask[4]; } clipblk;
+    memcpy(clipblk.plane, clip_planes, sizeof clip_planes);
+    /* Shader draws: D3D9 says clip-space planes, but the game's reflection plane then removes nearly
+       everything, while the reference (Wine D3D9) clips nothing there - follow the reference unless
+       HTA_VK_CLIP=1. Fixed-function draws use world-space planes (ffp.vert). */
+    static int clip_shaders = -1;
+    if (clip_shaders < 0) clip_shaders = getenv("HTA_VK_CLIP") != NULL;
+    clipblk.mask[0] = (ffp_v || clip_shaders) ? (int32_t)(rs[152] & 0x3F) : 0;
+    clipblk.mask[1] = clipblk.mask[2] = clipblk.mask[3] = 0;
+    VkDescriptorBufferInfo cbi = {ubo_ring.buf, push_ubo(&clipblk, sizeof clipblk), sizeof clipblk};
     w[0] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0, .descriptorCount = 1,
                                   .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &vbi};
     w[1] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 1, .descriptorCount = 1,
@@ -1423,7 +1436,9 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
                                           .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii[s]};
     }
     /* the shader declares sampler types; a cube shader bound to a 2D image (or vice versa) is invalid -> use matching dummy */
-    vkUpdateDescriptorSets(dev, 10, w, 0, NULL);
+    w[10] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 10, .descriptorCount = 1,
+                                   .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &cbi};
+    vkUpdateDescriptorSets(dev, 11, w, 0, NULL);
     vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, 1, &set, 0, NULL);
 
     /* push constants: alpha test + fog */
@@ -1645,7 +1660,8 @@ static void process_record_(uint32_t op, uint32_t len, const uint8_t *pb)
             upload_buffer(o, pb + 16, p[1], VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
             o->format = p[2];
         } break;
-        case ST_DESTROY: destroy_obj(p[0], p[1]); break;
+        case ST_DESTROY: if (!getenv("HTA_VK_NODESTROY")) destroy_obj(p[0], p[1]); break;
+        case ST_CLIPPLANE: if (p[0] < 6) memcpy(clip_planes[p[0]], &p[1], 16); break;
         case ST_VB_UPDATE: update_buffer(get_obj(p[0], 1, 0), p[1], p[2], pb + 12, len - 12, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT); break;
         case ST_IB_UPDATE: update_buffer(get_obj(p[0], 2, 0), p[1], p[2], pb + 12, len - 12, VK_BUFFER_USAGE_INDEX_BUFFER_BIT); break;
         case ST_DEF_TEX: def_tex(p); break;
