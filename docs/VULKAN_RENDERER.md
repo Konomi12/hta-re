@@ -192,6 +192,15 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
   niebieskie ściana tylko-głębia). Wyniki i kryteria: `docs/RT_PLAN.md`.
 - Czasy GPU (zapytania timestamp) są w linii `rt: frame N: AS ...` logu replayu.
 
+### Ray tracing — cienie od słońca (etap 4)
+
+- `rt_shadows()` po zbudowaniu TLAS i przed DLSS: `rt_shadow.comp` przyciemnia w buforze `color`
+  piksele, z których promień do słońca w coś trafia (przez kopię w obrazie RGBA8).
+- `HTA_VK_RT=1` (lub 2) włącza; `HTA_VK_RT_SHADOW=0..10` siła (domyślnie 4,5).
+- `HTA_VK_RTDEBUG=4` (replay): `rtmask_<klatka>.ppm` (białe oświetlone, czarne w cieniu, szare
+  odwrócone od słońca, niebieskie niebo, żółte trafienie bez przyciemnienia).
+- Szczegóły, liczby i ograniczenia: `docs/RT_PLAN.md`.
+
 Diagnostyka hosta: `HTA_VK_FLAT=1` (geometria jednolitym kolorem), `HTA_VK_NOCULL=1`.
 
 ## Narzędzia

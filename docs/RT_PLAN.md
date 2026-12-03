@@ -350,3 +350,47 @@ m.in. na poboczu drogi i pod okapem dachu; przyczyna niesprawdzona). **Wycinanki
 wiatrak: do etapu 6 nie rzucą cieni. „Ściana z geometrią za nią”: 0–3 piksele na klatkę.
 
 Jednostki świata: nadal nieustalone (etap 4).
+
+### Etap 4 (3.12.2026)
+
+**Przebieg** (`rt_shadows()` w `scene_end()`, przed DLSS): `color` (BGRA) jest kopiowany bit w
+bit do obrazu RGBA8 (storage), `rt_shadow.comp` mnoży RGB cieniowanych pikseli, kopia wraca.
+Siła 0 daje klatki identyczne z RT wyłączonym. `HTA_VK_RT_SHADOW=0..10` (domyślnie 4,5 → 0,45).
+Słońce: `-g_rt_sun` obrócone przez View bieżącej klatki; bez znanego słońca przebiegu nie ma.
+
+**Piksel:** pozycja z głębi (`ndc` z piksela minus jitter DLSS: `i - jx`, `j - jy`), normalna z
+różnic głębi (po stronie o mniejszej różnicy), `dot(N, L) <= 0` → bez zmian; promień od
+`P + N (0,001 z + 0,03)`, `tMin = 0,002 z + 0,05`, `tMax = 5000`, pierwsze trafienie. Siła
+narasta przez `smoothstep(0, 0,15, dot(N, L))`, żeby przy kącie stycznym nie było skoku.
+
+**Przyciemniane są tylko powierzchnie obecne w TLAS** (po trafieniu cienia drugi, krótki
+promień z kamery w pasie `z ± 1 %`). Obejmuje to dwie rzeczy bez progu odległości: ścianę nieba
+(nie ma jej w BLAS) i wycinanki. **Liście nie przyjmują cieni:** próba z niskim słońcem pokazała,
+że normalne z głębi na liściach dają czarny szum (`out/rt_etap4/test_liscie_przed_szum_po.png`).
+Przy słońcu z nagrań (45°) liście nie wpadały w żaden cień. Koszt: tylko piksele w cieniu
+puszczają drugi promień.
+
+**Wyniki** (RTX 5080, replay):
+
+| | 2560×1418 | 1280×720 |
+|---|---|---|
+| przebieg cieni (kopie + promienie), mediana | 0,38 ms | 0,06 ms |
+| budowa BLAS/TLAS + cienie | 0,81 ms | 0,48 ms |
+
+Piksele zmienione: 2,8 % (jazda), 1,5–1,6 % (przelot), żaden nie jaśniejszy.
+
+**Stabilność z DLSS 2× q3** (średnia |klatka − poprzednia|, 0–255). Przelot, 148 par: cały
+obraz 0,397 (RT off) → 0,404; obszar cieni (1,8 %) 1,070 → 1,374. Nieruchoma kamera (jedna
+klatka powtórzona, ostatnie 16): cały obraz 0,205 → 0,209; obszar cieni 0,387 → 0,490, granica
+cienia 0,62 → 1,05. Ta sama próba bez kompensacji jittera: 0,526; z odwróconym znakiem: 0,632 —
+znak jest właściwy.
+
+**Ograniczenia:**
+- granica cienia drży z DLSS trochę mocniej niż te same piksele bez cienia (cień powstaje w
+  rozdzielczości renderowania, jeden promień na piksel);
+- powierzchnie odwrócone od słońca nie są ruszane, a normalna z głębi jest płaska na trójkąt:
+  przy niskim słońcu (test 15°) teren w cieniu ma wielokątne jaśniejsze łaty
+  (`out/rt_etap4/test_niskie_slonce_15st.png`). Przy słońcu z nagrań tego nie widać;
+- drzewa i wiatrak nie rzucają cieni (etap 6);
+- dalekie cienie nie uwzględniają mgły gry;
+- jednostki świata nadal nieustalone.

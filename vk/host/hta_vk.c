@@ -74,9 +74,10 @@ static int prim_vertices(uint32_t pt, uint32_t n);
 static void rt_debug_write(uint32_t frame);
 static void rt_points_write(uint32_t frame);
 static void rt_vis_write(uint32_t frame);
+static void rt_mask_write(uint32_t frame);
 static void rt_timing(uint32_t frame);
 /* HTA_VK_RTDEBUG (replay): 1 = view-space depth reconstructed from the depth buffer,
-   2 = captured vertices projected back onto the frame, 3 = primary rays vs the depth buffer */
+   2 = captured vertices projected back onto the frame, 3 = primary rays vs the depth buffer, 4 = shadow mask */
 static int rt_debug(void) { static int t = -1; if (t < 0) t = getenv("HTA_VK_RTDEBUG") ? atoi(getenv("HTA_VK_RTDEBUG")) : 0; return t; }
 static int g_mv_on;    /* this frame records per-object motion vectors into g_mv (DLSS, or HTA_VK_MVTEST) */
 static int g_pass_mv;  /* the active pass has g_mv as colour attachment 1 */
@@ -2091,6 +2092,15 @@ static VkImage g_pts_depth_img;
 static VkImageView g_pts_depth_view;
 static VkSampler g_pts_sampler;
 
+static VkSampler rt_sampler(void)
+{
+    if (!g_pts_sampler) {
+        VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        CHECK(vkCreateSampler(dev, &sci, NULL, &g_pts_sampler));
+    }
+    return g_pts_sampler;
+}
+
 /* depth-aspect view of the scene depth buffer for sampling in compute */
 static VkImageView rt_depth_view(image_t *di)
 {
@@ -2132,8 +2142,6 @@ static void rt_points_init(void)
     CHECK(vkCreateDescriptorPool(dev, &dci, NULL, &pool));
     VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &l};
     CHECK(vkAllocateDescriptorSets(dev, &ai, &g_pts_set));
-    VkSamplerCreateInfo sci = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-    CHECK(vkCreateSampler(dev, &sci, NULL, &g_pts_sampler));
 }
 
 static void rt_debug_points(void)
@@ -2157,7 +2165,7 @@ static void rt_debug_points(void)
     vkCmdCopyImageToBuffer(fcb, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_pts_color.buf, 1, &cc);
     to_layout(fcb, di, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     VkDescriptorBufferInfo bi[3] = {{g_rt_pos.buf, 0, VK_WHOLE_SIZE}, {g_rt_idx.buf, 0, VK_WHOLE_SIZE}, {g_pts_out.buf, 0, n}};
-    VkDescriptorImageInfo ii = {g_pts_sampler, dview, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo ii = {rt_sampler(), dview, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     VkWriteDescriptorSet w[4];
     for (int i = 0; i < 4; i++)
         w[i] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_pts_set, .dstBinding = (uint32_t)i, .descriptorCount = 1,
@@ -2281,15 +2289,25 @@ static void rt_dir_view(const float *w, float *v)
     if (len > 0) for (int c = 0; c < 3; c++) v[c] /= len;
 }
 
+/* this frame's sun: the direction with the most votes (a frame without any keeps the previous one);
+   returns its index, -1 without votes, and the number of votes cast */
+static int rt_pick_sun(int *total)
+{
+    int best = -1;
+    *total = 0;
+    for (int k = 0; k < g_rt_nsun; k++) {
+        *total += g_rt_sunv[k].votes;
+        if (best < 0 || g_rt_sunv[k].votes > g_rt_sunv[best].votes) best = k;
+    }
+    if (best >= 0) { memcpy(g_rt_sun, g_rt_sunv[best].dir, sizeof g_rt_sun); g_rt_sun_valid = 1; }
+    return best;
+}
+
 static void rt_log(uint32_t frame)
 {
     const float *P = g_cam_proj, *V = g_cam_view;
-    int best = -1, total = 0;
-    for (int k = 0; k < g_rt_nsun; k++) {
-        total += g_rt_sunv[k].votes;
-        if (best < 0 || g_rt_sunv[k].votes > g_rt_sunv[best].votes) best = k;
-    }
-    if (best >= 0) { memcpy(g_rt_sun, g_rt_sunv[best].dir, sizeof g_rt_sun); g_rt_sun_valid = 1; } /* else keep the last one */
+    int total;
+    int best = rt_pick_sun(&total);
     static uint32_t n;
     if (g_live && n++ % 600) return;
     fprintf(stderr, "rt: frame %u: P00 %.6f P11 %.6f P20 %g P21 %g P22 %.8f P32 %.8f P23 %g (near %.3f, far %.0f)\n", frame, P[0], P[5], P[8], P[9],
@@ -2400,6 +2418,7 @@ typedef struct {
 } rt_as;
 static rt_as g_blas[2], g_tlas; /* g_blas[1]: cut-outs (debug) */
 static buffer_t g_rt_view, g_rt_scratch, g_rt_instances;
+static buffer_t g_rt_wallbuf; /* the wall triangles' slots for the shaders */
 static uint32_t g_rt_max_geoms, g_rt_max_prims; /* device limits */
 static uint32_t g_rt_as_geoms, g_rt_as_tris, g_rt_as_dropped;
 static PFN_vkCreateAccelerationStructureKHR pfn_as_create;
@@ -2410,9 +2429,10 @@ static PFN_vkGetAccelerationStructureDeviceAddressKHR pfn_as_address;
 static VkPipeline g_xform_pipe;
 static VkPipelineLayout g_xform_layout;
 static VkDescriptorSet g_xform_set;
-/* GPU timing of the RT work: 0 start, 1 xform done, 2 BLAS done, 3 TLAS done, 4/5 around the visibility test */
+/* GPU timing of the RT work: 0 start, 1 xform done, 2 BLAS done, 3 TLAS done, 4/5 around the visibility
+   test, 6/7 around the shadow pass */
 static VkQueryPool g_rt_queries;
-static int g_rt_nqueries; /* written in the command buffer being recorded / last submitted */
+static uint32_t g_rt_qmask; /* slots written in the command buffer being recorded / last submitted */
 static float g_ts_period;
 
 static VkDeviceAddress rt_address(VkBuffer b)
@@ -2421,9 +2441,11 @@ static VkDeviceAddress rt_address(VkBuffer b)
     return vkGetBufferDeviceAddress(dev, &i);
 }
 
-static void rt_timestamp(void)
+static void rt_timestamp(uint32_t slot)
 {
-    if (g_rt_queries && g_rt_nqueries < 6) vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_rt_queries, (uint32_t)g_rt_nqueries++);
+    if (!g_rt_queries || slot >= 8) return;
+    vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_rt_queries, slot);
+    g_rt_qmask |= 1u << slot;
 }
 
 /* a compute pipeline with one set of `n` bindings of the given types */
@@ -2471,13 +2493,14 @@ static void rt_as_init(void)
                                                                  VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, 0);
     g_rt_instances = make_buffer(2 * sizeof(VkAccelerationStructureInstanceKHR),
                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, 1);
+    g_rt_wallbuf = make_buffer(RT_MAX_WALL * 3 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1);
     VkPhysicalDeviceProperties p;
     vkGetPhysicalDeviceProperties(phys, &p);
     uint32_t nq = 16;
     VkQueueFamilyProperties qf[16];
     vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, qf);
     if (qfam < nq && qf[qfam].timestampValidBits) {
-        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 6};
+        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 8};
         CHECK(vkCreateQueryPool(dev, &qi, NULL, &g_rt_queries));
         g_ts_period = p.limits.timestampPeriod;
     }
@@ -2560,9 +2583,9 @@ static void rt_build(void)
     g_rt_as_geoms = ngeo[0];
     g_rt_as_tris = tris[0];
     if (!ngeo[0]) return;
-    if (g_rt_queries) vkCmdResetQueryPool(fcb, g_rt_queries, 0, 6);
-    g_rt_nqueries = 0;
-    rt_timestamp();
+    if (g_rt_queries) vkCmdResetQueryPool(fcb, g_rt_queries, 0, 8);
+    g_rt_qmask = 0;
+    rt_timestamp(0);
     /* clip -> view */
     VkDescriptorBufferInfo bi[2] = {{g_rt_pos.buf, 0, VK_WHOLE_SIZE}, {g_rt_view.buf, 0, VK_WHOLE_SIZE}};
     VkWriteDescriptorSet w[2];
@@ -2577,7 +2600,7 @@ static void rt_build(void)
     vkCmdDispatch(fcb, (g_rt_nverts + 127) / 128, 1, 1); /* at most 32768 groups */
     rt_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
-    rt_timestamp();
+    rt_timestamp(1);
     /* BLAS(es) and TLAS: sizes first, so every buffer is in place before anything is recorded */
     VkAccelerationStructureBuildGeometryInfoKHR info[3];
     VkAccelerationStructureBuildSizesInfoKHR size[3];
@@ -2621,7 +2644,7 @@ static void rt_build(void)
                    VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                    VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
     }
-    rt_timestamp();
+    rt_timestamp(2);
     info[2].dstAccelerationStructure = g_tlas.as;
     info[2].scratchData.deviceAddress = sa;
     VkAccelerationStructureBuildRangeInfoKHR tr = {.primitiveCount = ninst};
@@ -2629,7 +2652,7 @@ static void rt_build(void)
     pfn_as_build(fcb, 1, &info[2], &ptr);
     rt_barrier(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
-    rt_timestamp();
+    rt_timestamp(3);
     g_rt_tlas_ready = 1;
 }
 
@@ -2637,7 +2660,7 @@ static void rt_build(void)
 static VkPipeline g_vis_pipe;
 static VkPipelineLayout g_vis_layout;
 static VkDescriptorSet g_vis_set;
-static buffer_t g_vis_out, g_vis_color, g_vis_wall;
+static buffer_t g_vis_out, g_vis_color;
 static uint32_t g_vis_w, g_vis_h;
 static int g_vis_pending;
 
@@ -2645,12 +2668,10 @@ static void rt_debug_vis(void)
 {
     image_t *di = main_ds ? depth_target(main_ds) : NULL;
     if (!g_rt_tlas_ready || !di || !color.img || di->w < bb_w || di->h < bb_h) return;
-    rt_points_init(); /* the depth sampler */
     if (!g_vis_pipe) {
         VkDescriptorType t[5] = {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
         rt_compute("rt_vis.spv", t, 5, 36, &g_vis_pipe, &g_vis_layout, &g_vis_set);
-        g_vis_wall = make_buffer(RT_MAX_WALL * 3 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1);
     }
     end_pass();
     VkDeviceSize n = ((VkDeviceSize)bb_w * bb_h + 8) * 4;
@@ -2661,7 +2682,7 @@ static void rt_debug_vis(void)
         g_vis_color = make_buffer((VkDeviceSize)bb_w * bb_h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1);
     }
     memset(g_vis_out.map, 0, 32);
-    memcpy(g_vis_wall.map, g_rt_wall, (size_t)g_rt_nwall * 12);
+    memcpy(g_rt_wallbuf.map, g_rt_wall, (size_t)g_rt_nwall * 12);
     VkImageView dview = rt_depth_view(di);
     to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     VkBufferImageCopy cc = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {bb_w, bb_h, 1}};
@@ -2669,8 +2690,8 @@ static void rt_debug_vis(void)
     to_layout(fcb, di, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     VkWriteDescriptorSetAccelerationStructureKHR wa = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
                                                        .accelerationStructureCount = 1, .pAccelerationStructures = &g_tlas.as};
-    VkDescriptorImageInfo ii = {g_pts_sampler, dview, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorBufferInfo bi[3] = {{g_rt_view.buf, 0, VK_WHOLE_SIZE}, {g_vis_wall.buf, 0, VK_WHOLE_SIZE}, {g_vis_out.buf, 0, n}};
+    VkDescriptorImageInfo ii = {rt_sampler(), dview, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorBufferInfo bi[3] = {{g_rt_view.buf, 0, VK_WHOLE_SIZE}, {g_rt_wallbuf.buf, 0, VK_WHOLE_SIZE}, {g_vis_out.buf, 0, n}};
     VkWriteDescriptorSet w[5] = {
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .pNext = &wa, .dstSet = g_vis_set, .dstBinding = 0, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
@@ -2685,9 +2706,9 @@ static void rt_debug_vis(void)
     vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_vis_pipe);
     vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_vis_layout, 0, 1, &g_vis_set, 0, NULL);
     vkCmdPushConstants(fcb, g_vis_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
-    rt_timestamp();
+    rt_timestamp(4);
     vkCmdDispatch(fcb, (bb_w + 7) / 8, (bb_h + 7) / 8, 1);
-    rt_timestamp();
+    rt_timestamp(5);
     rt_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
     g_vis_w = bb_w;
     g_vis_h = bb_h;
@@ -2727,16 +2748,147 @@ static void rt_vis_write(uint32_t frame)
 /* GPU times of the last submitted RT work (call after its fence) */
 static void rt_timing(uint32_t frame)
 {
-    if (!g_rt_queries || g_rt_nqueries < 4) return;
-    uint64_t t[6];
-    int n = g_rt_nqueries;
-    g_rt_nqueries = 0;
-    if (vkGetQueryPoolResults(dev, g_rt_queries, 0, (uint32_t)n, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS) return;
+    uint32_t mask = g_rt_qmask;
+    g_rt_qmask = 0;
+    if (!g_rt_queries || (mask & 15) != 15) return;
+    uint64_t t[8] = {0};
+    for (uint32_t i = 0; i < 8; i++) /* only written slots: waiting for the others would never end */
+        if ((mask & (1u << i)) &&
+            vkGetQueryPoolResults(dev, g_rt_queries, i, 1, 8, &t[i], 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS)
+            return;
     double ms = g_ts_period * 1e-6;
-    char vis[64] = "";
-    if (n == 6) snprintf(vis, sizeof vis, ", visibility test %.3f ms", (t[5] - t[4]) * ms);
+    char vis[128] = "";
+    if ((mask & 0x30) == 0x30) snprintf(vis, sizeof vis, ", visibility test %.3f ms", (t[5] - t[4]) * ms);
+    if ((mask & 0xC0) == 0xC0) snprintf(vis + strlen(vis), sizeof vis - strlen(vis), ", shadows %.3f ms", (t[7] - t[6]) * ms);
     fprintf(stderr, "rt: frame %u: AS %u geometries, %u triangles, %u over the device limits; GPU xform %.3f ms, BLAS %.3f ms, TLAS %.3f ms%s\n",
             frame, g_rt_as_geoms, g_rt_as_tris, g_rt_as_dropped, (t[1] - t[0]) * ms, (t[2] - t[1]) * ms, (t[3] - t[2]) * ms, vis);
+}
+
+/* ---- sun shadows (stage 4): darken, in the render-resolution colour buffer and before DLSS, the pixels
+   whose ray toward the sun hits the scene. ---- */
+static VkPipeline g_shadow_pipe;
+static VkPipelineLayout g_shadow_layout;
+static VkDescriptorSet g_shadow_set;
+static image_t g_shadow_img; /* bit copy of the BGRA colour buffer that compute can write (BGRA has no GLSL format) */
+static buffer_t g_shadow_mask, g_shadow_nomask;
+static uint32_t g_mask_w, g_mask_h;
+static int g_mask_pending;
+
+/* HTA_VK_RT_SHADOW=0..10 (strength; the menu setting comes in stage 5), default 4.5 */
+static float rt_shadow_strength(void)
+{
+    static float s = -1;
+    if (s < 0) {
+        s = getenv("HTA_VK_RT_SHADOW") ? (float)atof(getenv("HTA_VK_RT_SHADOW")) : 4.5f;
+        s = (s < 0 ? 0 : s > 10 ? 10 : s) * 0.1f;
+    }
+    return s;
+}
+
+static void rt_shadows(void)
+{
+    image_t *di = main_ds ? depth_target(main_ds) : NULL;
+    float strength = rt_shadow_strength();
+    if (!g_rt_tlas_ready || !g_rt_sun_valid || !(strength > 0) || !di || !color.img || di->w < bb_w || di->h < bb_h) return;
+    float sun[3];
+    rt_dir_view(g_rt_sun, sun); /* the direction the light travels, in this frame's view space */
+    if (!g_shadow_pipe) {
+        VkDescriptorType t[6] = {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+        rt_compute("rt_shadow.spv", t, 6, 72, &g_shadow_pipe, &g_shadow_layout, &g_shadow_set);
+        g_shadow_nomask = make_buffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+    }
+    end_pass();
+    if (!g_shadow_img.img || g_shadow_img.w != bb_w || g_shadow_img.h != bb_h) {
+        VkComponentMapping id = SWZ_ID;
+        if (g_shadow_img.img) {
+            vkDeviceWaitIdle(dev);
+            vkDestroyImageView(dev, g_shadow_img.view, NULL); vkDestroyImage(dev, g_shadow_img.img, NULL); vkFreeMemory(dev, g_shadow_img.mem, NULL);
+        }
+        g_shadow_img = make_image(VK_FORMAT_R8G8B8A8_UNORM, bb_w, bb_h, 1, 0,
+                                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                  VK_IMAGE_ASPECT_COLOR_BIT, id);
+    }
+    int dump = rt_debug() == 4 && !g_live;
+    VkDeviceSize msize = (VkDeviceSize)bb_w * bb_h * 4;
+    if (dump && g_shadow_mask.size < msize) { /* replay only: nothing in flight uses it */
+        free_buffer(&g_shadow_mask);
+        g_shadow_mask = make_buffer(msize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1);
+    }
+    memcpy(g_rt_wallbuf.map, g_rt_wall, (size_t)g_rt_nwall * 12);
+    VkImageView dview = rt_depth_view(di);
+    rt_timestamp(6);
+    VkImageCopy ic = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                      .extent = {bb_w, bb_h, 1}};
+    to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyImage(fcb, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_shadow_img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_GENERAL);
+    to_layout(fcb, di, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    VkWriteDescriptorSetAccelerationStructureKHR wa = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+                                                       .accelerationStructureCount = 1, .pAccelerationStructures = &g_tlas.as};
+    VkDescriptorImageInfo dii = {rt_sampler(), dview, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo cii = {VK_NULL_HANDLE, g_shadow_img.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorBufferInfo bi[3] = {{g_rt_view.buf, 0, VK_WHOLE_SIZE}, {g_rt_wallbuf.buf, 0, VK_WHOLE_SIZE},
+                                    {dump ? g_shadow_mask.buf : g_shadow_nomask.buf, 0, VK_WHOLE_SIZE}};
+    VkWriteDescriptorSet w[6] = {
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .pNext = &wa, .dstSet = g_shadow_set, .dstBinding = 0, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_shadow_set, .dstBinding = 1, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dii},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_shadow_set, .dstBinding = 2, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[0]},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_shadow_set, .dstBinding = 3, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[1]},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_shadow_set, .dstBinding = 4, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &cii},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_shadow_set, .dstBinding = 5, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[2]}};
+    vkUpdateDescriptorSets(dev, 6, w, 0, NULL);
+    struct { float sun[4]; float p00, p11, p20, p21, p22, p32, jx, jy; uint32_t w, h, nwall, flags; } pc = {
+        {-sun[0], -sun[1], -sun[2], strength}, g_cam_proj[0], g_cam_proj[5], g_cam_proj[8], g_cam_proj[9], g_cam_proj[10], g_cam_proj[14],
+        g_dlss_on ? g_jx : 0.0f, g_dlss_on ? g_jy : 0.0f, bb_w, bb_h, g_rt_nwall, dump ? 1u : 0u};
+    vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_shadow_pipe);
+    vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_shadow_layout, 0, 1, &g_shadow_set, 0, NULL);
+    vkCmdPushConstants(fcb, g_shadow_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vkCmdDispatch(fcb, (bb_w + 7) / 8, (bb_h + 7) / 8, 1);
+    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyImage(fcb, g_shadow_img.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    rt_timestamp(7);
+    if (dump) {
+        rt_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+        g_mask_w = bb_w;
+        g_mask_h = bb_h;
+        g_mask_pending = 1;
+    }
+}
+
+/* rtmask_<frame>.ppm (HTA_VK_RTDEBUG=4): white lit, black in shadow, grey turned away from the sun,
+   blue sky wall, dark blue no geometry, yellow ray hit but not darkened (surface not in the TLAS) */
+static void rt_mask_write(uint32_t frame)
+{
+    if (!g_mask_pending) return;
+    g_mask_pending = 0;
+    uint32_t w = g_mask_w, h = g_mask_h;
+    const uint32_t *code = g_shadow_mask.map;
+    static const uint8_t col[6][3] = {{255, 255, 255}, {0, 0, 0}, {128, 128, 128}, {255, 160, 64}, {96, 0, 0}, {0, 220, 255}}; /* BGR */
+    uint8_t *px = malloc((size_t)w * h * 4);
+    size_t n[6] = {0};
+    for (size_t k = 0; k < (size_t)w * h; k++) {
+        uint32_t c = code[k] < 6 ? code[k] : 4;
+        n[c]++;
+        memcpy(px + k * 4, col[c], 3);
+        px[k * 4 + 3] = 255;
+    }
+    char path[1024];
+    snprintf(path, sizeof path, "%s/rtmask_%06u.ppm", g_outdir, frame);
+    write_ppm(path, px, w, h);
+    free(px);
+    double all = (double)w * h;
+    fprintf(stderr, "rt: frame %u: shadows: lit %.1f%%, in shadow %.1f%%, turned away %.1f%%, sky wall %.1f%%, no geometry %.1f%%, not captured %.1f%% -> %s\n",
+            frame, 100 * n[0] / all, 100 * n[1] / all, 100 * n[2] / all, 100 * n[3] / all, 100 * n[4] / all, 100 * n[5] / all, path);
 }
 
 /* The 3D scene is complete: the HUD is about to be drawn or post-processing is about to read the back
@@ -2754,6 +2906,7 @@ static void scene_end(void)
             if (rt_debug() == 1 && !g_live) rt_debug_depth();
             if (rt_debug() == 2 && !g_live) rt_debug_points();
             if (rt_debug() == 3 && !g_live) rt_debug_vis();
+            rt_shadows(); /* RT mode 1 and 2 (ambient occlusion: stage 7) */
         }
     }
     dlss_point();
@@ -3044,6 +3197,7 @@ static void end_frame(uint32_t frame)
     rt_debug_write(frame);
     rt_points_write(frame);
     rt_vis_write(frame);
+    rt_mask_write(frame);
     if (getenv("HTA_VK_DUMPRT")) {
         for (int i = 0; i < nobjs; i++) {
             obj_t *o = &objs[i];
