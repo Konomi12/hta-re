@@ -314,3 +314,39 @@ Limity (4 M wierzchołków, 12 M indeksów, 8192 geometrii) — 0 pominięć; z�
 głębi (czyli błędne pozycje albo krawędzie): 0,06 % (jazda), 0,01 % (przelot). Reszta leży na
 powierzchni albo jest zasłonięta (daleki teren za wzgórzami). Na obrazie bez punktów zostają głównie
 korony drzew (wycinanki) i niebo. Procent pikseli zgodnych zmierzy dopiero etap 3.
+
+### Etap 3 (3.12.2026)
+
+**Budowa co klatkę** (`rt_build()` w `scene_end()`): `rt_xform.comp` (clip → widok,
+`x = (clip.x - P20 w) / P00`, `y = (clip.y - P21 w) / P11`, `z = w`; liniowe, bez dzielenia przez
+`w`; wartości nieskończone/NaN → NaN w x, czyli trójkąt nieaktywny), jeden BLAS (geometria na
+rysowanie, `OPAQUE`, `PREFER_FAST_BUILD`), TLAS z jedną instancją (maska `0x01`). Bufory AS i
+scratch rosną geometrycznie (w całym nagraniu alokowane raz). Limity urządzenia
+(`maxGeometryCount` i `maxPrimitiveCount`: 16 777 215 / 536 870 911 na RTX 5080 i lavapipe) są
+sprawdzane; nadmiar jest pomijany i liczony. TLAS wolno śledzić tylko przy `g_rt_tlas_ready`.
+
+**Rozpoznawanie pikseli ściany nieba** (do użycia też w etapie 4): wierzchołki 6 czworokątów
+tylko-głębia są przechwytywane, ale nie trafiają do BLAS; shader dostaje ich 12 trójkątów i
+przecina je promieniem analitycznie. Piksel należy do ściany, gdy promień po scenie nie trafia
+bliżej / na głębi, a trójkąt ściany leży w odległości głębi (±1 %). Nie ma progu „1100–1500”.
+
+**Kryterium testu** (`HTA_VK_RTDEBUG=3`, promień na piksel, `dir.z = 1`, więc `t = z_view`;
+zgodność: `|t - z| <= 1 % z`): mianownik to piksele nieprzezroczystej geometrii (zgodne +
+promień bliżej + promień mija/trafia dalej). Poza mianownikiem: piksele ściany (liczone
+osobno) i piksele **wycinanek** — rozpoznane drugim BLAS-em budowanym tylko w tym trybie
+(maska `0x02`, trafienie w pasie ±1 % wokół głębi).
+
+| RTX 5080 | zgodne (nieprzezroczyste) | licząc wycinanki jako błąd | budowa (mediana) | test (mediana) |
+|---|---|---|---|---|
+| jazda 2560×1418 | 99,88 % | 86,3 % | 0,42 ms | 1,9 ms |
+| przelot 1280×720 (min. ze 150 kl.) | 99,90 % | 94,3 % | 0,42 ms | 0,31 ms |
+
+`drive_stream` (lavapipe, 120 klatek): min. 99,95 %. Budowa: 457 geometrii / 93 tys. trójkątów
+(jazda), 583 / 101 tys. (przelot); xform ~0,002 ms, BLAS ~0,39 ms, TLAS 0,025 ms. Czas testu
+obejmuje debugową klasyfikację (ściana, drugi promień dla wycinanek) — nie jest to koszt cieni.
+
+Niezgodne zostają wąskie paski, w których promień trafia bliżej (0,06–0,12 % pikseli; widoczne
+m.in. na poboczu drogi i pod okapem dachu; przyczyna niesprawdzona). **Wycinanki to całe drzewa razem z pniami** i
+wiatrak: do etapu 6 nie rzucą cieni. „Ściana z geometrią za nią”: 0–3 piksele na klatkę.
+
+Jednostki świata: nadal nieustalone (etap 4).

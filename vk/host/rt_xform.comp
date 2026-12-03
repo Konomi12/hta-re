@@ -1,0 +1,18 @@
+#version 450
+// RT stage 3: captured clip-space vertices -> view space of this frame (no jitter).
+// D3D left-handed projection with P23 = 1: w = z_view, x_clip = P00 x + P20 z, y_clip = P11 y + P21 z.
+// The mapping is linear (no division), so vertices behind the camera need no special case.
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) readonly buffer Pos { vec4 v[]; } pos;
+layout(set = 0, binding = 1, std430) writeonly buffer View { vec4 v[]; } view_;
+layout(push_constant) uniform PC { uint count; float p00, p11, p20, p21; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count || i >= uint(pos.v.length()) || i >= uint(view_.v.length())) return;
+    vec4 c = pos.v[i];
+    vec3 v = vec3((c.x - pc.p20 * c.w) / pc.p00, (c.y - pc.p21 * c.w) / pc.p11, c.w);
+    // never hand a non-finite or absurd vertex to the AS build: NaN x makes the triangle inactive
+    if (any(isnan(v)) || any(isinf(v)) || any(greaterThan(abs(v), vec3(1.0e7)))) v = vec3(uintBitsToFloat(0x7fc00000u), 0.0, 0.0);
+    view_.v[i] = vec4(v, 1.0);
+}

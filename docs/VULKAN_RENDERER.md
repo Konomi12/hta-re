@@ -183,6 +183,15 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
 - `HTA_VK_RTDEBUG=2` (replay): `rt_points.comp` rzutuje punkty trójkątów z powrotem na klatkę →
   `rtpts_<klatka>.ppm` (zielone na powierzchni, bladoczerwone zasłonięte, magenta przed głębią).
 
+### Ray tracing — BLAS/TLAS i test widoczności (etap 3)
+
+- `scene_end()` → `rt_build()`: `rt_xform.comp` (do przestrzeni widoku), jeden BLAS i TLAS
+  budowane od nowa co klatkę (`PREFER_FAST_BUILD`), na RTX 5080 ok. 0,4 ms przy ~100 tys. trójkątów.
+- `HTA_VK_RTDEBUG=3` (replay): `rt_vis.comp` puszcza promień na piksel i porównuje z głębią →
+  `rtvis_<klatka>.ppm` (zielone zgodne, magenta promień bliżej, czerwone mija, żółte wycinanki,
+  niebieskie ściana tylko-głębia). Wyniki i kryteria: `docs/RT_PLAN.md`.
+- Czasy GPU (zapytania timestamp) są w linii `rt: frame N: AS ...` logu replayu.
+
 Diagnostyka hosta: `HTA_VK_FLAT=1` (geometria jednolitym kolorem), `HTA_VK_NOCULL=1`.
 
 ## Narzędzia
