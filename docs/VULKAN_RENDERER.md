@@ -74,6 +74,21 @@ HTA_STREAM=16000:3 tools/to_gameplay.sh 230 16001      # nagranie 3 klatek z mis
 make -C vk/host && vk/host/hta_vk game/hta_stream.bin out/vkframes .
 ```
 
+**Wynik (3.12.2026):** pierwsza klatka misji odtworzona w całości przez Vulkan (wszystkie
+~1240 draw calli, render targety, postprocess, HUD) — `docs/img/vulkan_vs_d3d9_016001.png`
+(góra D3D9, dół Vulkan). Do poprawy: lekka mgiełka/rozjaśnienie terenu, ostrość tekstur
+ziemi (filtrowanie), przygaszony tekst UI.
+
+**Bezpieczeństwo:** host domyślnie NIE używa karty głównej. Testy uruchamiamy na CPU:
+
+```bash
+VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json HTA_VK_DEVICE=cpu HTA_VK_VALIDATE=1 \
+  vk/host/hta_vk game/hta_stream.bin out/vkcpu .
+```
+
+Wcześniejsza wersja zawiesiła RTX 5080 (render area większy niż obraz docelowy) — stąd limity
+czasu, `robustBufferAccess`, przycinanie obszarów i wybór urządzenia.
+
 Diagnostyka hosta: `HTA_VK_FLAT=1` (geometria jednolitym kolorem), `HTA_VK_NOCULL=1`.
 
 ## Narzędzia
