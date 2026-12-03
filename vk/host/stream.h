@@ -40,4 +40,6 @@ enum {
     ST_BACKBUFFER,       /* surface id, w, h, format */
     ST_DEF_SURFACE,      /* id, container tex id (0 = standalone), face, level, w, h, format, usage */
     ST_STRETCH,          /* src, dst, src rect valid, l,t,r,b, dst rect valid, l,t,r,b, filter */
+    ST_VB_UPDATE,        /* id, offset, lock flags, data (written by the game between Lock and Unlock) */
+    ST_IB_UPDATE,        /* id, offset, lock flags, data */
 };

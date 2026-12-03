@@ -18,12 +18,16 @@
 #include <string.h>
 #include <initguid.h>
 #include "../vk/host/stream.h"
+#include "../vk/host/ring.h"
 DEFINE_GUID(IID_HTA_Tex9, 0x85c31227, 0x3de5, 0x4f00, 0x9b, 0x3a, 0xf1, 0x1a, 0xc3, 0x8c, 0x18, 0xb5);
 DEFINE_GUID(IID_HTA_Cube9, 0xfff32f81, 0xd953, 0x473a, 0x92, 0x23, 0x93, 0xd6, 0x52, 0xab, 0xa9, 0x3f);
 
 extern void *dev_orig_vtbl[119];
 
 static FILE *g_out;
+static ring_header *g_ring; /* live mode */
+static uint8_t *g_ring_data;
+static int g_live;
 static int g_first = -1, g_count, g_frame, g_active, g_done;
 static CRITICAL_SECTION g_scs;
 static IDirect3DDevice9 *g_dev;
@@ -33,6 +37,9 @@ typedef struct {
     void *obj;
     int sent;
     volatile LONG dirty;
+    void *lk_ptr; /* write-through of buffer locks: pointer/range of the current lock */
+    UINT lk_off, lk_size;
+    DWORD lk_flags;
 } objinfo;
 static objinfo *g_objs;
 static int g_nobjs, g_capobjs;
@@ -47,15 +54,60 @@ static objinfo *find_obj(void *p, int create)
         g_objs = realloc(g_objs, g_capobjs * sizeof *g_objs);
     }
     objinfo *o = &g_objs[g_nobjs++];
+    memset(o, 0, sizeof *o);
     o->obj = p;
-    o->sent = 0;
-    o->dirty = 0;
     return o;
 }
 
 /* ---------- writer ---------- */
+/* live: wait until `need` bytes are free; gives up (and stops streaming) if the host stalls */
+static int ring_wait(uint64_t need)
+{
+    DWORD start = GetTickCount();
+    uint32_t hb = g_ring->host_heartbeat;
+    while (g_ring->data_size - (g_ring->wpos - g_ring->rpos) < need) {
+        if (g_ring->host_heartbeat != hb) { hb = g_ring->host_heartbeat; start = GetTickCount(); }
+        if (GetTickCount() - start > 3000 || !g_ring->host_ready) {
+            g_ring->game_attached = 2; /* host gone: the game keeps running on D3D9 alone */
+            g_live = 0;
+            g_active = 0;
+            g_done = 1;
+            return 0;
+        }
+        Sleep(0);
+    }
+    return 1;
+}
+
+static void ring_rec(uint32_t op, const void *a, uint32_t na, const void *b, uint32_t nb)
+{
+    uint32_t size = g_ring->data_size;
+    uint32_t need = (8 + na + nb + 3) & ~3u;
+    if (need > size / 2) return; /* cannot happen with the 256 MB ring; never block forever */
+    uint64_t w = g_ring->wpos;
+    uint32_t off = (uint32_t)(w % size);
+    if (off + need > size) {
+        if (!ring_wait(size - off)) return;
+        if (size - off >= 8) *(uint32_t *)(g_ring_data + off) = RING_WRAP;
+        w += size - off;
+        MemoryBarrier();
+        g_ring->wpos = w;
+        off = 0;
+    }
+    if (!ring_wait(need)) return;
+    uint8_t *dst = g_ring_data + off;
+    uint32_t h[2] = {op, need - 8};
+    memcpy(dst, h, 8);
+    if (na) memcpy(dst + 8, a, na);
+    if (nb) memcpy(dst + 8 + na, b, nb);
+    MemoryBarrier();
+    g_ring->wpos = w + need;
+}
+
 static void rec(uint32_t op, const void *a, uint32_t na, const void *b, uint32_t nb)
 {
+    if (g_live) { ring_rec(op, a, na, b, nb); return; }
+    if (!g_out) return;
     uint32_t h[2] = {op, na + nb};
     fwrite(h, 4, 2, g_out);
     if (na) fwrite(a, 1, na, g_out);
@@ -79,6 +131,8 @@ typedef HRESULT(WINAPI *pf_lockcube)(IDirect3DCubeTexture9 *, D3DCUBEMAP_FACES, 
 /* resource vtables are shared per class: patch Lock in place to mark objects dirty */
 static pf_lockvb o_lockvb;
 static pf_lockib o_lockib;
+static pf_unlockvb o_unlockvb;
+static pf_unlockib o_unlockib;
 static pf_locktex o_locktex;
 static pf_lockcube o_lockcube;
 
@@ -89,15 +143,71 @@ static void mark_dirty(void *p)
     if (o) o->dirty = 1;
     LeaveCriticalSection(&g_scs);
 }
+/* Buffers already known to the host get their written range forwarded at Unlock - no read-back
+ * (reading a dynamic D3D9 buffer forces a GPU sync in Wine and made streaming crawl). */
+static int g_recording(void);
+static void rec(uint32_t op, const void *a, uint32_t na, const void *b, uint32_t nb);
+static void lock_begin(void *b, UINT off, UINT size, UINT total, void *ptr, DWORD f)
+{
+    if (f & D3DLOCK_READONLY) return;
+    EnterCriticalSection(&g_scs);
+    objinfo *o = find_obj(b, 0);
+    if (o) {
+        if (o->sent && g_recording() && ptr && off < total) {
+            o->lk_ptr = ptr;
+            o->lk_off = off;
+            o->lk_size = (size && off + size <= total) ? size : total - off;
+            o->lk_flags = f;
+        } else {
+            o->dirty = 1;
+        }
+    }
+    LeaveCriticalSection(&g_scs);
+}
+static void lock_end(void *b, uint32_t op)
+{
+    EnterCriticalSection(&g_scs);
+    objinfo *o = find_obj(b, 0);
+    if (o && o->lk_ptr) {
+        if (g_recording()) {
+            uint32_t h[3] = {(uint32_t)(uintptr_t)b, o->lk_off, o->lk_flags};
+            rec(op, h, sizeof h, o->lk_ptr, o->lk_size);
+        } else {
+            o->dirty = 1;
+        }
+        o->lk_ptr = NULL;
+    }
+    LeaveCriticalSection(&g_scs);
+}
 static HRESULT WINAPI h_lockvb(IDirect3DVertexBuffer9 *b, UINT o, UINT s, void **p, DWORD f)
 {
-    if (!(f & D3DLOCK_READONLY)) mark_dirty(b);
-    return o_lockvb(b, o, s, p, f);
+    HRESULT hr = o_lockvb(b, o, s, p, f);
+    if (SUCCEEDED(hr)) {
+        D3DVERTEXBUFFER_DESC d;
+        IDirect3DVertexBuffer9_GetDesc(b, &d);
+        lock_begin(b, o, s, d.Size, p ? (char *)*p : NULL, f);
+    }
+    return hr;
+}
+static HRESULT WINAPI h_unlockvb(IDirect3DVertexBuffer9 *b)
+{
+    lock_end(b, ST_VB_UPDATE);
+    return o_unlockvb(b);
 }
 static HRESULT WINAPI h_lockib(IDirect3DIndexBuffer9 *b, UINT o, UINT s, void **p, DWORD f)
 {
-    if (!(f & D3DLOCK_READONLY)) mark_dirty(b);
-    return o_lockib(b, o, s, p, f);
+    HRESULT hr = o_lockib(b, o, s, p, f);
+    if (SUCCEEDED(hr)) {
+        D3DINDEXBUFFER_DESC d;
+        IDirect3DIndexBuffer9_GetDesc(b, &d);
+        lock_begin(b, o, s, d.Size, p ? (char *)*p : NULL, f);
+    }
+    return hr;
+}
+static HRESULT WINAPI h_unlockib(IDirect3DIndexBuffer9 *b)
+{
+    lock_end(b, ST_IB_UPDATE);
+    return o_unlockib(b);
 }
 static HRESULT WINAPI h_locktex(IDirect3DTexture9 *t, UINT l, D3DLOCKED_RECT *r, const RECT *rc, DWORD f)
 {
@@ -127,7 +237,10 @@ static void send_vb(IDirect3DVertexBuffer9 *vb)
     D3DVERTEXBUFFER_DESC d;
     IDirect3DVertexBuffer9_GetDesc(vb, &d);
     void *p = NULL;
-    if (!o_lockvb) patch_slot(*(void ***)vb, 11, h_lockvb, (void **)&o_lockvb);
+    if (!o_lockvb) {
+        patch_slot(*(void ***)vb, 11, h_lockvb, (void **)&o_lockvb);
+        patch_slot(*(void ***)vb, 12, h_unlockvb, (void **)&o_unlockvb);
+    }
     if (FAILED(o_lockvb(vb, 0, 0, &p, D3DLOCK_READONLY)) || !p) return;
     uint32_t h[4] = {(uint32_t)(uintptr_t)vb, d.Size, d.Usage, d.FVF};
     rec(ST_DEF_VB, h, sizeof h, p, d.Size);
@@ -144,7 +257,10 @@ static void send_ib(IDirect3DIndexBuffer9 *ib)
     D3DINDEXBUFFER_DESC d;
     IDirect3DIndexBuffer9_GetDesc(ib, &d);
     void *p = NULL;
-    if (!o_lockib) patch_slot(*(void ***)ib, 11, h_lockib, (void **)&o_lockib);
+    if (!o_lockib) {
+        patch_slot(*(void ***)ib, 11, h_lockib, (void **)&o_lockib);
+        patch_slot(*(void ***)ib, 12, h_unlockib, (void **)&o_unlockib);
+    }
     if (FAILED(o_lockib(ib, 0, 0, &p, D3DLOCK_READONLY)) || !p) return;
     uint32_t h[4] = {(uint32_t)(uintptr_t)ib, d.Size, d.Format, d.Usage};
     rec(ST_DEF_IB, h, sizeof h, p, d.Size);
@@ -433,7 +549,8 @@ static void snapshot(IDirect3DDevice9 *dev)
 }
 
 /* ---------- device method wrappers ---------- */
-#define ACTIVE (g_active && g_out)
+#define ACTIVE (g_active && (g_out || g_live))
+static int g_recording(void) { return ACTIVE; }
 #define LOCK() EnterCriticalSection(&g_scs)
 #define UNLOCK() LeaveCriticalSection(&g_scs)
 
@@ -470,9 +587,20 @@ static void save_reference(IDirect3DDevice9 *d, int frame)
 static HRESULT WINAPI w_Present(IDirect3DDevice9 *d, const RECT *a, const RECT *b, HWND c, const RGNDATA *e)
 {
     LOCK();
-    if (ACTIVE) { save_reference(d, g_frame); REC(ST_PRESENT, (uint32_t)g_frame); }
+    if (ACTIVE) { if (!g_live) save_reference(d, g_frame); REC(ST_PRESENT, (uint32_t)g_frame); }
     g_frame++;
-    if (g_out && !g_done) {
+    if (g_ring && !g_done && !g_active && g_ring->host_ready && g_ring->game_attached == 0) {
+        /* live: a host is waiting - start streaming with a full state snapshot */
+        g_live = 1;
+        g_ring->game_attached = 1;
+        g_active = 1;
+        uint32_t hdr[2] = {ST_MAGIC, ST_VERSION};
+        rec(0, hdr, 8, NULL, 0); /* op 0 = stream header */
+        REC(ST_FRAME, (uint32_t)g_frame);
+        snapshot(d);
+    } else if (g_live && g_active) {
+        REC(ST_FRAME, (uint32_t)g_frame);
+    } else if (g_out && !g_done) {
         if (g_frame == g_first) {
             g_active = 1;
             REC(ST_FRAME, (uint32_t)g_frame);
@@ -641,13 +769,24 @@ void stream_install(void **vtbl, IDirect3DDevice9 *dev)
 {
     char v[64];
     if (!GetEnvironmentVariableA("HTA_STREAM", v, sizeof v)) return;
-    if (sscanf(v, "%d:%d", &g_first, &g_count) != 2 || g_count <= 0) return;
     InitializeCriticalSection(&g_scs);
     g_dev = dev;
-    g_out = fopen("hta_stream.bin", "wb");
-    if (!g_out) return;
-    uint32_t hdr[2] = {ST_MAGIC, ST_VERSION};
-    fwrite(hdr, 4, 2, g_out);
+    if (!strcmp(v, "live")) {
+        /* shared with the native host through tmpfs */
+        HANDLE f = CreateFileA("Z:\\dev\\shm\\hta_vk_ring", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               NULL, OPEN_EXISTING, 0, NULL);
+        if (f == INVALID_HANDLE_VALUE) return; /* host not started: plain D3D9 */
+        HANDLE m = CreateFileMappingA(f, NULL, PAGE_READWRITE, 0, RING_FILE_SIZE, NULL);
+        g_ring = m ? MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, RING_FILE_SIZE) : NULL;
+        if (!g_ring || g_ring->magic != RING_MAGIC || g_ring->version != RING_VERSION) { g_ring = NULL; return; }
+        g_ring_data = (uint8_t *)g_ring + RING_DATA_OFFSET;
+    } else {
+        if (sscanf(v, "%d:%d", &g_first, &g_count) != 2 || g_count <= 0) return;
+        g_out = fopen("hta_stream.bin", "wb");
+        if (!g_out) return;
+        uint32_t hdr[2] = {ST_MAGIC, ST_VERSION};
+        fwrite(hdr, 4, 2, g_out);
+    }
     vtbl[17] = w_Present;
     vtbl[57] = w_SetRenderState;
     vtbl[69] = w_SetSamplerState;

@@ -1,6 +1,6 @@
 CFLAGS ?= -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers
-hta_vk: hta_vk.c stream.h
-	$(CC) $(CFLAGS) -o $@ hta_vk.c -lvulkan
+hta_vk: hta_vk.c stream.h ring.h
+	$(CC) $(CFLAGS) -o $@ hta_vk.c -lvulkan -lSDL3
 clean:
 	rm -f hta_vk
 

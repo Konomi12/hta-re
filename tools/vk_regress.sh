@@ -12,6 +12,7 @@ errs=$(grep -c "Validation Error" out/vkregress.log || true)
 echo "validation errors: $errs"
 fail=0
 [ "$errs" = 0 ] || fail=1
+ls game/hta_ref_*.bgra >/dev/null 2>&1 || { echo "no reference frames (game/hta_ref_*.bgra)"; echo FAIL; exit 1; }
 for ref in game/hta_ref_*.bgra; do
     f=$(basename "$ref" .bgra); f=${f#hta_ref_}
     d=$(.venv/bin/python tools/vk_compare.py "$ref" "out/vkregress/vk_frame_$f.ppm" | awk '/mean abs diff/{print $4}')

@@ -487,6 +487,10 @@ class Translator:
                      " case 7: if (!(a >= ar)) discard; break; default: break; }")
             L.append("    out_frag = col;")
         else:
+            # D3D9 saturates the colour outputs (oD0/oD1) of vs_1_x/2_x before interpolation
+            for o in sorted(self.outputs):
+                if o.startswith("out_d"):
+                    L.append(f"    {o} = clamp({o}, 0.0, 1.0);")
             L.append("    gl_Position = out_pos;")
             L.append("    gl_Position.xy += vk.hp.xy * gl_Position.w;")
             if "out_psize" in self.outputs:

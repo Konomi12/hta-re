@@ -21,6 +21,15 @@
 #include <vulkan/vulkan.h>
 
 #include "stream.h"
+#include "ring.h"
+#include <SDL3/SDL.h>
+#include <SDL3/SDL_vulkan.h>
+#include <time.h>
+
+/* live mode (window) */
+static int g_live;
+static SDL_Window *g_window;
+static VkSurfaceKHR g_surface;
 
 #define CHECK(x)                                                                              \
     do {                                                                                      \
@@ -188,9 +197,19 @@ static void init_vulkan(void)
     VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "hta-vk", .apiVersion = VK_API_VERSION_1_3};
     const char *layers[] = {"VK_LAYER_KHRONOS_validation"};
     int validate = getenv("HTA_VK_VALIDATE") != NULL;
+    Uint32 next = 0;
+    const char *const *iext = NULL;
+    if (g_live) {
+        if (!SDL_Init(SDL_INIT_VIDEO)) die("SDL_Init: %s", SDL_GetError());
+        g_window = SDL_CreateWindow("hta-vk (Vulkan)", 1280, 720, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+        if (!g_window) die("SDL_CreateWindow: %s", SDL_GetError());
+        iext = SDL_Vulkan_GetInstanceExtensions(&next);
+    }
     VkInstanceCreateInfo ici = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
-                                .enabledLayerCount = validate ? 1 : 0, .ppEnabledLayerNames = layers};
+                                .enabledLayerCount = validate ? 1 : 0, .ppEnabledLayerNames = layers,
+                                .enabledExtensionCount = next, .ppEnabledExtensionNames = (const char *const *)iext};
     CHECK(vkCreateInstance(&ici, NULL, &inst));
+    if (g_live && !SDL_Vulkan_CreateSurface(g_window, inst, NULL, &g_surface)) die("SDL_Vulkan_CreateSurface: %s", SDL_GetError());
     uint32_t n = 8;
     VkPhysicalDevice pds[8];
     CHECK(vkEnumeratePhysicalDevices(inst, &n, pds));
@@ -216,7 +235,13 @@ static void init_vulkan(void)
     uint32_t nq = 16;
     VkQueueFamilyProperties qf[16];
     vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, qf);
-    for (qfam = 0; qfam < nq && !(qf[qfam].queueFlags & VK_QUEUE_GRAPHICS_BIT); qfam++) {}
+    for (qfam = 0; qfam < nq; qfam++) {
+        if (!(qf[qfam].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
+        VkBool32 pres = VK_TRUE;
+        if (g_live) vkGetPhysicalDeviceSurfaceSupportKHR(phys, qfam, g_surface, &pres);
+        if (pres) break;
+    }
+    if (qfam == nq) die("no graphics queue that can present");
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = qfam, .queueCount = 1, .pQueuePriorities = &prio};
     VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .dynamicRendering = VK_TRUE, .synchronization2 = VK_TRUE, .shaderDemoteToHelperInvocation = VK_TRUE};
@@ -225,7 +250,9 @@ static void init_vulkan(void)
     f2.features.robustBufferAccess = VK_TRUE; /* out-of-range vertex/index/uniform reads become harmless */
     f2.features.fillModeNonSolid = VK_TRUE;
     f2.features.samplerAnisotropy = VK_TRUE;
-    VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci};
+    const char *dext[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
+                              .enabledExtensionCount = g_live ? 1 : 0, .ppEnabledExtensionNames = dext};
     CHECK(vkCreateDevice(phys, &dci, NULL, &dev));
     vkGetDeviceQueue(dev, qfam, 0, &queue);
     VkCommandPoolCreateInfo pci = {VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = qfam};
@@ -271,16 +298,70 @@ static obj_t *get_obj(uint32_t id, int kind, int create)
     return o;
 }
 
-/* upload helper */
+/* ---------- host-visible buffer pool ----------
+ * A buffer replaced while the current frame is being recorded may still be read by earlier draws,
+ * so it is retired and only reused after the frame's fence was waited on (begin_frame). */
+#define POOL_MAX 4096
+static buffer_t g_free[POOL_MAX], g_retired[POOL_MAX];
+static VkBufferUsageFlags g_free_usage[POOL_MAX], g_retired_usage[POOL_MAX];
+static int g_nfree, g_nretired;
+static VkCommandBuffer fcb;
+
+static buffer_t pool_get(VkDeviceSize size, VkBufferUsageFlags usage)
+{
+    int best = -1;
+    for (int i = 0; i < g_nfree; i++)
+        if (g_free_usage[i] == usage && g_free[i].size >= size && g_free[i].size <= size * 2 &&
+            (best < 0 || g_free[i].size < g_free[best].size)) best = i;
+    if (best >= 0) {
+        buffer_t b = g_free[best];
+        g_free[best] = g_free[--g_nfree];
+        g_free_usage[best] = g_free_usage[g_nfree];
+        return b;
+    }
+    VkDeviceSize rounded = 256;
+    while (rounded < size) rounded *= 2;
+    return make_buffer(rounded, usage, 1);
+}
+
+static void pool_put(buffer_t *b, VkBufferUsageFlags usage, int in_flight)
+{
+    if (!b->buf) return;
+    if (in_flight && g_nretired < POOL_MAX) { g_retired[g_nretired] = *b; g_retired_usage[g_nretired++] = usage; }
+    else if (!in_flight && g_nfree < POOL_MAX) { g_free[g_nfree] = *b; g_free_usage[g_nfree++] = usage; }
+    else free_buffer(b);
+    memset(b, 0, sizeof *b);
+}
+
+static void pool_frame_done(void) /* previous frame finished on the GPU */
+{
+    for (int i = 0; i < g_nretired; i++) {
+        if (g_nfree < POOL_MAX) { g_free[g_nfree] = g_retired[i]; g_free_usage[g_nfree++] = g_retired_usage[i]; }
+        else free_buffer(&g_retired[i]);
+    }
+    g_nretired = 0;
+}
+
 static void upload_buffer(obj_t *o, const void *data, uint32_t size, VkBufferUsageFlags usage)
 {
-    if (o->buf.buf && o->buf.size >= size) {
-        /* keep the old buffer alive until the frame is submitted: simplest is a fresh one */
-    }
-    free_buffer(&o->buf);
-    o->buf = make_buffer(size ? size : 4, usage, 1);
+    pool_put(&o->buf, usage, fcb != VK_NULL_HANDLE);
+    o->buf = pool_get(size ? size : 4, usage);
     memcpy(o->buf.map, data, size);
     o->size = size;
+}
+
+/* partial update; D3DLOCK_DISCARD (0x2000) mid-frame gets a fresh buffer so earlier draws keep their data */
+static void update_buffer(obj_t *o, uint32_t off, uint32_t flags, const void *data, uint32_t n, VkBufferUsageFlags usage)
+{
+    if (!o || !o->buf.buf || (uint64_t)off + n > o->size) return;
+    if (fcb && !(flags & 0x1000)) {
+        /* DISCARD: fresh buffer; plain write: copy-on-write - earlier draws of this frame keep the old data */
+        buffer_t nb = pool_get(o->size, usage);
+        if (!(flags & 0x2000)) memcpy(nb.map, o->buf.map, o->size);
+        pool_put(&o->buf, usage, 1);
+        o->buf = nb;
+    }
+    memcpy((char *)o->buf.map + off, data, n);
 }
 
 /* ---------- textures ---------- */
@@ -524,6 +605,9 @@ static uint32_t ss[16][16];
 static float vsc[256][4], psc[32][4];
 static uint32_t tss[8][33];
 static float xf_world[16], xf_view[16], xf_proj[16];
+static float mat9[17];                    /* D3DMATERIAL9: diffuse, ambient, specular, emissive, power */
+static struct { uint32_t type; float diffuse[4], specular[4], ambient[4], pos[3], dir[3], range, falloff, att0, att1, att2, theta, phi; } lights9[8];
+static int light_on[8];
 static obj_t ffp_vs_xyz, ffp_vs_rhw, ffp_ps;
 static uint32_t cur_vs, cur_ps, cur_decl, cur_ib, cur_tex[16];
 static uint32_t stream_vb[16], stream_off[16], stream_stride[16];
@@ -729,7 +813,6 @@ static VkSampler get_sampler(int stage)
 
 /* ================= frame ================= */
 static image_t color, depth;
-static VkCommandBuffer fcb;
 static int rendering;
 static int frame_draws, frame_skipped_ffp, frame_skipped_rt, frame_skipped_other;
 
@@ -875,6 +958,7 @@ static void begin_frame(void)
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     CHECK(vkBeginCommandBuffer(fcb, &bi));
     ubo_off = 0;
+    pool_frame_done();
     CHECK(vkResetDescriptorPool(dev, dpool, 0));
     frame_draws = frame_skipped_ffp = frame_skipped_rt = frame_skipped_other = 0;
 }
@@ -925,9 +1009,135 @@ static void write_ppm(const char *path, const uint8_t *bgra, uint32_t w, uint32_
     fclose(f);
 }
 
+/* ---------- window presentation (live mode) ---------- */
+static VkSwapchainKHR g_swap;
+static VkImage g_swap_img[8];
+static uint32_t g_nswap, g_swap_w, g_swap_h;
+static VkFormat g_swap_fmt;
+static VkSemaphore g_acquire_sem, g_render_sem;
+
+static void create_swapchain(void)
+{
+    vkDeviceWaitIdle(dev);
+    VkSurfaceCapabilitiesKHR caps;
+    CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(phys, g_surface, &caps));
+    uint32_t nf = 32;
+    VkSurfaceFormatKHR fmts[32];
+    vkGetPhysicalDeviceSurfaceFormatsKHR(phys, g_surface, &nf, fmts);
+    VkSurfaceFormatKHR f = fmts[0];
+    for (uint32_t i = 0; i < nf; i++)
+        if (fmts[i].format == VK_FORMAT_B8G8R8A8_UNORM) f = fmts[i];
+    int ww, wh;
+    SDL_GetWindowSizeInPixels(g_window, &ww, &wh);
+    VkExtent2D ext = caps.currentExtent.width != 0xFFFFFFFFu ? caps.currentExtent : (VkExtent2D){(uint32_t)ww, (uint32_t)wh};
+    if (!ext.width || !ext.height) return;
+    uint32_t count = caps.minImageCount + 1;
+    if (caps.maxImageCount && count > caps.maxImageCount) count = caps.maxImageCount;
+    VkSwapchainKHR old = g_swap;
+    VkSwapchainCreateInfoKHR ci = {VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, .surface = g_surface, .minImageCount = count,
+                                   .imageFormat = f.format, .imageColorSpace = f.colorSpace, .imageExtent = ext, .imageArrayLayers = 1,
+                                   .imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                   .preTransform = caps.currentTransform, .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+                                   .presentMode = VK_PRESENT_MODE_FIFO_KHR, .clipped = VK_TRUE, .oldSwapchain = old};
+    CHECK(vkCreateSwapchainKHR(dev, &ci, NULL, &g_swap));
+    if (old) vkDestroySwapchainKHR(dev, old, NULL);
+    g_nswap = 8;
+    CHECK(vkGetSwapchainImagesKHR(dev, g_swap, &g_nswap, g_swap_img));
+    g_swap_w = ext.width;
+    g_swap_h = ext.height;
+    g_swap_fmt = f.format;
+    if (!g_acquire_sem) {
+        VkSemaphoreCreateInfo si = {VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        CHECK(vkCreateSemaphore(dev, &si, NULL, &g_acquire_sem));
+        CHECK(vkCreateSemaphore(dev, &si, NULL, &g_render_sem));
+    }
+}
+
+/* finishes the frame command buffer: game image -> window (aspect kept), submit, present */
+static void present_frame(void)
+{
+    if (!g_swap) create_swapchain();
+    uint32_t idx = 0;
+    VkResult r = g_swap ? vkAcquireNextImageKHR(dev, g_swap, 2000000000ull, g_acquire_sem, VK_NULL_HANDLE, &idx) : VK_ERROR_OUT_OF_DATE_KHR;
+    int have = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
+    if (r == VK_TIMEOUT) die("swapchain acquire timed out - aborting to protect the system");
+    if (have) {
+        VkImage si = g_swap_img[idx];
+        VkImageMemoryBarrier2 b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                   .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                                   .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, .image = si,
+                                   .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        VkDependencyInfo di = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b};
+        vkCmdPipelineBarrier2(fcb, &di);
+        VkClearColorValue black = {{0, 0, 0, 1}};
+        VkImageSubresourceRange rr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(fcb, si, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rr);
+        float sx = (float)g_swap_w / bb_w, sy = (float)g_swap_h / bb_h, sc = sx < sy ? sx : sy;
+        int32_t dw = (int32_t)(bb_w * sc), dh = (int32_t)(bb_h * sc), ox = ((int32_t)g_swap_w - dw) / 2, oy = ((int32_t)g_swap_h - dh) / 2;
+        VkImageBlit bl = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}};
+        bl.srcOffsets[1] = (VkOffset3D){(int32_t)bb_w, (int32_t)bb_h, 1};
+        bl.dstOffsets[0] = (VkOffset3D){ox, oy, 0};
+        bl.dstOffsets[1] = (VkOffset3D){ox + dw, oy + dh, 1};
+        vkCmdBlitImage(fcb, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, si, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
+        b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        b.dstAccessMask = 0;
+        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        vkCmdPipelineBarrier2(fcb, &di);
+    }
+    CHECK(vkEndCommandBuffer(fcb));
+    VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence f;
+    CHECK(vkCreateFence(dev, &fi, NULL, &f));
+    VkPipelineStageFlags ws = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo sub = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = have ? 1 : 0, .pWaitSemaphores = &g_acquire_sem,
+                        .pWaitDstStageMask = &ws, .commandBufferCount = 1, .pCommandBuffers = &fcb,
+                        .signalSemaphoreCount = have ? 1 : 0, .pSignalSemaphores = &g_render_sem};
+    CHECK(vkQueueSubmit(queue, 1, &sub, f));
+    if (vkWaitForFences(dev, 1, &f, VK_TRUE, 2000000000ull) != VK_SUCCESS) die("GPU work did not finish - aborting to protect the system");
+    vkDestroyFence(dev, f, NULL);
+    if (have) {
+        VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_render_sem,
+                               .swapchainCount = 1, .pSwapchains = &g_swap, .pImageIndices = &idx};
+        VkResult pr = vkQueuePresentKHR(queue, &pi);
+        if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) create_swapchain();
+    } else {
+        create_swapchain();
+    }
+    vkFreeCommandBuffers(dev, cpool, 1, &fcb);
+    fcb = VK_NULL_HANDLE;
+}
+
 static void end_frame(uint32_t frame)
 {
     if (!fcb) return;
+    if (g_live) {
+        end_pass();
+        ensure_color();
+        to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        /* HTA_VK_SNAP=<n>: also save every n-th live frame to out/live_<frame>.ppm (no desktop capture needed) */
+        buffer_t snap = {0};
+        static int snap_every = -1;
+        if (snap_every < 0) snap_every = getenv("HTA_VK_SNAP") ? atoi(getenv("HTA_VK_SNAP")) : 0;
+        if (snap_every > 0 && frame % snap_every == 0) {
+            snap = make_buffer((VkDeviceSize)bb_w * bb_h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1);
+            VkBufferImageCopy c = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {bb_w, bb_h, 1}};
+            vkCmdCopyImageToBuffer(fcb, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, snap.buf, 1, &c);
+        }
+        present_frame();
+        if (snap.buf) {
+            char path[1024];
+            snprintf(path, sizeof path, "%s/out/live_%06u.ppm", g_root, frame);
+            write_ppm(path, snap.map, bb_w, bb_h);
+            free_buffer(&snap);
+        }
+        static uint32_t nframes;
+        static time_t t0;
+        if (!t0) t0 = time(NULL);
+        if (++nframes % 60 == 0)
+            fprintf(stderr, "live: frame %u, %d draws, %.1f fps avg\n", frame, frame_draws, nframes / (double)(time(NULL) - t0 + 1));
+        return;
+    }
     end_pass();
     ensure_color();
     to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -943,7 +1153,8 @@ static void end_frame(uint32_t frame)
             image_t *im = NULL;
             if (o->kind == 3 && o->is_rt && o->has_img) im = &o->img;
             if (o->kind == 7 && o->own.img && o->own.aspect == VK_IMAGE_ASPECT_COLOR_BIT) im = &o->own;
-            if (!im || im->fmt != VK_FORMAT_B8G8R8A8_UNORM) continue;
+            if (!im || (im->fmt != VK_FORMAT_B8G8R8A8_UNORM && im->fmt != VK_FORMAT_R5G6B5_UNORM_PACK16)) continue;
+            int px16 = im->fmt == VK_FORMAT_R5G6B5_UNORM_PACK16;
             VkCommandBuffer cb = begin_once();
             to_layout(cb, im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             buffer_t b2 = make_buffer((VkDeviceSize)im->w * im->h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1);
@@ -953,6 +1164,14 @@ static void end_frame(uint32_t frame)
             end_once(cb);
             char rp[1024];
             snprintf(rp, sizeof rp, "%s/rt_%06u_%s_%08x_%ux%u.ppm", g_outdir, frame, o->kind == 3 ? "tex" : "surf", o->id, im->w, im->h);
+            if (px16) { /* expand R5G6B5 in place (buffer is 4 bytes/pixel, data uses the first half) */
+                uint16_t *src = b2.map;
+                uint8_t *dst = b2.map;
+                for (int64_t k = (int64_t)im->w * im->h - 1; k >= 0; k--) {
+                    uint16_t v = src[k];
+                    dst[k * 4 + 2] = (v >> 11) << 3; dst[k * 4 + 1] = ((v >> 5) & 63) << 2; dst[k * 4 + 0] = (v & 31) << 3; dst[k * 4 + 3] = 255;
+                }
+            }
             write_ppm(rp, b2.map, im->w, im->h);
             free_buffer(&b2);
         }
@@ -1051,6 +1270,25 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
             for (int k = 0; k < 4; k++) ffc[i][k] = wvp[k * 4 + i]; /* column i of WVP */
         ffc[4][0] = ffp_v == 2; ffc[4][1] = has_color; ffc[4][2] = vp[2]; ffc[4][3] = vp[3];
         ffc[5][0] = vp[0]; ffc[5][1] = vp[1];
+        /* fixed-function lighting (D3DRS_LIGHTING = 137, AMBIENT = 139, material sources 145/147/148) */
+        memset(ffc[6], 0, sizeof(float) * 4 * (256 - 6));
+        int nl = 0;
+        ffc[5][2] = rs[137] ? 1.0f : 0.0f;
+        memcpy(ffc[6], &mat9[0], 16); memcpy(ffc[7], &mat9[4], 16); memcpy(ffc[8], &mat9[12], 16);
+        ffc[9][0] = ((rs[139] >> 16) & 0xFF) / 255.0f; ffc[9][1] = ((rs[139] >> 8) & 0xFF) / 255.0f; ffc[9][2] = (rs[139] & 0xFF) / 255.0f;
+        for (int i = 0; i < 3; i++)
+            for (int k = 0; k < 4; k++) ffc[10 + i][k] = xf_world[k * 4 + i];
+        for (int i = 0; i < 8 && nl < 8; i++) {
+            if (!light_on[i]) continue;
+            memcpy(ffc[13 + 3 * nl], lights9[i].diffuse, 16);
+            memcpy(ffc[14 + 3 * nl], lights9[i].ambient, 16);
+            const float *v3 = lights9[i].type == 3 ? lights9[i].dir : lights9[i].pos;
+            ffc[15 + 3 * nl][0] = v3[0]; ffc[15 + 3 * nl][1] = v3[1]; ffc[15 + 3 * nl][2] = v3[2]; ffc[15 + 3 * nl][3] = (float)lights9[i].type;
+            ffc[38 + nl][0] = lights9[i].range; ffc[38 + nl][1] = lights9[i].att0; ffc[38 + nl][2] = lights9[i].att1; ffc[38 + nl][3] = lights9[i].att2;
+            nl++;
+        }
+        ffc[5][3] = (float)nl;
+        ffc[37][0] = rs[145] == 1; ffc[37][1] = rs[147] == 1; ffc[37][2] = rs[148] == 1;
         vdata = ffc;
     }
     VkDescriptorBufferInfo vbi = {ubo_ring.buf, push_ubo(vdata, sizeof vsc), sizeof vsc};
@@ -1169,17 +1407,26 @@ static void clear(uint32_t flags, uint32_t col, float z)
 }
 
 /* ================= stream replay ================= */
-static void replay(const uint8_t *d, size_t n)
+static double g_op_time[64];
+static uint32_t g_op_count[64];
+static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+static void process_record_(uint32_t op, uint32_t len, const uint8_t *pb);
+static void process_record(uint32_t op, uint32_t len, const uint8_t *pb)
 {
-    const uint32_t *hdr = (const uint32_t *)d;
-    if (n < 8 || hdr[0] != ST_MAGIC || hdr[1] != ST_VERSION) die("not an hta-vk stream");
-    size_t pos = 8;
-    while (pos + 8 <= n) {
-        uint32_t op = *(const uint32_t *)(d + pos), len = *(const uint32_t *)(d + pos + 4);
-        const uint32_t *p = (const uint32_t *)(d + pos + 8);
-        const uint8_t *pb = d + pos + 8;
-        pos += 8 + len;
-        if (pos > n) break;
+    double t = now_s();
+    process_record_(op, len, pb);
+    if (op < 64) { g_op_time[op] += now_s() - t; g_op_count[op]++; }
+}
+static void print_profile(void)
+{
+    if (!getenv("HTA_VK_PROFILE")) return;
+    for (int i = 0; i < 64; i++)
+        if (g_op_count[i]) fprintf(stderr, "op %2d: %7u calls %8.1f ms\n", i, g_op_count[i], g_op_time[i] * 1000);
+}
+static void process_record_(uint32_t op, uint32_t len, const uint8_t *pb)
+{
+    const uint32_t *p = (const uint32_t *)pb;
+    {
         switch (op) {
         case ST_FRAME:
             if (fcb) end_frame(p[0] - 1);
@@ -1218,25 +1465,14 @@ static void replay(const uint8_t *d, size_t n)
                 memcpy(o->decl[o->ndecl++], el, 8);
             }
         } break;
-        case ST_DEF_VB: {
-            obj_t *o = get_obj(p[0], 1, 1);
-            if (fcb) { /* data changes mid-frame: keep buffers of earlier draws alive by leaking into a retire list */
-                static buffer_t retire[65536];
-                static int nret;
-                if (o->buf.buf && nret < 65536) { retire[nret++] = o->buf; o->buf.buf = VK_NULL_HANDLE; }
-            }
-            upload_buffer(o, pb + 16, p[1], VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
-        } break;
+        case ST_DEF_VB: upload_buffer(get_obj(p[0], 1, 1), pb + 16, p[1], VK_BUFFER_USAGE_VERTEX_BUFFER_BIT); break;
         case ST_DEF_IB: {
             obj_t *o = get_obj(p[0], 2, 1);
-            if (fcb) {
-                static buffer_t retire[65536];
-                static int nret;
-                if (o->buf.buf && nret < 65536) { retire[nret++] = o->buf; o->buf.buf = VK_NULL_HANDLE; }
-            }
             upload_buffer(o, pb + 16, p[1], VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
             o->format = p[2];
         } break;
+        case ST_VB_UPDATE: update_buffer(get_obj(p[0], 1, 0), p[1], p[2], pb + 12, len - 12, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT); break;
+        case ST_IB_UPDATE: update_buffer(get_obj(p[0], 2, 0), p[1], p[2], pb + 12, len - 12, VK_BUFFER_USAGE_INDEX_BUFFER_BIT); break;
         case ST_DEF_TEX: def_tex(p); break;
         case ST_DEF_SURFACE: def_surface(p); break;
         case ST_STRETCH: stretch(p); break;
@@ -1252,24 +1488,93 @@ static void replay(const uint8_t *d, size_t n)
             }
             break;
         case ST_SET_DS: cur_ds = p[0]; if (!main_ds) main_ds = p[0]; break;
+        case ST_MATERIAL: if (len >= 68) memcpy(mat9, pb, 68); break;
+        case ST_LIGHT: if (p[0] < 8 && len >= 4 + sizeof lights9[0]) memcpy(&lights9[p[0]], pb + 4, sizeof lights9[0]); break;
+        case ST_LIGHT_ENABLE: if (p[0] < 8) light_on[p[0]] = p[1] != 0; break;
         default: break;
         }
+    }
+}
+
+static void replay(const uint8_t *d, size_t n)
+{
+    const uint32_t *hdr = (const uint32_t *)d;
+    if (n < 8 || hdr[0] != ST_MAGIC || hdr[1] != ST_VERSION) die("not an hta-vk stream");
+    size_t pos = 8;
+    while (pos + 8 <= n) {
+        uint32_t op = *(const uint32_t *)(d + pos), len = *(const uint32_t *)(d + pos + 4);
+        if (pos + 8 + len > n) break;
+        process_record(op, len, d + pos + 8);
+        pos += 8 + len;
     }
     if (fcb) end_frame(0);
 }
 
+/* live: read records from the shared ring written by the game */
+static void live_loop(void)
+{
+    const char *path = "/dev/shm/hta_vk_ring";
+    int fd = open(path, O_RDWR | O_CREAT, 0600);
+    if (fd < 0) die("open %s: %s", path, strerror(errno));
+    if (ftruncate(fd, RING_FILE_SIZE) != 0) die("ftruncate: %s", strerror(errno));
+    uint8_t *mem = mmap(NULL, RING_FILE_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (mem == MAP_FAILED) die("mmap ring failed");
+    ring_header *rh = (ring_header *)mem;
+    const uint8_t *data = mem + RING_DATA_OFFSET;
+    memset(rh, 0, sizeof *rh);
+    rh->magic = RING_MAGIC;
+    rh->version = RING_VERSION;
+    rh->data_size = RING_DATA_SIZE;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    rh->host_ready = 1;
+    fprintf(stderr, "live: waiting for the game (start it with HTA_STREAM=live)\n");
+    int running = 1, attached = 0;
+    while (running) {
+        rh->host_heartbeat++;
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev))
+            if (ev.type == SDL_EVENT_QUIT) running = 0;
+        if (!attached && rh->game_attached == 1) { attached = 1; fprintf(stderr, "live: game attached\n"); }
+        if (rh->game_attached == 2) { fprintf(stderr, "live: game stopped streaming\n"); break; }
+        int budget = 4096; /* records per poll, keeps the window responsive */
+        while (budget-- > 0) {
+            uint64_t w = __atomic_load_n(&rh->wpos, __ATOMIC_ACQUIRE), r = rh->rpos;
+            if (w == r) break;
+            uint32_t off = (uint32_t)(r % RING_DATA_SIZE);
+            if (RING_DATA_SIZE - off < 8 || *(const uint32_t *)(data + off) == RING_WRAP) {
+                __atomic_store_n(&rh->rpos, r + (RING_DATA_SIZE - off), __ATOMIC_RELEASE);
+                continue;
+            }
+            uint32_t op = *(const uint32_t *)(data + off), len = *(const uint32_t *)(data + off + 4);
+            if (op != 0) process_record(op, len, data + off + 8);
+            __atomic_store_n(&rh->rpos, r + 8 + len, __ATOMIC_RELEASE);
+        }
+        if (budget > 0) { struct timespec ts = {0, 200000}; nanosleep(&ts, NULL); }
+    }
+    rh->host_ready = 0;
+    munmap(mem, RING_FILE_SIZE);
+    close(fd);
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
-    if (argc < 3) die("usage: hta_vk stream.bin out_dir [repo_root]");
-    g_outdir = argv[2];
-    if (argc > 3) g_root = argv[3];
-    mkdir(g_outdir, 0755);
-    int fd = open(argv[1], O_RDONLY);
-    if (fd < 0) die("open %s: %s", argv[1], strerror(errno));
-    struct stat st;
-    fstat(fd, &st);
-    const uint8_t *d = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (d == MAP_FAILED) die("mmap failed");
+    if (argc < 3) die("usage: hta_vk stream.bin out_dir [repo_root]\n       hta_vk --live [repo_root]");
+    const uint8_t *d = NULL;
+    struct stat st = {0};
+    if (!strcmp(argv[1], "--live")) {
+        g_live = 1;
+        g_root = argv[2];
+    } else {
+        g_outdir = argv[2];
+        if (argc > 3) g_root = argv[3];
+        mkdir(g_outdir, 0755);
+        int fd = open(argv[1], O_RDONLY);
+        if (fd < 0) die("open %s: %s", argv[1], strerror(errno));
+        fstat(fd, &st);
+        d = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (d == MAP_FAILED) die("mmap failed");
+    }
     rs[168] = 0xF;
     init_vulkan();
     init_pipeline_layout();
@@ -1299,7 +1604,8 @@ int main(int argc, char **argv)
             v[i]->id = 0xFFFF0001u + i;
             v[i]->kind = 4;
             v[i]->mod = mods[0];
-            v[i]->nin = 3;
+            v[i]->nin = 4;
+            v[i]->in_reg[3] = 3; v[i]->in_usage[3] = 3; v[i]->in_index[3] = 0;
             v[i]->in_reg[0] = 0; v[i]->in_usage[0] = i ? 9 : 0; v[i]->in_index[0] = 0;
             v[i]->in_reg[1] = 1; v[i]->in_usage[1] = 10; v[i]->in_index[1] = 0;
             v[i]->in_reg[2] = 2; v[i]->in_usage[2] = 5; v[i]->in_index[2] = 0;
@@ -1311,7 +1617,9 @@ int main(int argc, char **argv)
     g_white = solid_image(0xFFFFFFFF, 0);
     g_black = solid_image(0xFF000000, 0);
     g_white_cube = solid_image(0xFFFFFFFF, 1);
-    replay(d, st.st_size);
+    if (g_live) live_loop();
+    else replay(d, st.st_size);
+    print_profile();
     vkDeviceWaitIdle(dev);
     return 0;
 }
