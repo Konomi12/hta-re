@@ -172,10 +172,67 @@ static void release_keys(void)
         }
 }
 
+/* ---- mouse: HTA_MOUSE="frame:dx:dy:buttons,..." via input proxy hta_mouse ---- */
+typedef int(__cdecl *mouse_fn)(int dx, int dy, int buttons);
+static long g_mouse_frame[64];
+static int g_mouse_dx[64], g_mouse_dy[64], g_mouse_btn[64];
+static int g_nmouse;
+
+static void parse_mouse_env(void)
+{
+    char buf[2048];
+    DWORD n = GetEnvironmentVariableA("HTA_MOUSE", buf, sizeof buf);
+    if (!n || n >= sizeof buf) return;
+    for (char *t = strtok(buf, ","); t && g_nmouse < 64; t = strtok(NULL, ",")) {
+        if (sscanf(t, "%ld:%d:%d:%i", &g_mouse_frame[g_nmouse], &g_mouse_dx[g_nmouse],
+                   &g_mouse_dy[g_nmouse], &g_mouse_btn[g_nmouse]) == 4)
+            g_nmouse++;
+    }
+}
+
+static void do_mouse(int i)
+{
+    static mouse_fn fn;
+    if (!fn) {
+        HMODULE h = GetModuleHandleA("input_di8.dll");
+        if (h) fn = (mouse_fn)GetProcAddress(h, "hta_mouse");
+    }
+    int ok = fn ? fn(g_mouse_dx[i], g_mouse_dy[i], g_mouse_btn[i]) : 0;
+    if (g_log) fprintf(g_log, "# frame %ld: mouse %d %d btn %d -> %s\n", g_frame, g_mouse_dx[i], g_mouse_dy[i],
+                       g_mouse_btn[i], ok ? "ok" : "NO INPUT PROXY");
+}
+
+/* ---- cursor: HTA_CURSOR="frame:x:y,..." posts WM_MOUSEMOVE (windowed mode takes the
+ * cursor position from window messages; buttons come from DirectInput) ---- */
+static long g_cur_frame[64];
+static int g_cur_x[64], g_cur_y[64];
+static int g_ncur;
+
+static void parse_cursor_env(void)
+{
+    char buf[2048];
+    DWORD n = GetEnvironmentVariableA("HTA_CURSOR", buf, sizeof buf);
+    if (!n || n >= sizeof buf) return;
+    for (char *t = strtok(buf, ","); t && g_ncur < 64; t = strtok(NULL, ","))
+        if (sscanf(t, "%ld:%d:%d", &g_cur_frame[g_ncur], &g_cur_x[g_ncur], &g_cur_y[g_ncur]) == 3) g_ncur++;
+}
+
+static void do_cursor(int i)
+{
+    HWND w = NULL;
+    EnumWindows(find_wnd, (LPARAM)&w);
+    if (w) PostMessageA(w, WM_MOUSEMOVE, 0, MAKELPARAM(g_cur_x[i], g_cur_y[i]));
+    if (g_log) fprintf(g_log, "# frame %ld: cursor %d,%d -> %s\n", g_frame, g_cur_x[i], g_cur_y[i], w ? "ok" : "no window");
+}
+
 void __cdecl rnd_log_call(void *self, int idx, uint32_t *args)
 {
     if (idx == M_PRESENT) {
         g_frame++;
+        for (int i = 0; i < g_ncur; i++)
+            if (g_cur_frame[i] == g_frame) do_cursor(i);
+        for (int i = 0; i < g_nmouse; i++)
+            if (g_mouse_frame[i] == g_frame) do_mouse(i);
         for (int i = 0; i < g_ncapture; i++)
             if (g_capture_frames[i] == g_frame) capture(self);
         release_keys();
@@ -237,6 +294,8 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         load_argbytes();
         parse_capture_env();
         parse_keys_env();
+        parse_mouse_env();
+        parse_cursor_env();
         g_last_dump = GetTickCount();
     } else if (reason == DLL_PROCESS_DETACH) {
         dump_counts();

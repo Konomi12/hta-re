@@ -1,11 +1,11 @@
 #!/bin/bash
 # Run the work copy of the game under Proton for N seconds with proxy env vars.
-# usage: run_game.sh <seconds> [HTA_CAPTURE] [HTA_KEYS]
+# usage: run_game.sh <seconds> [HTA_CAPTURE] [HTA_KEYS] [HTA_MOUSE] [HTA_CURSOR]
 cd /home/konomi/hta-re/game || exit 1
 rm -f shot_*.bmp shot_*.png
 export WINEPREFIX=/home/konomi/hta-re/prefix GAMEID=umu-285500
 export PROTONPATH=$HOME/.local/share/Steam/compatibilitytools.d/GE-Proton11-6-LinUwUx-Rework
-export HTA_CAPTURE="$2" HTA_KEYS="$3"
+export HTA_CAPTURE="$2" HTA_KEYS="$3" HTA_MOUSE="$4" HTA_CURSOR="$5"
 (timeout $(( $1 + 30 )) umu-run ./hta.exe > /home/konomi/hta-re/run_proton.log 2>&1 &)
 sleep "$1"
 pkill -x hta.exe

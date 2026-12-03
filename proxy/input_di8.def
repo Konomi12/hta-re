@@ -2,3 +2,4 @@ LIBRARY input_di8
 EXPORTS
     createIInput
     hta_inject_key
+    hta_mouse

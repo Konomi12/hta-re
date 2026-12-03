@@ -36,6 +36,27 @@ __declspec(dllexport) int __cdecl hta_inject_key(int dik, int pressed)
     return 1;
 }
 
+/* Mouse: the DI thread accumulates x/y/wheel into +0x11c/+0x120/+0x124 and stores
+ * the button bitmask at +0x134, all under the mutex at +0x17c; IInput::Update turns
+ * the accumulators into per-frame deltas (GetParam 0..2), GetParam(3) = buttons. */
+#define OFF_ACC_X 0x11c
+#define OFF_ACC_Y 0x120
+#define OFF_BUTTONS 0x134
+#define OFF_MOUSE_MUTEX 0x17c
+
+__declspec(dllexport) int __cdecl hta_mouse(int dx, int dy, int buttons)
+{
+    if (!g_input) return 0;
+    char *p = (char *)g_input;
+    HANDLE m = *(HANDLE *)(p + OFF_MOUSE_MUTEX);
+    WaitForSingleObject(m, INFINITE);
+    *(int *)(p + OFF_ACC_X) += dx;
+    *(int *)(p + OFF_ACC_Y) += dy;
+    *(int *)(p + OFF_BUTTONS) = buttons;
+    ReleaseMutex(m);
+    return 1;
+}
+
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
 {
     (void)inst; (void)reason; (void)reserved;
