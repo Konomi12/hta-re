@@ -28,6 +28,65 @@ static FILE *g_out;
 static ring_header *g_ring; /* live mode */
 static uint8_t *g_ring_data;
 static int g_live;
+static ring_input *g_in;
+static int g_no_d3d_draw; /* live: the Vulkan window is the only output */
+#define SKIP_D3D (g_no_d3d_draw && g_live && g_active)
+
+/* ---- input from the Vulkan window ---- */
+typedef int(__cdecl *inj_key_fn)(int, int);
+typedef int(__cdecl *inj_mouse_fn)(int, int, int);
+typedef int(__cdecl *inj_wheel_fn)(int);
+static inj_key_fn p_key;
+static inj_mouse_fn p_mouse;
+static inj_wheel_fn p_wheel;
+static int g_buttons;
+static HWND g_wnd;
+static BOOL CALLBACK find_game_wnd(HWND w, LPARAM out)
+{
+    DWORD pid;
+    GetWindowThreadProcessId(w, &pid);
+    if (pid == GetCurrentProcessId() && IsWindowVisible(w)) { *(HWND *)out = w; return FALSE; }
+    return TRUE;
+}
+static void pump_input(void)
+{
+    if (!g_in) return;
+    if (!p_key) {
+        HMODULE h = GetModuleHandleA("input_di8.dll");
+        if (h) {
+            p_key = (inj_key_fn)GetProcAddress(h, "hta_inject_key");
+            p_mouse = (inj_mouse_fn)GetProcAddress(h, "hta_mouse");
+            p_wheel = (inj_wheel_fn)GetProcAddress(h, "hta_mouse_wheel");
+        }
+    }
+    if (!g_wnd) EnumWindows(find_game_wnd, (LPARAM)&g_wnd);
+    uint32_t head = g_in->head;
+    MemoryBarrier();
+    while (g_in->tail != head) {
+        uint32_t i = g_in->tail % RING_INPUT_EVENTS;
+        uint32_t t = g_in->ev[i].type, a = g_in->ev[i].a, b = g_in->ev[i].b;
+        switch (t) {
+        case IN_KEY: if (p_key) p_key((int)a, (int)b); break;
+        case IN_CURSOR:
+            if (g_wnd) PostMessageA(g_wnd, WM_MOUSEMOVE, (g_buttons & 1 ? MK_LBUTTON : 0) | (g_buttons & 2 ? MK_RBUTTON : 0), MAKELPARAM(a, b));
+            break;
+        case IN_REL: if (p_mouse) p_mouse((int)a, (int)b, g_buttons); break;
+        case IN_BUTTONS: g_buttons = (int)a; if (p_mouse) p_mouse(0, 0, g_buttons); break;
+        case IN_WHEEL: if (p_wheel) p_wheel((int)a); break;
+        }
+        MemoryBarrier();
+        g_in->tail++;
+    }
+}
+
+/* hide the (now empty) D3D9 window: off-screen, never activated */
+static void hide_game_window(void)
+{
+    static int done;
+    if (done || !g_wnd) return;
+    done = 1;
+    SetWindowPos(g_wnd, HWND_BOTTOM, -20000, -20000, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+}
 static int g_first = -1, g_count, g_frame, g_active, g_done;
 static CRITICAL_SECTION g_scs;
 static IDirect3DDevice9 *g_dev;
@@ -629,6 +688,10 @@ static HRESULT WINAPI w_Present(IDirect3DDevice9 *d, const RECT *a, const RECT *
     LOCK();
     if (ACTIVE) { if (!g_live) save_reference(d, g_frame); REC(ST_PRESENT, (uint32_t)g_frame); }
     if (g_live && g_active) {
+        pump_input();
+        if (g_no_d3d_draw) hide_game_window();
+    }
+    if (g_live && g_active) {
         /* like D3D's frame latency limit: never run more than 2 frames ahead of the Vulkan window */
         DWORD start = GetTickCount();
         uint32_t hb = g_ring->host_heartbeat;
@@ -704,6 +767,7 @@ static HRESULT WINAPI w_SetViewport(IDirect3DDevice9 *d, const D3DVIEWPORT9 *vp)
 static HRESULT WINAPI w_Clear(IDirect3DDevice9 *d, DWORD n, const D3DRECT *r, DWORD f, D3DCOLOR c, float z, DWORD s)
 {
     LOCK(); if (ACTIVE) REC(ST_CLEAR, f, c, *(uint32_t *)&z, s); UNLOCK();
+    if (SKIP_D3D) return D3D_OK;
     return ORIG(43, HRESULT(WINAPI *)(IDirect3DDevice9 *, DWORD, const D3DRECT *, DWORD, D3DCOLOR, float, DWORD))(d, n, r, f, c, z, s);
 }
 static HRESULT WINAPI w_SetVSConstF(IDirect3DDevice9 *d, UINT start, const float *v, UINT n)
@@ -770,6 +834,7 @@ static HRESULT WINAPI w_DrawPrimitive(IDirect3DDevice9 *d, D3DPRIMITIVETYPE t, U
     LOCK();
     if (ACTIVE) { flush_bindings(); REC(ST_DRAW, t, start, n); }
     UNLOCK();
+    if (SKIP_D3D) return D3D_OK;
     return ORIG(81, HRESULT(WINAPI *)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, UINT, UINT))(d, t, start, n);
 }
 static HRESULT WINAPI w_DrawIndexedPrimitive(IDirect3DDevice9 *d, D3DPRIMITIVETYPE t, INT base, UINT minv, UINT nv, UINT si, UINT n)
@@ -777,6 +842,7 @@ static HRESULT WINAPI w_DrawIndexedPrimitive(IDirect3DDevice9 *d, D3DPRIMITIVETY
     LOCK();
     if (ACTIVE) { flush_bindings(); REC(ST_DRAW_INDEXED, t, (uint32_t)base, minv, nv, si, n); }
     UNLOCK();
+    if (SKIP_D3D) return D3D_OK;
     return ORIG(82, HRESULT(WINAPI *)(IDirect3DDevice9 *, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT))(d, t, base, minv, nv, si, n);
 }
 static HRESULT WINAPI w_SetRenderTarget(IDirect3DDevice9 *d, DWORD i, IDirect3DSurface9 *s)
@@ -816,6 +882,7 @@ static HRESULT WINAPI w_StretchRect(IDirect3DDevice9 *d, IDirect3DSurface9 *src,
             dr ? dr->bottom : 0, f);
     }
     UNLOCK();
+    if (SKIP_D3D) return D3D_OK;
     return ORIG(34, HRESULT(WINAPI *)(IDirect3DDevice9 *, IDirect3DSurface9 *, const RECT *, IDirect3DSurface9 *, const RECT *, D3DTEXTUREFILTERTYPE))(d, src, sr, dst, dr, f);
 }
 
@@ -835,6 +902,9 @@ void stream_install(void **vtbl, IDirect3DDevice9 *dev)
         g_ring = m ? MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, RING_FILE_SIZE) : NULL;
         if (!g_ring || g_ring->magic != RING_MAGIC || g_ring->version != RING_VERSION) { g_ring = NULL; return; }
         g_ring_data = (uint8_t *)g_ring + RING_DATA_OFFSET;
+        g_in = (ring_input *)((uint8_t *)g_ring + RING_INPUT_OFFSET);
+        char d3d[8];
+        g_no_d3d_draw = !(GetEnvironmentVariableA("HTA_D3D9_DRAW", d3d, sizeof d3d) && d3d[0] == '1');
     } else {
         if (sscanf(v, "%d:%d", &g_first, &g_count) != 2 || g_count <= 0) return;
         g_out = fopen("hta_stream.bin", "wb");

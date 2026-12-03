@@ -57,6 +57,18 @@ __declspec(dllexport) int __cdecl hta_mouse(int dx, int dy, int buttons)
     return 1;
 }
 
+#define OFF_ACC_WHEEL 0x124
+__declspec(dllexport) int __cdecl hta_mouse_wheel(int delta)
+{
+    if (!g_input) return 0;
+    char *p = (char *)g_input;
+    HANDLE m = *(HANDLE *)(p + OFF_MOUSE_MUTEX);
+    WaitForSingleObject(m, INFINITE);
+    *(int *)(p + OFF_ACC_WHEEL) += delta;
+    ReleaseMutex(m);
+    return 1;
+}
+
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
 {
     (void)inst; (void)reason; (void)reserved;

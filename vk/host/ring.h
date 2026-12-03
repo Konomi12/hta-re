@@ -7,7 +7,7 @@
 #include <stdint.h>
 
 #define RING_MAGIC 0x474e4952u /* 'RING' */
-#define RING_VERSION 2
+#define RING_VERSION 3
 #define RING_DATA_OFFSET 4096u
 #define RING_DATA_SIZE (256u << 20)
 #define RING_FILE_SIZE (RING_DATA_OFFSET + RING_DATA_SIZE)
@@ -23,3 +23,21 @@ typedef struct {
     volatile uint32_t host_heartbeat;/* host increments while alive */
     volatile uint32_t host_frame;    /* host: last frame number shown in the window */
 } ring_header;
+
+/* Input from the Vulkan window to the game: single-producer (host) / single-consumer (game) queue
+ * placed inside the header page at RING_INPUT_OFFSET. */
+#define RING_INPUT_OFFSET 1024u
+#define RING_INPUT_EVENTS 128u
+enum {
+    IN_KEY = 1,     /* a = DirectInput scancode (DIK_*), b = pressed */
+    IN_CURSOR = 2,  /* a = x, b = y in game back-buffer pixels */
+    IN_REL = 3,     /* a = dx, b = dy (int32), relative mouse for the camera */
+    IN_BUTTONS = 4, /* a = bitmask: 1 left, 2 right, 4 middle */
+    IN_WHEEL = 5,   /* a = delta (int32, 120 per notch) */
+};
+typedef struct {
+    volatile uint32_t head; /* written by the host */
+    volatile uint32_t tail; /* written by the game */
+    uint32_t pad[2];
+    struct { uint32_t type, a, b, c; } ev[RING_INPUT_EVENTS];
+} ring_input;

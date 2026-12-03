@@ -3,3 +3,4 @@ EXPORTS
     createIInput
     hta_inject_key
     hta_mouse
+    hta_mouse_wheel

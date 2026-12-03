@@ -30,6 +30,7 @@
 static int g_live;
 static SDL_Window *g_window;
 static ring_header *g_ring_hdr;
+static void in_push(uint32_t type, uint32_t a, uint32_t b);
 static VkSurfaceKHR g_surface;
 
 #define CHECK(x)                                                                              \
@@ -202,7 +203,7 @@ static void init_vulkan(void)
     const char *const *iext = NULL;
     if (g_live) {
         if (!SDL_Init(SDL_INIT_VIDEO)) die("SDL_Init: %s", SDL_GetError());
-        g_window = SDL_CreateWindow("hta-vk (Vulkan)", 1280, 720, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+        g_window = SDL_CreateWindow("Hard Truck Apocalypse (Vulkan) - F10: mysz do kamery", 1600, 900, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
         if (!g_window) die("SDL_CreateWindow: %s", SDL_GetError());
         iext = SDL_Vulkan_GetInstanceExtensions(&next);
     }
@@ -1133,6 +1134,20 @@ static void end_frame(uint32_t frame)
         }
         present_frame();
         if (g_ring_hdr) __atomic_store_n(&g_ring_hdr->host_frame, frame, __ATOMIC_RELEASE);
+        /* test hook: HTA_VK_INPUT_SCRIPT="frame:type:a:b,..." injects input like the window would */
+        static char *script;
+        static int script_init;
+        if (!script_init) { script_init = 1; if (getenv("HTA_VK_INPUT_SCRIPT")) script = strdup(getenv("HTA_VK_INPUT_SCRIPT")); }
+        if (script) {
+            char *q = script;
+            while (*q) {
+                unsigned f, t, a, b;
+                if (sscanf(q, "%u:%u:%u:%u", &f, &t, &a, &b) == 4 && f == frame) in_push(t, a, b);
+                char *c = strchr(q, ',');
+                if (!c) break;
+                q = c + 1;
+            }
+        }
         if (snap.buf) {
             char path[1024];
             snprintf(path, sizeof path, "%s/out/live_%06u.ppm", g_root, frame);
@@ -1518,6 +1533,128 @@ static void replay(const uint8_t *d, size_t n)
     if (fcb) end_frame(0);
 }
 
+/* ---------- input: SDL window -> game ---------- */
+static ring_input *g_in;
+static uint8_t g_keydown[512];
+static int g_rel_mouse;
+
+static void in_push(uint32_t type, uint32_t a, uint32_t b)
+{
+    if (!g_in) return;
+    uint32_t h = g_in->head;
+    if (h - __atomic_load_n(&g_in->tail, __ATOMIC_ACQUIRE) >= RING_INPUT_EVENTS) return; /* game not consuming */
+    uint32_t i = h % RING_INPUT_EVENTS;
+    g_in->ev[i].type = type; g_in->ev[i].a = a; g_in->ev[i].b = b; g_in->ev[i].c = 0;
+    __atomic_store_n(&g_in->head, h + 1, __ATOMIC_RELEASE);
+}
+
+/* SDL (USB HID) scancode -> DirectInput (PC set 1) scancode */
+static int sdl_to_dik(SDL_Scancode sc)
+{
+    static const char *rows[3] = {"qwertyuiop", "asdfghjkl", "zxcvbnm"};
+    static const int base[3] = {0x10, 0x1E, 0x2C};
+    if (sc >= SDL_SCANCODE_A && sc <= SDL_SCANCODE_Z) {
+        char c = 'a' + (sc - SDL_SCANCODE_A);
+        for (int r = 0; r < 3; r++) {
+            const char *f = strchr(rows[r], c);
+            if (f) return base[r] + (int)(f - rows[r]);
+        }
+    }
+    if (sc >= SDL_SCANCODE_1 && sc <= SDL_SCANCODE_9) return 0x02 + (sc - SDL_SCANCODE_1);
+    if (sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F10) return 0x3B + (sc - SDL_SCANCODE_F1);
+    switch (sc) {
+    case SDL_SCANCODE_0: return 0x0B; case SDL_SCANCODE_ESCAPE: return 0x01; case SDL_SCANCODE_MINUS: return 0x0C;
+    case SDL_SCANCODE_EQUALS: return 0x0D; case SDL_SCANCODE_BACKSPACE: return 0x0E; case SDL_SCANCODE_TAB: return 0x0F;
+    case SDL_SCANCODE_LEFTBRACKET: return 0x1A; case SDL_SCANCODE_RIGHTBRACKET: return 0x1B; case SDL_SCANCODE_RETURN: return 0x1C;
+    case SDL_SCANCODE_LCTRL: return 0x1D; case SDL_SCANCODE_SEMICOLON: return 0x27; case SDL_SCANCODE_APOSTROPHE: return 0x28;
+    case SDL_SCANCODE_GRAVE: return 0x29; case SDL_SCANCODE_LSHIFT: return 0x2A; case SDL_SCANCODE_BACKSLASH: return 0x2B;
+    case SDL_SCANCODE_COMMA: return 0x33; case SDL_SCANCODE_PERIOD: return 0x34; case SDL_SCANCODE_SLASH: return 0x35;
+    case SDL_SCANCODE_RSHIFT: return 0x36; case SDL_SCANCODE_KP_MULTIPLY: return 0x37; case SDL_SCANCODE_LALT: return 0x38;
+    case SDL_SCANCODE_SPACE: return 0x39; case SDL_SCANCODE_CAPSLOCK: return 0x3A; case SDL_SCANCODE_NUMLOCKCLEAR: return 0x45;
+    case SDL_SCANCODE_SCROLLLOCK: return 0x46; case SDL_SCANCODE_KP_7: return 0x47; case SDL_SCANCODE_KP_8: return 0x48;
+    case SDL_SCANCODE_KP_9: return 0x49; case SDL_SCANCODE_KP_MINUS: return 0x4A; case SDL_SCANCODE_KP_4: return 0x4B;
+    case SDL_SCANCODE_KP_5: return 0x4C; case SDL_SCANCODE_KP_6: return 0x4D; case SDL_SCANCODE_KP_PLUS: return 0x4E;
+    case SDL_SCANCODE_KP_1: return 0x4F; case SDL_SCANCODE_KP_2: return 0x50; case SDL_SCANCODE_KP_3: return 0x51;
+    case SDL_SCANCODE_KP_0: return 0x52; case SDL_SCANCODE_KP_PERIOD: return 0x53; case SDL_SCANCODE_F11: return 0x57;
+    case SDL_SCANCODE_F12: return 0x58; case SDL_SCANCODE_KP_ENTER: return 0x9C; case SDL_SCANCODE_RCTRL: return 0x9D;
+    case SDL_SCANCODE_KP_DIVIDE: return 0xB5; case SDL_SCANCODE_RALT: return 0xB8; case SDL_SCANCODE_PAUSE: return 0xC5;
+    case SDL_SCANCODE_HOME: return 0xC7; case SDL_SCANCODE_UP: return 0xC8; case SDL_SCANCODE_PAGEUP: return 0xC9;
+    case SDL_SCANCODE_LEFT: return 0xCB; case SDL_SCANCODE_RIGHT: return 0xCD; case SDL_SCANCODE_END: return 0xCF;
+    case SDL_SCANCODE_DOWN: return 0xD0; case SDL_SCANCODE_PAGEDOWN: return 0xD1; case SDL_SCANCODE_INSERT: return 0xD2;
+    case SDL_SCANCODE_DELETE: return 0xD3; case SDL_SCANCODE_LGUI: return 0xDB; case SDL_SCANCODE_RGUI: return 0xDC;
+    default: return 0;
+    }
+}
+
+static void release_all_keys(void)
+{
+    for (int k = 0; k < 512; k++)
+        if (g_keydown[k]) { in_push(IN_KEY, (uint32_t)k, 0); g_keydown[k] = 0; }
+    in_push(IN_BUTTONS, 0, 0);
+}
+
+/* window coordinates -> game back-buffer pixels (same letterboxing as present_frame) */
+static void window_to_game(float x, float y, uint32_t *gx, uint32_t *gy)
+{
+    int ww, wh;
+    SDL_GetWindowSize(g_window, &ww, &wh);
+    if (ww <= 0 || wh <= 0 || !bb_w || !bb_h) { *gx = *gy = 0; return; }
+    float sx = (float)ww / bb_w, sy = (float)wh / bb_h, sc = sx < sy ? sx : sy;
+    float ox = (ww - bb_w * sc) / 2, oy = (wh - bb_h * sc) / 2;
+    float fx = (x - ox) / sc, fy = (y - oy) / sc;
+    if (fx < 0) fx = 0;
+    if (fy < 0) fy = 0;
+    if (fx > bb_w - 1) fx = (float)bb_w - 1;
+    if (fy > bb_h - 1) fy = (float)bb_h - 1;
+    *gx = (uint32_t)fx;
+    *gy = (uint32_t)fy;
+}
+
+static int handle_event(const SDL_Event *ev)
+{
+    static uint32_t buttons;
+    switch (ev->type) {
+    case SDL_EVENT_QUIT: return 0;
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP: {
+        int down = ev->type == SDL_EVENT_KEY_DOWN;
+        if (down && ev->key.scancode == SDL_SCANCODE_F10 && !ev->key.repeat) {
+            /* F10: capture the mouse for the camera / release it for menus */
+            g_rel_mouse = !g_rel_mouse;
+            SDL_SetWindowRelativeMouseMode(g_window, g_rel_mouse);
+            fprintf(stderr, "live: mouse %s\n", g_rel_mouse ? "captured (F10 releases)" : "released");
+            return 1;
+        }
+        if (ev->key.repeat) return 1;
+        int dik = sdl_to_dik(ev->key.scancode);
+        if (dik && (g_keydown[dik] != down)) { g_keydown[dik] = (uint8_t)down; in_push(IN_KEY, (uint32_t)dik, (uint32_t)down); }
+        return 1;
+    }
+    case SDL_EVENT_MOUSE_MOTION: {
+        if (!g_rel_mouse) {
+            uint32_t gx, gy;
+            window_to_game(ev->motion.x, ev->motion.y, &gx, &gy);
+            in_push(IN_CURSOR, gx, gy);
+        }
+        int dx = (int)ev->motion.xrel, dy = (int)ev->motion.yrel;
+        if (dx || dy) in_push(IN_REL, (uint32_t)dx, (uint32_t)dy);
+        return 1;
+    }
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP: {
+        uint32_t bit = ev->button.button == SDL_BUTTON_LEFT ? 1 : ev->button.button == SDL_BUTTON_RIGHT ? 2 : ev->button.button == SDL_BUTTON_MIDDLE ? 4 : 0;
+        if (!bit) return 1;
+        if (!g_rel_mouse) { uint32_t gx, gy; window_to_game(ev->button.x, ev->button.y, &gx, &gy); in_push(IN_CURSOR, gx, gy); }
+        buttons = ev->type == SDL_EVENT_MOUSE_BUTTON_DOWN ? (buttons | bit) : (buttons & ~bit);
+        in_push(IN_BUTTONS, buttons, 0);
+        return 1;
+    }
+    case SDL_EVENT_MOUSE_WHEEL: in_push(IN_WHEEL, (uint32_t)(int)(ev->wheel.y * 120), 0); return 1;
+    case SDL_EVENT_WINDOW_FOCUS_LOST: buttons = 0; release_all_keys(); return 1;
+    }
+    return 1;
+}
+
 /* live: read records from the shared ring written by the game */
 static void live_loop(void)
 {
@@ -1529,6 +1666,8 @@ static void live_loop(void)
     if (mem == MAP_FAILED) die("mmap ring failed");
     ring_header *rh = (ring_header *)mem;
     g_ring_hdr = rh;
+    g_in = (ring_input *)(mem + RING_INPUT_OFFSET);
+    memset(g_in, 0, sizeof *g_in);
     const uint8_t *data = mem + RING_DATA_OFFSET;
     memset(rh, 0, sizeof *rh);
     rh->magic = RING_MAGIC;
@@ -1542,7 +1681,7 @@ static void live_loop(void)
         rh->host_heartbeat++;
         SDL_Event ev;
         while (SDL_PollEvent(&ev))
-            if (ev.type == SDL_EVENT_QUIT) running = 0;
+            if (!handle_event(&ev)) running = 0;
         if (!attached && rh->game_attached == 1) { attached = 1; fprintf(stderr, "live: game attached\n"); }
         if (rh->game_attached == 2) { fprintf(stderr, "live: game stopped streaming\n"); break; }
         int budget = 4096; /* records per poll, keeps the window responsive */

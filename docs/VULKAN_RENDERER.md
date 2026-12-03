@@ -109,6 +109,20 @@ pierścień 256 MB pozwalał grze uciec o sekundy do przodu. Gra działa bez fok
 Bufory dynamiczne idą jako zapisy przy `Unlock` (bez odczytu z GPU); haki zasobów nigdy nie
 czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` → `out/live_*.ppm`.
 
+### Tylko okno Vulkana + sterowanie (3.12.2026)
+
+- W trybie na żywo gra **nie rysuje już w D3D9**: draw calle, `Clear` i `StretchRect` są
+  nagrywane, ale nie trafiają do urządzenia; okno D3D9 jest przesuwane poza ekran.
+  `HTA_D3D9_DRAW=1` przywraca podwójne rysowanie (do porównań).
+- Wejście z okna Vulkana idzie do gry kolejką w nagłówku pierścienia (`ring_input`):
+  klawisze → kody DirectInput (wstrzykiwane do kolejki `input_di8`), kursor → `WM_MOUSEMOVE`
+  w pikselach gry (z uwzględnieniem czarnych pasów), przyciski/ruch/kółko → akumulatory myszy
+  DirectInput. **F10** przechwytuje mysz do kamery / zwalnia ją do menu.
+- Test bez człowieka: `HTA_VK_INPUT_SCRIPT="klatka:typ:a:b,..."` — tą drogą automat przeszedł
+  z menu do misji r1m1.
+- Kursor gry to sprzętowy kursor D3D9 (`SetCursorProperties`) — na razie w oknie Vulkana
+  widać kursor systemowy.
+
 Diagnostyka hosta: `HTA_VK_FLAT=1` (geometria jednolitym kolorem), `HTA_VK_NOCULL=1`.
 
 ## Narzędzia
