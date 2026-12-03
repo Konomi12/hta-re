@@ -1,0 +1,247 @@
+# Ray tracing w hta-vk — plan wdrożenia
+
+Plan dla osoby/modelu, który będzie implementował RT etapami. Każdy etap ma: cel, pliki,
+konkretne kroki, kryterium „gotowe” (liczba albo test) i rzeczy, których **nie wolno** ruszać.
+Etapy robimy po kolei; po każdym przegląd + test na RTX przez prowadzącego, dopiero potem następny.
+
+Przeczytaj najpierw: `docs/VULKAN_RENDERER.md` (architektura, wektory ruchu, DLSS, uploady),
+`vk/host/hta_vk.c` (cały host), `tools/dxso2glsl.py` (tłumacz shaderów).
+
+---
+
+## 0. Zasady bezpieczeństwa (obowiązkowe przy każdym etapie)
+
+Na tym komputerze błąd w renderowaniu na GPU już raz zawiesił cały system (Xid 109). Dlatego:
+
+1. **Każda zmiana najpierw na lavapipe z walidacją.** lavapipe obsługuje
+   `VK_KHR_acceleration_structure` i `VK_KHR_ray_query` (sprawdzone). Przykład:
+   ```bash
+   VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json HTA_VK_DEVICE=cpu HTA_VK_VALIDATE=1 \
+     HTA_VK_RT=1 vk/host/hta_vk game/hta_stream.bin out/rt_test . > out/rt_test.log 2>&1
+   grep -c "Validation Error" out/rt_test.log   # musi być 0
+   ```
+2. **RTX dopiero po czystej walidacji** i najpierw na replayu (nie na żywej grze):
+   `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json HTA_VK_DEVICE=discrete ...`.
+   Po teście: `journalctl -k -b | grep -c Xid` nie może wzrosnąć.
+3. Pętle w shaderach (`rayQueryProceedEXT`, pętle po próbkach) zawsze z limitem iteracji.
+   Nigdy nie traceuj po TLAS, który w tej klatce nie został poprawnie zbudowany (flaga `g_rt_ready`).
+4. Wszystkie bufory per klatka mają twarde limity (wierzchołki, indeksy, geometrie). Rysowanie, które
+   się nie mieści, jest pomijane w RT (licznik w logu), nigdy nie pisze poza bufor.
+5. **Nie zabijaj gry użytkownika**: przed testami na żywo `pgrep -x hta.exe` musi być pusty.
+   Testy na żywo zmieniają `game/hta_vk.cfg` i `game/data/config.cfg` — zrób kopię i przywróć.
+6. `tools/vk_regress.sh` musi dawać **PASS** po każdym etapie (RT domyślnie wyłączony →
+   obraz identyczny jak dziś, ~0,89/255).
+
+## 1. Fakty o grze i hoście, na których opiera się plan
+
+- **Geometria jest transformowana w vertex shaderach D3D9** (stałe `c0..c3` = WVP itp.), a nie na
+  CPU. Na hoście nie mamy pozycji w przestrzeni świata — mamy tylko to, co policzy vertex shader.
+- Każdy przetłumaczony vertex shader (`dxso2glsl.py`) liczy `out_pos` (clip space D3D, **przed**
+  przesunięciem o pół piksela i jitterem DLSS) w funkcji `vs_body()`; `main()` może wywołać ją
+  dwa razy (wektory ruchu: najpierw ze stałymi poprzedniej klatki, potem bieżącymi).
+  Fixed-function: `ffp.vert`, pozycja w `gl_Position` przed `gl_Position.xy += vk.hp.xy * ...`.
+- **Projekcja** kamery (SetTransform PROJ, gdy celem jest back buffer; `g_cam_proj`) jest
+  perspektywiczna z nieskończonym far: wiersz-wektor D3D, `P[2][3] = 1` → `clip.w = z_view`,
+  `P[3][2] = -1` (near = 1). Z clip space da się więc odzyskać przestrzeń widoku samą macierzą P:
+  `z = w`, `x = (clip.x - P20*w) / P00`, `y = (clip.y - P21*w) / P11` (P20/P21 ≈ 0, sprawdzić).
+- **Słońce**: gra ustawia światło 0 jako kierunkowe (D3DLIGHT9 type 3) — `lights9[0].dir`
+  w przestrzeni świata, np. (-0.5, -0.707, -0.5). Do przestrzeni widoku potrzebna jest macierz
+  View (`g_cam_view`). Uwaga: rekonstrukcja ruchu kamery z `g_cam_view/g_cam_proj` była
+  niedokładna (do ~2 px) — **View trzeba zweryfikować w etapie 1** (patrz niżej).
+- Prymitywy w scenie: listy trójkątów (typ 4), **paski** (5, bardzo dużo) i wachlarze (6).
+  BLAS przyjmuje tylko listy trójkątów → paski/wachlarze konwertujemy na listy.
+- Indeksy: host trzyma kopię RAM każdego bufora (`obj_t.cpu`, `cpu_cap`), więc indeksy da się
+  czytać na CPU bez dotykania pamięci GPU. `ST_DRAW_INDEXED`: primtype, base vertex (i32),
+  min index, num vertices, start index, prim count (`process_record_`, wywołanie `draw()`).
+- **Koniec sceny 3D** (przed HUD i post-processingiem gry) wykrywamy dziś tylko w trybie
+  wektorów ruchu: pierwsze rysowanie `rhw` (`ffp_v == 2`) na back buffer po rysowaniach
+  z testem głębi (`g_scene_depth_draws`) → `dlss_point()`. Fallback w `end_frame()`.
+- Głębia sceny: `depth_target(main_ds)`, format `D32_SFLOAT_S8_UINT`, ma już `SAMPLED`;
+  widok samej głębi tworzy `dlss_point()` (`g_depth_view`).
+- Push constants grafiki: fragment 0..80, vertex 80..96 (`vec4 hp`: xy = pół piksela + jitter,
+  zw = skala wektorów ruchu). Layout `playout` jest wspólny dla wszystkich pipeline'ów.
+- Cache shaderów: `out/shadercache/<vs|ps>_<hash>_m1.spv` — **zmiana generatora wymaga zmiany
+  sufiksu** (`_m1` → `_r1` w `def_shader()`), inaczej zostaną stare SPIR-V.
+- Testowe nagrania: `game/hta_stream.bin` (regresja, 2560×1418, klatki 16000–16002, jazda),
+  `out/pan_stream/` (1280×720, 150 klatek, przelot kamery), `out/drive_stream/` (1280×720,
+  120 klatek). `HTA_VK_REPEAT=n` powtarza ostatnią klatkę n razy.
+
+## 2. Architektura RT (decyzje — nie zmieniać bez uzgodnienia)
+
+- **Ray query w przebiegach compute**, bez pipeline'u ray tracingu (`VK_KHR_ray_query`,
+  `VK_KHR_acceleration_structure`, `bufferDeviceAddress`, `descriptorIndexing` tylko jeśli
+  potrzebne). Prościej, działa na lavapipe, wystarcza na cienie/AO/odbicia.
+- **Przestrzeń: widok bieżącej klatki** (camera space, bez jittera). Każde rysowanie sceny zapisuje
+  swoje pozycje clip-space do bufora; compute zamienia je na przestrzeń widoku (tylko P).
+  Dzięki temu nie potrzebujemy macierzy świata ani View dla geometrii.
+- **Co klatkę budujemy od nowa jeden BLAS** (wiele geometrii: jedna na rysowanie,
+  `PREFER_FAST_BUILD`) i TLAS z jedną instancją (macierz jednostkowa). Gra ma ~2000 rysowań
+  i małą liczbę trójkątów — to jest tanie na RTX. Cache'owanie statycznych BLAS to późniejsza
+  optymalizacja (etap 7), nie robić wcześniej.
+- **Które rysowania trafiają do RT**: cel = back buffer, przed końcem sceny (`!g_post`),
+  test głębi włączony (`rs[7]`) i zapis głębi (`rs[14]`), nie `rhw`, typ 4/5/6, bez blendingu
+  albo z blendingiem i zapisem głębi. Alpha-test (`rs[15]`, liście, płoty) — w etapie 6;
+  do tego czasu pomijane (flaga w logu: ile pominięto).
+- **Gdzie działa RT**: nowy punkt „scena gotowa” (`scene_end()`), wspólny dla DLSS i RT.
+  Kolejność: koniec sceny → build BLAS/TLAS → przebiegi RT na `color` (rozdzielczość renderowania)
+  → DLSS (jeśli włączony) → post-processing i HUD gry. RT ma działać także bez DLSS.
+- Wyniki RT modyfikują `color` w miejscu (compute z `storage image` na kopii albo osobny
+  obraz + kompozycja) — nigdy nie piszą do back buffera w trakcie dynamic rendering
+  (najpierw `end_pass()`).
+- Ustawienia w menu F1 i `hta_vk.cfg`: `rt` (0 wył., 1 cienie, 2 cienie + AO), `rt_shadow`
+  (siła 0..10). Gdy urządzenie nie wspiera ray query — opcja niedostępna (jak DLSS).
+- RT nie zależy od NVIDIA SDK → wchodzi do publicznego wydania (GPL).
+
+## 3. Etapy
+
+### Etap 1 — fundamenty i weryfikacja macierzy (bez widocznej zmiany obrazu)
+
+Cel: włączyć rozszerzenia, ustalić `scene_end()`, sprawdzić P i View.
+
+1. `init_vulkan()`: jeśli fizyczne urządzenie ma `VK_KHR_acceleration_structure`,
+   `VK_KHR_ray_query`, `VK_KHR_deferred_host_operations` (wymagane przez AS) — włącz je
+   i featury (`accelerationStructure`, `rayQuery`, `bufferDeviceAddress` z Vulkan 1.2 — uwaga,
+   dziś `bufferDeviceAddress` jest włączane tylko dla DLSS, nie dubluj
+   `VK_EXT_buffer_device_address`). `g_rt_supported = 1`. Pobierz
+   `VkPhysicalDeviceAccelerationStructurePropertiesKHR` (wyrównanie scratch).
+2. Wydziel `scene_end()` z logiki w `draw()` (dziś warunek `g_mv_on`): ma działać, gdy
+   aktywne jest DLSS **lub** RT; `dlss_point()` staje się jednym z kroków `scene_end()`.
+   Zachowaj fallback w `end_frame()`.
+3. Zmienna `HTA_VK_RT=1|2` wymusza RT w replayu (jak `HTA_VK_DLSSTEST`), `g_set.rt` w live.
+4. **Weryfikacja P**: w `scene_end()` w trybie `HTA_VK_RTDEBUG=1` policz z głębi pozycję widoku
+   (`z_view` z `z_ndc` dla near=1, far=∞: `z_view = 1 / (1 - z_ndc)` — wyprowadź z P i sprawdź)
+   i zapisz obraz kontrolny `rtdbg_<klatka>.ppm` (np. `z_view` w skali log).
+5. **Weryfikacja View/słońca**: wypisz w logu `lights9[0].dir`, `g_cam_view`, oraz kierunek słońca
+   w przestrzeni widoku. Sprawdź na `game/hta_stream.bin`, czy macierz View z `SetTransform`
+   zgadza się z kamerą shaderów: dla rysowań terenu (vs, `c0..c3` = VP przy W = I) porównaj
+   `VP_shader` z `View * P`. Jeśli się nie zgadza, View licz jako `VP_shader * P⁻¹`
+   z pierwszego rysowania terenu w klatce. Zapisz wynik w tym pliku (sekcja „Ustalenia”).
+
+Gotowe: regresja PASS (RT wył.), lavapipe z `HTA_VK_RT=1` bez błędów walidacji,
+log pokazuje kierunek słońca w przestrzeni widoku, rozbieżność VP (terrain vs View*P) < 1e-3.
+
+### Etap 2 — przechwytywanie geometrii (najbardziej ryzykowny)
+
+Cel: co klatkę mamy w buforach GPU wszystkie trójkąty sceny w clip space + listy indeksów.
+
+1. **Bufor pozycji** `g_rt_pos` (DEVICE_LOCAL, `STORAGE_BUFFER | SHADER_DEVICE_ADDRESS |
+   ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY`), `vec4` na wierzchołek, limit np. 4 M wierzchołków.
+   Nowy binding w zestawie deskryptorów grafiki (np. 12, `STORAGE_BUFFER`, stage VERTEX).
+2. **Push constants vertex**: rozszerz zakres 80..96 → 80..112: `vec4 hp; ivec4 rt;`
+   `rt.x` = baza slotu w `g_rt_pos` (−1 = nie zapisuj), `rt.y` = początek numeracji
+   wierzchołków tego rysowania (`slot = gl_VertexIndex - rt.y`). Zmień **wszystkie** shadery:
+   generator (`dxso2glsl.py`, blok `VK`), `ffp.vert`; `init_pipeline_layout()`.
+   Nowy sufiks cache shaderów (`_r1`).
+3. W `main()` vertex shadera, **po** bieżącym `vs_body()` (nie po wywołaniu z poprzednią klatką!):
+   `if (vk.rt.x >= 0) rtpos.v[vk.rt.x + gl_VertexIndex - vk.rt.y] = out_pos;` (przed `hp`).
+   W `ffp.vert` analogicznie, tylko dla nie-`rhw`.
+4. Na CPU w `draw()` dla rysowań kwalifikujących się do RT (sekcja 2):
+   - przydziel zakres slotów: indeksowane → `rt.y = base + min_index`, liczba = `num_vertices`
+     (`ST_DRAW_INDEXED` p[2], p[3] — **dziś `draw()` ich nie dostaje, trzeba dodać parametry**);
+     nieindeksowane → `rt.y = start`, liczba = `prim_vertices(pt, count)`;
+   - zbuduj listę trójkątów (uint32) względem slotu: dla indeksowanych czytaj `ib->cpu`
+     (16/32 bit wg `ib->format`), `idx - min_index`; paski: trójkąt k = (k, k+1, k+2) z zamianą
+     kolejności co drugi, pomijaj zdegenerowane; wachlarze: (0, k+1, k+2);
+   - indeksy dopisz do pierścienia uploadu (wzór: `stage_alloc()`/`g_stage`), skopiuj do
+     `g_rt_idx` w buforze komend klatki (przed końcem sceny);
+   - zapisz opis geometrii: offset slotów, liczba wierzchołków, offset/liczba indeksów.
+   Limity przekroczone → pomiń rysowanie w RT i zwiększ licznik.
+5. Bariera: zapisy vertex shaderów (`VERTEX_SHADER`, `SHADER_WRITE`) → odczyt przez compute i build AS.
+
+Gotowe: `HTA_VK_RTDEBUG=2` zapisuje liczby (rysowania w RT / pominięte / trójkąty) i obraz,
+na którym compute rzutuje zapisane wierzchołki z powrotem na ekran (punkty) — pokrywają się
+z geometrią na `vk_frame_*.ppm`. Walidacja 0 błędów na lavapipe, regresja PASS.
+
+### Etap 3 — budowa BLAS/TLAS i test widoczności (kryterium poprawności całego RT)
+
+1. Compute `rt_xform.comp`: `g_rt_pos` (clip) → `g_rt_view` (vec3/vec4 w przestrzeni widoku, P
+   z etapu 1). Wierzchołki z `w <= 0` (za kamerą) — zostaw jak są (trójkąty i tak poza widokiem,
+   cienie od nich nie są potrzebne), ale nie dziel przez 0.
+2. BLAS: jedna geometria `TRIANGLES` na rysowanie (`vertexFormat R32G32B32_SFLOAT`, stride 16,
+   `indexType UINT32`, flaga `OPAQUE` w etapach 3–5), `PREFER_FAST_BUILD`, budowa co klatkę
+   do bufora z zapasem (rośnie geometrycznie, nie co klatkę). Scratch wyrównany do
+   `minAccelerationStructureScratchOffsetAlignment`.
+3. TLAS: 1 instancja, macierz jednostkowa, `mask 0xFF`.
+4. Bariery: build → `RAY_QUERY` w compute (`ACCELERATION_STRUCTURE_READ`).
+5. **Test widoczności** (`HTA_VK_RTDEBUG=3`): compute dla każdego piksela wystrzeliwuje promień
+   z kamery (origin 0, kierunek przez środek piksela, z P) i porównuje odległość trafienia z głębią
+   z bufora głębi. Zapisuje obraz różnic i w logu: % pikseli z różnicą > 1 % głębi.
+
+Gotowe: na `game/hta_stream.bin` i `out/pan_stream` co najmniej 97 % pikseli geometrii
+nieprzezroczystej zgodnych (różnice tylko na liściach/alpha-test, niebie, przezroczystych);
+czas build + test na RTX w logu; 0 błędów walidacji; 0 Xid.
+
+### Etap 4 — cienie od słońca
+
+1. Compute `rt_shadow.comp` w `scene_end()` po budowie TLAS: dla każdego piksela z głębią < 1
+   pozycja widoku z głębi, normalna z pochodnych głębi (krzyżowy iloczyn różnic sąsiadów,
+   wybieraj mniejszą różnicę — unikaj krawędzi), promień w stronę słońca
+   (`L_view` z etapu 1), `tMin` ~ 0.02 * z (bias), `tMax` duży,
+   `gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT`.
+2. Gdy `dot(N, L) <= 0` — piksel już jest w cieniu własnym: nie przyciemniaj (gra ma własne
+   oświetlenie). Gdy trafienie: `color.rgb *= 1 - strength` (strength z `rt_shadow`, domyślnie 0.45).
+   Gra ma wypalone oświetlenie, więc to przybliżenie — siła musi być regulowana.
+3. Wyjątki: niebo (głębia 1), piksele z HUD nie istnieją jeszcze (jesteśmy przed HUD).
+4. Wynik: kopia `color` → storage image (format `color` to B8G8R8A8 — sprawdź wsparcie storage;
+   inaczej pośredni obraz RGBA8 i kopia/blit z powrotem).
+
+Gotowe: obraz kontrolny z `out/pan_stream` (przed/po) — cienie od budynków/ciężarówki na
+ziemi w kierunku zgodnym ze słońcem; w ruchu stabilne (bez migotania przy jitterze DLSS);
+koszt na RTX ≤ 1,5 ms przy 2560×1440 (log); regresja PASS przy `rt=0`.
+
+### Etap 5 — menu, konfiguracja, wydajność, test na żywo
+
+1. F1: pozycje „Ray tracing” (wył./cienie/cienie+AO) i „Siła cieni”; `MENU_ITEMS`,
+   `hta_vk.cfg` (`rt=`, `rt_shadow=`). Niedostępne bez wsparcia sprzętu.
+2. Statystyki w linii `live: frame ...`: czas RT (zapytania timestamp albo pomiar CPU+fence).
+3. Test na żywo (`tools/play_vulkan.sh` w wersji testowej jak w historii: kopia cfg, `to_gameplay.sh`
+   z jazdą), linie `hitch:` nie mogą się pojawiać częściej niż bez RT.
+
+Gotowe: działa z DLSS i bez, fps spada najwyżej ~15 %, 0 Xid, cfg użytkownika przywrócone.
+
+### Etap 6 — liście i płoty (alpha-test) w cieniach
+
+1. Dla rysowań z alpha-testem zapisuj także UV (drugi bufor `vec2` z `out_t0`/`in_tc`) i numer
+   tekstury (indeks w tablicy deskryptorów — `descriptorIndexing`, bindless tablica
+   `sampler2D` dla tekstur z tej klatki).
+2. Geometria bez flagi `OPAQUE`; w `rt_shadow.comp` pętla `rayQueryProceedEXT` z obsługą
+   kandydatów: interpolacja UV z barycentryków, odczyt alfy (`textureLod` poziom 0),
+   `alpha >= alphaRef` → `rayQueryConfirmIntersectionEXT`. Limit iteracji pętli!
+
+Gotowe: drzewa rzucają cienie z prześwitami; koszt nadal w limicie z etapu 5.
+
+### Etap 7 — RTAO (okluzja otoczenia) z odszumianiem
+
+1. 1–2 promienie na piksel, półsfera kosinusowa, długość ~2–4 m (w jednostkach gry — ustalić),
+   szum niebieski/Halton z indeksem klatki.
+2. Odszumianie: akumulacja czasowa z reprojekcją przez **nasze wektory ruchu** (`g_mv`,
+   tylko gdy liczone — w trybie RT bez DLSS trzeba je też liczyć), odrzucanie po różnicy głębi,
+   + mały bilateralny blur 5×5 po głębi/normalnej.
+3. Kompozycja: `color.rgb *= mix(1, ao, ao_strength)`.
+
+Gotowe: brak widocznego migotania w ruchu na `out/pan_stream` (metryka: średnia różnica
+kolejnych klatek AO po reprojekcji), koszt ≤ 2 ms.
+
+### Etap 8 (opcjonalnie) — optymalizacje i odbicia
+
+- Cache BLAS statycznych obiektów: klucz rysowania jak w wektorach ruchu (`mv_draw_key`),
+  geometria w przestrzeni obiektu wymaga macierzy świata — dopiero po analizie stałych shaderów.
+- Odbicia na wodzie (gra ma własną refrakcję przez `StretchRect`) — osobny projekt.
+
+## 4. Czego nie ruszać
+
+- Wektory ruchu i DLSS (`mv_*`, `dlss_point`, `g_mv`, kopie `obj_t.hi`) — tylko integracja przez
+  `scene_end()`, bez zmian zachowania.
+- Uploady tekstur/buforów (`stage_alloc`, `used_seq`) — działają bez przycięć, nie cofać.
+- Mysz/wejście, proxy (`proxy/`), format strumienia (`stream.h`) — RT ich nie potrzebuje.
+- Kod NVIDIA (`dlss.cpp`) — RT nie może od niego zależeć.
+
+## 5. Raportowanie
+
+Po każdym etapie: commit (autor `Konomi12 <Konomi12@users.noreply.github.com>`, stopka
+`Co-Authored-By`), krótki wpis w `docs/VULKAN_RENDERER.md`, uzupełnienie sekcji „Ustalenia”
+poniżej (wartości, które okazały się inne niż w planie) i obrazy kontrolne w `out/`.
+
+## Ustalenia
+
+(uzupełniać w trakcie: macierz View — zgodna / liczona z VP terenu; jednostki świata; czasy na RTX)
