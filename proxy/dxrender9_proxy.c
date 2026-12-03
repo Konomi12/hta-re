@@ -29,8 +29,10 @@ void *rnd_orig_vtbl[NMETHODS];
 extern void *rnd_thunks[NMETHODS];
 static void *g_new_vtbl[NMETHODS];
 static unsigned char g_argbytes[NMETHODS];
-static volatile LONG g_counts[NMETHODS];
-static volatile LONG g_total;
+/* 64-bit: a 32-bit total wrapped negative after ~2^31 calls (hours of play) and "t <= SEQ_LIMIT" then
+   logged every single call - render_trace.log grew by gigabytes and every call took the log lock */
+static volatile LONG64 g_counts[NMETHODS];
+static volatile LONG64 g_total;
 static FILE *g_log;
 static CRITICAL_SECTION g_cs;
 static DWORD g_last_dump;
@@ -53,9 +55,9 @@ static void dump_counts(void)
 {
     FILE *f = fopen("render_counts.tsv", "w");
     if (!f) return;
-    fprintf(f, "# total calls: %ld\n", g_total);
+    fprintf(f, "# total calls: %lld\n", (long long)g_total);
     for (int i = 0; i < NMETHODS; i++)
-        if (g_counts[i]) fprintf(f, "%d\t0x%p\t%ld\n", i, rnd_orig_vtbl[i], g_counts[i]);
+        if (g_counts[i]) fprintf(f, "%d\t0x%p\t%lld\n", i, rnd_orig_vtbl[i], (long long)g_counts[i]);
     fclose(f);
 }
 
@@ -412,14 +414,14 @@ void __cdecl rnd_log_call(void *self, int idx, uint32_t *args)
         for (int i = 0; i < g_nkeys; i++)
             if (g_key_frames[i] == g_frame) inject_key(g_key_vk[i]);
     }
-    LONG n = InterlockedIncrement(&g_counts[idx]);
-    LONG t = InterlockedIncrement(&g_total);
+    LONG64 n = InterlockedIncrement64(&g_counts[idx]);
+    LONG64 t = InterlockedIncrement64(&g_total);
     if (t <= SEQ_LIMIT || n <= PER_METHOD) {
         int nargs = g_argbytes[idx] / 4;
         if (nargs > ARG_DWORDS) nargs = ARG_DWORDS;
         EnterCriticalSection(&g_cs);
         if (g_log) {
-            fprintf(g_log, "%ld\tm%d\tthis=%p\tn=%ld", t, idx, self, n);
+            fprintf(g_log, "%lld\tm%d\tthis=%p\tn=%lld", (long long)t, idx, self, (long long)n);
             for (int a = 0; a < nargs; a++) fprintf(g_log, "\t%08x", args[a]);
             fputc('\n', g_log);
             if (t % 256 == 0) fflush(g_log);
