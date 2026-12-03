@@ -140,6 +140,39 @@ static BOOL CALLBACK find_wnd(HWND w, LPARAM out)
     return TRUE;
 }
 
+/* Keep the game running without focus: the engine pauses on WM_ACTIVATEAPP(FALSE) and friends,
+ * which made the live Vulkan window (or any other window) freeze it. HTA_KEEP_ACTIVE=0 disables. */
+static WNDPROC g_orig_wndproc;
+static HWND g_game_wnd;
+static int g_keep_active = 1;
+static LRESULT CALLBACK keep_active_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_ACTIVATEAPP:
+        if (!wp) return 0;
+        break;
+    case WM_ACTIVATE:
+        if (LOWORD(wp) == WA_INACTIVE) return 0;
+        break;
+    case WM_KILLFOCUS:
+        return 0;
+    case WM_NCACTIVATE:
+        if (!wp) return DefWindowProcA(w, msg, TRUE, lp); /* keep the caption active, skip the game */
+        break;
+    }
+    return CallWindowProcA(g_orig_wndproc, w, msg, wp, lp);
+}
+static void keep_active_install(void)
+{
+    if (!g_keep_active || g_orig_wndproc) return;
+    HWND w = NULL;
+    EnumWindows(find_wnd, (LPARAM)&w);
+    if (!w) return;
+    g_game_wnd = w;
+    g_orig_wndproc = (WNDPROC)SetWindowLongPtrA(w, GWLP_WNDPROC, (LONG_PTR)keep_active_proc);
+    if (g_log) fprintf(g_log, "# keep-active: subclassed window %p\n", (void *)w);
+}
+
 /* Keys are DirectInput scancodes (DIK_*), injected through the input proxy
  * (input_di8.dll export hta_inject_key). Press now, release a few frames later. */
 typedef int(__cdecl *inject_fn)(int dik, int pressed);
@@ -336,6 +369,7 @@ void __cdecl rnd_log_call(void *self, int idx, uint32_t *args)
     if (idx == M_SET_PROJECTION && g_widescreen) fix_projection(self, args);
     if (idx == M_PRESENT) {
         g_frame++;
+        if (!g_orig_wndproc && (g_frame & 15) == 0) keep_active_install();
         for (int i = 0; i < g_ncur; i++)
             if (g_cur_frame[i] == g_frame) do_cursor(i);
         for (int i = 0; i < g_nmouse; i++)
@@ -411,6 +445,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
             g_widescreen = GetEnvironmentVariableA("HTA_WIDESCREEN", ws, sizeof ws) && ws[0] == '1';
             if (GetEnvironmentVariableA("HTA_DEVICE_CENSUS", ws, sizeof ws) && ws[0] == '1') g_dev_census = 1;
             if (GetEnvironmentVariableA("HTA_STREAM", ws, sizeof ws)) g_dev_census = 1;
+            if (GetEnvironmentVariableA("HTA_KEEP_ACTIVE", ws, sizeof ws) && ws[0] == '0') g_keep_active = 0;
         }
         g_last_dump = GetTickCount();
     } else if (reason == DLL_PROCESS_DETACH) {

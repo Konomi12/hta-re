@@ -136,9 +136,33 @@ static pf_unlockib o_unlockib;
 static pf_locktex o_locktex;
 static pf_lockcube o_lockcube;
 
+/* Hooks run on the game's own threads (e.g. the video thread updating a texture) and must never
+ * wait for g_scs: the render thread may hold it while calling into D3D on the same resource.
+ * If the lock is busy, the object goes to a lock-free pending list, applied later under g_scs. */
+#define PENDING_MAX 4096
+static void *volatile g_pending[PENDING_MAX];
+static volatile LONG g_npending;
+static void pending_add(void *p)
+{
+    LONG i = InterlockedIncrement(&g_npending) - 1;
+    if (i < PENDING_MAX) g_pending[i] = p;
+}
+static void pending_apply(void) /* call with g_scs held */
+{
+    LONG n = InterlockedExchange(&g_npending, 0);
+    if (n > PENDING_MAX) {
+        /* overflow: everything may be stale - resend all on next use */
+        for (int i = 0; i < g_nobjs; i++) { g_objs[i].dirty = 1; g_objs[i].lk_ptr = NULL; }
+        return;
+    }
+    for (LONG i = 0; i < n; i++) {
+        objinfo *o = find_obj(g_pending[i], 0);
+        if (o) { o->dirty = 1; o->lk_ptr = NULL; }
+    }
+}
 static void mark_dirty(void *p)
 {
-    EnterCriticalSection(&g_scs);
+    if (!TryEnterCriticalSection(&g_scs)) { pending_add(p); return; }
     objinfo *o = find_obj(p, 0);
     if (o) o->dirty = 1;
     LeaveCriticalSection(&g_scs);
@@ -147,10 +171,14 @@ static void mark_dirty(void *p)
  * (reading a dynamic D3D9 buffer forces a GPU sync in Wine and made streaming crawl). */
 static int g_recording(void);
 static void rec(uint32_t op, const void *a, uint32_t na, const void *b, uint32_t nb);
+static FILE *g_dbg;
+#define DBG(...) do { if (g_dbg) { fprintf(g_dbg, "%lu ", GetCurrentThreadId()); fprintf(g_dbg, __VA_ARGS__); fflush(g_dbg); } } while (0)
 static void lock_begin(void *b, UINT off, UINT size, UINT total, void *ptr, DWORD f)
 {
     if (f & D3DLOCK_READONLY) return;
-    EnterCriticalSection(&g_scs);
+    DBG("lock_begin %p enter\n", b);
+    if (!TryEnterCriticalSection(&g_scs)) { pending_add(b); return; }
+    DBG("lock_begin %p got cs\n", b);
     objinfo *o = find_obj(b, 0);
     if (o) {
         if (o->sent && g_recording() && ptr && off < total) {
@@ -166,7 +194,13 @@ static void lock_begin(void *b, UINT off, UINT size, UINT total, void *ptr, DWOR
 }
 static void lock_end(void *b, uint32_t op)
 {
-    EnterCriticalSection(&g_scs);
+    DBG("lock_end %p enter\n", b);
+    if (!TryEnterCriticalSection(&g_scs)) {
+        /* cannot forward now: drop the write-through, the buffer is resent in full on next use */
+        pending_add(b);
+        return;
+    }
+    DBG("lock_end %p got cs\n", b);
     objinfo *o = find_obj(b, 0);
     if (o && o->lk_ptr) {
         if (g_recording()) {
@@ -181,7 +215,9 @@ static void lock_end(void *b, uint32_t op)
 }
 static HRESULT WINAPI h_lockvb(IDirect3DVertexBuffer9 *b, UINT o, UINT s, void **p, DWORD f)
 {
+    DBG("h_lockvb %p off %u size %u flags %lx\n", b, o, s, f);
     HRESULT hr = o_lockvb(b, o, s, p, f);
+    DBG("h_lockvb %p orig returned %lx\n", b, hr);
     if (SUCCEEDED(hr)) {
         D3DVERTEXBUFFER_DESC d;
         IDirect3DVertexBuffer9_GetDesc(b, &d);
@@ -192,7 +228,10 @@ static HRESULT WINAPI h_lockvb(IDirect3DVertexBuffer9 *b, UINT o, UINT s, void *
 static HRESULT WINAPI h_unlockvb(IDirect3DVertexBuffer9 *b)
 {
     lock_end(b, ST_VB_UPDATE);
-    return o_unlockvb(b);
+    DBG("h_unlockvb %p calling orig\n", b);
+    HRESULT hr = o_unlockvb(b);
+    DBG("h_unlockvb %p done\n", b);
+    return hr;
 }
 static HRESULT WINAPI h_lockib(IDirect3DIndexBuffer9 *b, UINT o, UINT s, void **p, DWORD f)
 {
@@ -427,6 +466,7 @@ static IDirect3DBaseTexture9 *g_textures[16];
 
 static void flush_bindings(void)
 {
+    pending_apply();
     for (int i = 0; i < 16; i++) {
         if (g_streams[i]) send_vb(g_streams[i]);
         if (g_textures[i]) send_tex(g_textures[i]);
@@ -771,6 +811,7 @@ void stream_install(void **vtbl, IDirect3DDevice9 *dev)
     if (!GetEnvironmentVariableA("HTA_STREAM", v, sizeof v)) return;
     InitializeCriticalSection(&g_scs);
     g_dev = dev;
+    if (GetEnvironmentVariableA("HTA_STREAM_DEBUG", NULL, 0)) g_dbg = fopen("stream_debug.log", "w");
     if (!strcmp(v, "live")) {
         /* shared with the native host through tmpfs */
         HANDLE f = CreateFileA("Z:\\dev\\shm\\hta_vk_ring", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
