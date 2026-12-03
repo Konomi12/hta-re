@@ -1,0 +1,62 @@
+# IDirect3DDevice9 methods used by the game (menu + start of r1m1)
+
+Collected with `HTA_DEVICE_CENSUS=1`. This is the scope of the Vulkan backend, phase 1.
+
+| # | method | calls |
+|---|---|---|
+| 1 | AddRef | 1340917 |
+| 2 | Release | 1338420 |
+| 3 | TestCooperativeLevel | 46301 |
+| 5 | EvictManagedResources | 14 |
+| 6 | GetDirect3D | 2236 |
+| 7 | GetDeviceCaps | 4542 |
+| 8 | GetDisplayMode | 2236 |
+| 10 | SetCursorProperties | 1 |
+| 11 | SetCursorPosition | 13 |
+| 12 | ShowCursor | 1547 |
+| 17 | Present | 49091 |
+| 18 | GetBackBuffer | 3 |
+| 21 | SetGammaRamp | 1 |
+| 23 | CreateTexture | 2289 |
+| 25 | CreateCubeTexture | 1 |
+| 26 | CreateVertexBuffer | 138 |
+| 27 | CreateIndexBuffer | 103 |
+| 28 | CreateRenderTarget | 56 |
+| 29 | CreateDepthStencilSurface | 2 |
+| 32 | GetRenderTargetData | 1 |
+| 34 | StretchRect | 264306 |
+| 36 | CreateOffscreenPlainSurface | 1 |
+| 37 | SetRenderTarget | 1073063 |
+| 38 | GetRenderTarget | 754541 |
+| 39 | SetDepthStencilSurface | 1073063 |
+| 40 | GetDepthStencilSurface | 536533 |
+| 41 | BeginScene | 49094 |
+| 42 | EndScene | 49093 |
+| 43 | Clear | 354475 |
+| 44 | SetTransform | 22529231 |
+| 47 | SetViewport | 1232600 |
+| 49 | SetMaterial | 46242 |
+| 51 | SetLight | 13663785 |
+| 53 | LightEnable | 15391293 |
+| 55 | SetClipPlane | 1379536 |
+| 57 | SetRenderState | 20545706 |
+| 60 | BeginStateBlock | 578 |
+| 61 | EndStateBlock | 520 |
+| 65 | SetTexture | 13793545 |
+| 67 | SetTextureStageState | 1294768 |
+| 69 | SetSamplerState | 45917066 |
+| 70 | ValidateDevice | 37 |
+| 79 | SetNPatchMode | 1 |
+| 81 | DrawPrimitive | 534357 |
+| 82 | DrawIndexedPrimitive | 60709849 |
+| 86 | CreateVertexDeclaration | 97 |
+| 87 | SetVertexDeclaration | 4773717 |
+| 91 | CreateVertexShader | 71 |
+| 92 | SetVertexShader | 2251306 |
+| 94 | SetVertexShaderConstantF | 57573200 |
+| 100 | SetStreamSource | 10360803 |
+| 104 | SetIndices | 8426890 |
+| 106 | CreatePixelShader | 56 |
+| 107 | SetPixelShader | 3384839 |
+| 109 | SetPixelShaderConstantF | 14820939 |
+| 118 | CreateQuery | 3 |

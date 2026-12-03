@@ -1,0 +1,66 @@
+# Renderer Vulkan — architektura remastera
+
+## Co wiemy (pomiary z 3.12.2026)
+
+| Fakt | Źródło |
+|---|---|
+| `dxrender9.dll` to cienka warstwa nad D3D9: uchwyty buforów, deklaracje wierzchołków, stałe shaderów, stany, tekstury DDS | dekompilacja `IRenderer` (347 metod), `notes/irenderer_methods.md` |
+| Gra (z wbudowanym D3DX) używa **56 z 119 metod** `IDirect3DDevice9` | `HTA_DEVICE_CENSUS=1` → `notes/d3d9_device_usage.md` |
+| W menu + pierwszej misji tworzy **85 shaderów**: 44× vs_1_1, 28× ps_1_1, 7× vs_2_0, 6× ps_2_0 | zrzut bytecode z `CreateVertexShader/CreatePixelShader` |
+| Część rysowania idzie przez fixed-function (UI, proste obiekty): `SetTransform`, `SetLight`, `SetMaterial`, `SetTextureStageState` | spis metod |
+| Proces 32-bitowy pod Protonem dostaje Vulkan 1.4 na RTX 5080, **ale bez** `VK_KHR_ray_query` / `VK_KHR_ray_tracing_pipeline` | `vk/tests/vkprobe.c` (i686) |
+| Proces 64-bitowy (Proton i natywnie) ma oba rozszerzenia RT | `vkprobe64.exe`, `vulkaninfo` |
+
+Wniosek: **raytracing wymaga renderera w procesie 64-bitowym**, a gra (`hta.exe`) jest 32-bitowa,
+dopóki nie przepiszemy jej kodu na natywny 64-bit.
+
+## Architektura
+
+```
+ hta.exe (32-bit, Wine)                          hta-vk (64-bit, natywny Linux)
+ ┌───────────────────────────┐                   ┌──────────────────────────────────┐
+ │ logika gry                │                   │ okno SDL3 + Vulkan 1.4           │
+ │ IRenderer ──► shim D3D9   │  ring buffer w    │ dekoder strumienia poleceń       │
+ │ (nasz d3d9 / dxrender9)   │══ pamięci dzielonej ═► zasoby: bufory, tekstury, PSO  │
+ │ serializuje wywołania     │  (/dev/shm)       │ shadery: SPIR-V z dxso2glsl      │
+ └───────────────────────────┘                   │   + podmiany remasterowe (GLSL)  │
+                                                 │ rasteryzacja ➜ potem RT (ray query│
+                                                 │ cienie/odbicia/GI), upscaling    │
+                                                 └──────────────────────────────────┘
+```
+
+Dlaczego osobny proces:
+- RT dostępny tylko w 64 bitach (pomiar powyżej);
+- renderer jest od razu natywnym programem linuksowym — ten sam kod zostanie, gdy logika gry
+  przejdzie na natywny 64-bit (wtedy strumień poleceń zamienia się na zwykłe wywołania);
+- awaria renderera nie zabiera gry, łatwe nagrywanie/odtwarzanie strumienia (testy regresji
+  bez uruchamiania gry, porównania klatek).
+
+Pamięć dzielona: Wine mapuje `CreateFileMapping` na pliku `Z:\dev\shm\hta-vk` przez `mmap`,
+więc natywny proces widzi te same strony. Synchronizacja: atomowe wskaźniki ring buffera
+(+ krótki spin/`Sleep(0)` po stronie gry, futex po stronie hosta).
+
+## Etapy
+
+1. **Fundament (zrobione)**: spis metod D3D9, zrzut shaderów, tłumacz `tools/dxso2glsl.py`
+   (D3D9 SM1.1–2.0 bytecode → GLSL Vulkan; wszystkie 85 shaderów przechodzą walidację
+   `glslangValidator`), test Vulkana w procesie 32/64-bit.
+2. **Shim + strumień poleceń**: własny `d3d9.dll` dla `dxrender9_orig.dll` implementujący
+   56 używanych metod jako serializację do ring buffera (zasoby: kopie danych przy
+   `Unlock`/`UpdateSurface`).
+3. **Host `hta-vk` — rasteryzacja 1:1**: odtworzenie stanów D3D9 jako dynamiczny stan Vulkana
+   + cache pipeline'ów, emulacja fixed-function jednym uber-shaderem, formaty DXT bezpośrednio
+   (BC1–3). Cel: obraz identyczny z D3D9 (porównanie zrzutów automatem `to_gameplay.sh`).
+4. **Zastąpienie `dxrender9.dll`** własną implementacją `IRenderer` (wyżej niż D3D9: wiemy,
+   co jest terenem, modelem, UI, cieniem) — tu wchodzą funkcje remastera.
+5. **Remaster**: shadery PBR pisane od nowa (podmieniane po nazwie pliku `.fx`, więc modowalne
+   przez `mods/`), RT przez ray query (cienie, odbicia, AO/GI), HDR, upscaling, skalowanie UI.
+
+## Narzędzia
+
+| Plik | Rola |
+|---|---|
+| `proxy/dxrender9_proxy.c` + `dev_thunks.S` | `HTA_DEVICE_CENSUS=1`: licznik metod urządzenia + zrzut shaderów do `shader_dump/` |
+| `tools/d3d9_names.py` | nazwy 119 metod `IDirect3DDevice9` |
+| `tools/dxso2glsl.py` | tłumacz shaderów; `--all game/shader_dump out/glsl` + JSON z interfejsem (wejścia, samplery, stałe) |
+| `vk/tests/vkprobe.c` | test Vulkana/RT w procesie pod Protonem |

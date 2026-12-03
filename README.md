@@ -20,6 +20,9 @@ jest własna kopia (Steam/GOG).
 | `proxy/` | DLL-e pośredniczące: `dxrender9.dll` (log, zrzuty, sterowanie, widescreen), `input_di8.dll` (wstrzykiwanie wejścia) |
 | `docs/MODDING.md` | **jak modować**: loader `mods/`, gdzie są misje, skrypty, modele; plan raytracingu |
 | `proxy/htamod.c`, `tools/add_import.py` | loader modów (nakładka `mods/<mod>/data` na `data/`) |
+| `docs/VULKAN_RENDERER.md` | **architektura renderera Vulkan** (remaster, RT), pomiary i etapy |
+| `tools/dxso2glsl.py` | tłumacz shaderów D3D9 (SM1.1–2.0) → GLSL/SPIR-V Vulkan |
+| `vk/` | kod renderera Vulkan (na razie testy) |
 | `ghidra/scripts/` | skrypty Ghidry: eksport dekompilacji, tworzenie funkcji z vtable/adresów |
 
 Katalogi lokalne (poza gitem): `game/` (kopia robocza gry), `ext/` (Ghidra 12.2 + JDK 25),
@@ -52,6 +55,7 @@ proxy pod oryginalnymi nazwami, plus `irenderer_vtable.tsv` obok `hta.exe`.
 | `HTA_CURSOR="2500:838:223"` | pozycja kursora (WM_MOUSEMOVE) w klatce |
 | `HTA_MOUSE="2600:0:0:1"` | ruch myszy dx, dy i maska przycisków (DirectInput) |
 | `HTA_WIDESCREEN=0` | wyłącza poprawkę Hor+ |
+| `HTA_DEVICE_CENSUS=1` | spis metod `IDirect3DDevice9` (`device_counts.tsv`) i zrzut shaderów (`shader_dump/`) |
 
 ## Zasady
 

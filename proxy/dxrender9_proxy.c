@@ -62,6 +62,7 @@ static void dump_counts(void)
 /* ---- frame capture: HTA_CAPTURE="300,900,1500" -> shot_<frame>.bmp before Present (m222) ---- */
 #define M_PRESENT 222
 #define DEVICE_OFFSET 0x100
+static int g_dev_census;
 static long g_capture_frames[32];
 static int g_ncapture;
 static long g_frame;
@@ -268,8 +269,61 @@ static void fix_projection(void *self, uint32_t *args)
     args[0] = (uint32_t)(uintptr_t)dst;              /* original reads our copy */
 }
 
+/* ---- IDirect3DDevice9 census + shader bytecode dump (input for the Vulkan backend) ---- */
+#define DEV_METHODS 119
+void *dev_orig_vtbl[DEV_METHODS];
+extern void *dev_thunks[DEV_METHODS];
+static void *g_dev_vtbl[DEV_METHODS];
+static volatile LONG g_dev_counts[DEV_METHODS];
+static void *g_hooked_dev;
+
+static void dump_shader(const char *kind, const uint32_t *code)
+{
+    if (!code) return;
+    size_t n = 0;
+    while (n < 65536 && code[n] != 0x0000FFFF) n++;
+    n++;
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n * 4; i++) h = (h ^ ((const uint8_t *)code)[i]) * 16777619u;
+    char path[MAX_PATH];
+    CreateDirectoryA("shader_dump", NULL);
+    snprintf(path, sizeof path, "shader_dump\\%s_%08x.bin", kind, h);
+    if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) return;
+    FILE *f = fopen(path, "wb");
+    if (f) { fwrite(code, 4, n, f); fclose(f); }
+}
+
+void __cdecl dev_log_call(int idx, uint32_t *args)
+{
+    InterlockedIncrement(&g_dev_counts[idx]);
+    if (idx == 91) dump_shader("vs", (const uint32_t *)(uintptr_t)args[1]);
+    else if (idx == 106) dump_shader("ps", (const uint32_t *)(uintptr_t)args[1]);
+}
+
+static void dump_dev_counts(void)
+{
+    FILE *f = fopen("device_counts.tsv", "w");
+    if (!f) return;
+    for (int i = 0; i < DEV_METHODS; i++)
+        if (g_dev_counts[i]) fprintf(f, "%d\t%ld\n", i, g_dev_counts[i]);
+    fclose(f);
+}
+
+static void hook_device(void *self)
+{
+    void *dev = *(void **)((char *)self + DEVICE_OFFSET);
+    if (!dev || dev == g_hooked_dev) return;
+    void **vt = *(void ***)dev;
+    if (vt == g_dev_vtbl) return;
+    for (int i = 0; i < DEV_METHODS; i++) { dev_orig_vtbl[i] = vt[i]; g_dev_vtbl[i] = dev_thunks[i]; }
+    *(void ***)dev = g_dev_vtbl;
+    g_hooked_dev = dev;
+    if (g_log) fprintf(g_log, "# device %p hooked\n", dev);
+}
+
 void __cdecl rnd_log_call(void *self, int idx, uint32_t *args)
 {
+    if (g_dev_census && !g_hooked_dev) hook_device(self);
     if (idx == M_SET_PROJECTION && g_widescreen) fix_projection(self, args);
     if (idx == M_PRESENT) {
         g_frame++;
@@ -303,6 +357,7 @@ void __cdecl rnd_log_call(void *self, int idx, uint32_t *args)
             g_last_dump = now;
             EnterCriticalSection(&g_cs);
             dump_counts();
+            if (g_dev_census) dump_dev_counts();
             if (g_log) fflush(g_log);
             LeaveCriticalSection(&g_cs);
         }
@@ -343,10 +398,12 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         {
             char ws[8];
             if (GetEnvironmentVariableA("HTA_WIDESCREEN", ws, sizeof ws) && ws[0] == '0') g_widescreen = 0;
+            if (GetEnvironmentVariableA("HTA_DEVICE_CENSUS", ws, sizeof ws) && ws[0] == '1') g_dev_census = 1;
         }
         g_last_dump = GetTickCount();
     } else if (reason == DLL_PROCESS_DETACH) {
         dump_counts();
+        if (g_dev_census) dump_dev_counts();
         if (g_log) { fclose(g_log); g_log = NULL; }
     }
     return TRUE;
