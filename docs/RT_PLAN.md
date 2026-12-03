@@ -443,3 +443,23 @@ rzucają i przyjmują.
   (podwójne przyciemnienie pod drzewami);
 - nie sprawdzone na żywo ani pod kątem stabilności ziarna z DLSS.
 
+### Etap 6b (4.12.2026) — miękkie cienie liści (po przeglądzie: ziarno i podwójne cienie)
+
+- **Przepuszczalność zamiast alpha-testu:** promień do słońca najpierw sprawdza nieprzezroczystą
+  scenę (trafienie = pełny cień), potem zbiera karty wycinanek: `T *= 1 - smoothstep(ref - 0,25,
+  ref + 0,25, alfa)`, alfa z mipa o ok. 48 tekselach. Geometria wycinanek ma
+  `NO_DUPLICATE_ANY_HIT_INVOCATION`. Warianty 24 teksele i pokrycie liniowe wyglądały prawie tak samo.
+- **Siła:** cień wycinanki = siła × 0,4 (`HTA_VK_RT_FOLIAGE`) × (1 − T) ×
+  `smoothstep(0,20, 0,40, jasność piksela)`. Sama słabsza siła nie wystarczała: cienie RT padają
+  tam, gdzie gra ma wypalone (jasność 0,14–0,25; otwarty grunt i droga 0,43–0,60).
+- **Pomiary** (przelot, klatka 17015): na jasnym gruncie 0,83 jasności (stara wersja 0,53),
+  w miejscach już ciemnych 1,00 (stara 0,54).
+- **Stabilność z DLSS 2× q3**, obszar cieni liści (0,3 % obrazu), średnia |klatka − poprzednia|:
+  przelot — RT off 0,583, 0a2cc61 1,336, teraz 0,620; nieruchoma kamera — 0,334 / 0,989 / 0,356.
+- **Koszt** (RTX 5080): cienie 0,37 ms przy 2560×1418, 0,09 ms przy 1280×720.
+- **Skutki uboczne:** wiatrak, pnie i inne wycinanki też mają teraz słaby cień, a na ciemnym
+  podłożu prawie żaden. Na ciemnych materiałach (np. ciemna droga) cień drzewa będzie słaby.
+- **Widoczność na drodze:** w nagraniach żaden cień drzewa nie pada na drogę; pokazane tylko
+  testem z wymuszonym słońcem (25°, `out/rt_etap6b/test_wymuszone_slonce_cien_na_drodze_bezRT_nowa.png`,
+  0,85 jasności).
+

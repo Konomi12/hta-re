@@ -2685,7 +2685,8 @@ static uint32_t rt_collect(int b, int kind, uint32_t *tris)
         if (n >= g_rt_max_geoms || t > g_rt_max_prims - total) { g_rt_as_dropped++; continue; }
         g_as_geo[b][n] = (VkAccelerationStructureGeometryKHR){
             VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR, .geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR,
-            .flags = kind == RT_KIND_CUTOUT ? 0 : VK_GEOMETRY_OPAQUE_BIT_KHR,
+            /* cut-outs: the shaders multiply the light each card lets through, so each at most once */
+            .flags = kind == RT_KIND_CUTOUT ? VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR : VK_GEOMETRY_OPAQUE_BIT_KHR,
             .geometry.triangles = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR, .vertexFormat = VK_FORMAT_R32G32B32_SFLOAT,
                                    .vertexData.deviceAddress = va + (VkDeviceSize)g->first_slot * 16, .vertexStride = 16, .maxVertex = g->nverts - 1,
                                    .indexType = VK_INDEX_TYPE_UINT32, .indexData.deviceAddress = ia + (VkDeviceSize)g->first_index * 4}};
@@ -2937,6 +2938,18 @@ static float rt_shadow_strength(void)
     return (s > 10 ? 10 : s) * 0.1f;
 }
 
+/* strength of the shadows of cut-outs (leaves) relative to the others: 0.4, HTA_VK_RT_FOLIAGE=0..10
+   (tests). The game's terrain already has baked shadows under trees. */
+static float rt_foliage_strength(void)
+{
+    static float s = -1;
+    if (s < 0) {
+        s = getenv("HTA_VK_RT_FOLIAGE") ? (float)atof(getenv("HTA_VK_RT_FOLIAGE")) : 4.0f;
+        s = (s < 0 ? 0 : s > 10 ? 10 : s) * 0.1f;
+    }
+    return s;
+}
+
 static void rt_shadows(void)
 {
     image_t *di = main_ds ? depth_target(main_ds) : NULL;
@@ -3003,9 +3016,9 @@ static void rt_shadows(void)
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_shadow_set, .dstBinding = 5, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[2]}};
     vkUpdateDescriptorSets(dev, 6, w, 0, NULL);
-    struct { float sun[4]; float p00, p11, p20, p21, p22, p32, jx, jy; uint32_t w, h, nwall, flags; } pc = {
+    struct { float sun[4]; float p00, p11, p20, p21, p22, p32, jx, jy; uint32_t w, h, nwall, flags; float foliage; } pc = {
         {-sun[0], -sun[1], -sun[2], strength}, g_cam_proj[0], g_cam_proj[5], g_cam_proj[8], g_cam_proj[9], g_cam_proj[10], g_cam_proj[14],
-        g_dlss_on ? g_jx : 0.0f, g_dlss_on ? g_jy : 0.0f, bb_w, bb_h, g_rt_nwall, dump ? 1u : 0u};
+        g_dlss_on ? g_jx : 0.0f, g_dlss_on ? g_jy : 0.0f, bb_w, bb_h, g_rt_nwall, dump ? 1u : 0u, rt_foliage_strength()};
     vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_shadow_pipe);
     vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_shadow_layout, 0, 1, &g_shadow_set, 0, NULL);
     rt_bind_cutouts(g_shadow_layout);
@@ -3025,7 +3038,8 @@ static void rt_shadows(void)
 }
 
 /* rtmask_<frame>.ppm (HTA_VK_RTDEBUG=4): white lit, black in shadow, grey turned away from the sun,
-   blue sky wall, dark blue no geometry, yellow ray hit but not darkened (surface not in the TLAS) */
+   blue sky wall, dark blue no geometry, yellow ray hit but not darkened (surface not in the TLAS),
+   green shadow of cut-outs (the darker, the stronger) */
 static void rt_mask_write(uint32_t frame)
 {
     if (!g_mask_pending) return;
@@ -3034,11 +3048,20 @@ static void rt_mask_write(uint32_t frame)
     const uint32_t *code = g_shadow_mask.map;
     static const uint8_t col[6][3] = {{255, 255, 255}, {0, 0, 0}, {128, 128, 128}, {255, 160, 64}, {96, 0, 0}, {0, 220, 255}}; /* BGR */
     uint8_t *px = malloc((size_t)w * h * 4);
-    size_t n[6] = {0};
+    size_t n[7] = {0};
+    double foliage = 0;
     for (size_t k = 0; k < (size_t)w * h; k++) {
-        uint32_t c = code[k] < 6 ? code[k] : 4;
-        n[c]++;
-        memcpy(px + k * 4, col[c], 3);
+        uint32_t c = code[k] & 255;
+        if (c == 6) { /* amount relative to a full shadow in bits 8..15 */
+            uint32_t a = (code[k] >> 8) & 255;
+            n[6]++;
+            foliage += a / 255.0;
+            px[k * 4] = (uint8_t)(255 - a); px[k * 4 + 1] = (uint8_t)(255 - a / 2); px[k * 4 + 2] = (uint8_t)(255 - a);
+        } else {
+            if (c > 5) c = 4;
+            n[c]++;
+            memcpy(px + k * 4, col[c], 3);
+        }
         px[k * 4 + 3] = 255;
     }
     char path[1024];
@@ -3046,8 +3069,10 @@ static void rt_mask_write(uint32_t frame)
     write_ppm(path, px, w, h);
     free(px);
     double all = (double)w * h;
-    fprintf(stderr, "rt: frame %u: shadows: lit %.1f%%, in shadow %.1f%%, turned away %.1f%%, sky wall %.1f%%, no geometry %.1f%%, not captured %.1f%% -> %s\n",
-            frame, 100 * n[0] / all, 100 * n[1] / all, 100 * n[2] / all, 100 * n[3] / all, 100 * n[4] / all, 100 * n[5] / all, path);
+    fprintf(stderr, "rt: frame %u: shadows: lit %.1f%%, in shadow %.1f%%, foliage shadow %.1f%% (mean amount %.2f of a full one), turned away %.1f%%, "
+                    "sky wall %.1f%%, no geometry %.1f%%, not captured %.1f%% -> %s\n",
+            frame, 100 * n[0] / all, 100 * n[1] / all, 100 * n[6] / all, n[6] ? foliage / n[6] : 0.0, 100 * n[2] / all, 100 * n[3] / all,
+            100 * n[4] / all, 100 * n[5] / all, path);
 }
 
 /* The 3D scene is complete: the HUD is about to be drawn or post-processing is about to read the back

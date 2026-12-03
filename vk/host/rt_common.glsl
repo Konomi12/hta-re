@@ -8,16 +8,26 @@ layout(set = 1, binding = 2, std430) readonly buffer CutUv { vec2 v[]; } uvs;
 layout(set = 1, binding = 3, std430) readonly buffer CutIdx { uint v[]; } cut_idx;
 
 const uint MASK_SCENE = 0x01u, MASK_CUTOUT = 0x02u;
+#ifndef FOLIAGE_TEXELS
+#define FOLIAGE_TEXELS 48.0
+#endif
 const int MAX_CANDIDATES = 64; // bounded traversal: past it, only hits already committed count
 bool g_limit_hit = false;      // some ray of this invocation ran out of candidates
 
+// texture and coordinate of a hit on a cut-out triangle
+bool cut_uv(uint geom, uint prim, vec2 bary, out CutInfo c, out vec2 uv) {
+    if (geom >= uint(cut.g.length())) return false;
+    c = cut.g[geom];
+    uvec3 i = uvec3(cut_idx.v[c.first_index + 3u * prim], cut_idx.v[c.first_index + 3u * prim + 1u], cut_idx.v[c.first_index + 3u * prim + 2u]);
+    uv = uvs.v[c.first_slot + i.x] * (1.0 - bary.x - bary.y) + uvs.v[c.first_slot + i.y] * bary.x + uvs.v[c.first_slot + i.z] * bary.y;
+    return !(any(isnan(uv)) || any(isinf(uv)));
+}
+
 // does the candidate triangle pass the game's alpha test at the hit point?
 bool opaque_here(uint geom, uint prim, vec2 bary) {
-    if (geom >= uint(cut.g.length())) return false;
-    CutInfo c = cut.g[geom];
-    uvec3 i = uvec3(cut_idx.v[c.first_index + 3u * prim], cut_idx.v[c.first_index + 3u * prim + 1u], cut_idx.v[c.first_index + 3u * prim + 2u]);
-    vec2 uv = uvs.v[c.first_slot + i.x] * (1.0 - bary.x - bary.y) + uvs.v[c.first_slot + i.y] * bary.x + uvs.v[c.first_slot + i.z] * bary.y;
-    if (any(isnan(uv)) || any(isinf(uv))) return false;
+    CutInfo c;
+    vec2 uv;
+    if (!cut_uv(geom, prim, bary, c, uv)) return false;
     float a = textureLod(cut_tex[nonuniformEXT(c.tex)], uv, 0.0).a * 255.0;
     float ref = float(c.alpha & 255u);
     return (c.alpha & 256u) != 0u ? a >= ref - 0.5 : a > ref + 0.5; // D3D compares 8-bit values
@@ -37,6 +47,35 @@ float trace(vec3 o, vec3 dir, float tmin, float tmax, uint mask, bool closest) {
     }
     if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT) return -1.0;
     return rayQueryGetIntersectionTEXT(q, true);
+}
+
+// How much of the light passes the cut-outs between tmin and tmax (1 = nothing in the way). Not a hard
+// alpha test: the alpha of a coarse mip level (about FOLIAGE_TEXELS texels across the texture) is the
+// share of the leaf card that is solid there, and the cards' shares multiply. This gives a smooth,
+// blotchy shadow instead of the per-pixel dots of single-sample alpha testing. Order independent; needs
+// the BLAS geometries to be built with NO_DUPLICATE_ANY_HIT_INVOCATION.
+float transmittance(vec3 o, vec3 dir, float tmin, float tmax) {
+    float T = 1.0;
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, tlas, gl_RayFlagsNoneEXT, MASK_CUTOUT, o, tmin, dir, tmax);
+    int n = 0;
+    while (rayQueryProceedEXT(q)) { // candidates are never confirmed: the ray visits every card
+        if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
+            uint geom = uint(rayQueryGetIntersectionGeometryIndexEXT(q, false)), prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false));
+            CutInfo c;
+            vec2 uv;
+            if (cut_uv(geom, prim, rayQueryGetIntersectionBarycentricsEXT(q, false), c, uv)) {
+                ivec2 ts = textureSize(cut_tex[nonuniformEXT(c.tex)], 0);
+                float lod = max(log2(float(max(ts.x, ts.y)) / FOLIAGE_TEXELS), 0.0);
+                float a = textureLod(cut_tex[nonuniformEXT(c.tex)], uv, lod).a;
+                float ref = float(c.alpha & 255u) / 255.0;
+                T *= 1.0 - smoothstep(ref - 0.25, ref + 0.25, a);
+            }
+        }
+        if (T < 0.02) break;
+        if (++n >= MAX_CANDIDATES) { g_limit_hit = true; break; }
+    }
+    return T;
 }
 
 // does the depth z lie on one of the depth-only wall triangles along this ray?

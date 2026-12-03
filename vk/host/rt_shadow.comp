@@ -18,10 +18,15 @@ layout(push_constant) uniform PC {
     float p00, p11, p20, p21, p22, p32;
     float jx, jy;  // DLSS jitter of this frame in pixels (0 without DLSS)
     uint w, h, nwall, flags; // flags: 1 write the mask
+    float foliage; // strength of the shadows of cut-outs, relative to the others
 } pc;
 
-const uint LIT = 0u, SHADOW = 1u, AWAY = 2u, WALL = 3u, NODEPTH = 4u, NOTCAPTURED = 5u;
+const uint LIT = 0u, SHADOW = 1u, AWAY = 2u, WALL = 3u, NODEPTH = 4u, NOTCAPTURED = 5u, FOLIAGE = 6u; // mask codes
 #include "rt_common.glsl"
+#ifndef LUMA_DARK
+#define LUMA_DARK 0.20
+#define LUMA_LIT 0.40
+#endif
 
 float zview(float d) { return pc.p32 / (d - pc.p22); }
 
@@ -69,17 +74,31 @@ uint shade(ivec2 p) {
     if (dot(n, c) > 0.0) n = -n; // toward the camera
     float ndl = dot(n, pc.sun.xyz);
     if (ndl <= 0.0) return AWAY; // turned away from the sun: the game's own lighting already has it dark
-    // the sun is blocked by the opaque scene or by a texel of a cut-out that passes its alpha test
-    if (trace(c + n * (0.001 * z + 0.03), pc.sun.xyz, 0.002 * z + 0.05, 5000.0, MASK_SCENE | MASK_CUTOUT, false) < 0.0) return LIT;
+    // opaque geometry blocks the sun completely; cut-outs (leaves) only let part of the light through
+    vec3 o = c + n * (0.001 * z + 0.03);
+    float tmin = 0.002 * z + 0.05, T = 0.0;
+    bool opaque = trace(o, pc.sun.xyz, tmin, 5000.0, MASK_SCENE, false) >= 0.0;
+    if (!opaque) {
+        T = transmittance(o, pc.sun.xyz, tmin, 5000.0);
+        if (T > 0.99 || !(pc.foliage > 0.0)) return LIT;
+    }
     // Darken only surfaces of the opaque scene. This leaves out the sky (its depth is the depth-only
     // wall) and cut-outs (they cast shadows but do not receive them: their depth-derived normals are
     // noise and would speckle them). Asked only after a shadow hit, so lit pixels cost one ray.
     if (!surface_in_tlas(dir, z)) return NOTCAPTURED;
-    // fade in over grazing angles, so there is no hard step next to the surfaces turned away
-    float f = 1.0 - pc.sun.w * smoothstep(0.0, 0.15, ndl);
     vec4 col = imageLoad(img, p);
+    float amount = pc.sun.w;
+    if (!opaque) {
+        // The game bakes its own shadows under trees into the terrain: foliage shadows are weaker and
+        // fade out where the surface is already dark, so the two do not pile up. `col` is the BGRA
+        // colour read as RGBA: .r is blue, .b is red.
+        float luma = dot(col.rgb, vec3(0.114, 0.587, 0.299));
+        amount *= pc.foliage * (1.0 - T) * smoothstep(LUMA_DARK, LUMA_LIT, luma);
+    }
+    // fade in over grazing angles, so there is no hard step next to the surfaces turned away
+    float f = 1.0 - amount * smoothstep(0.0, 0.15, ndl);
     imageStore(img, p, vec4(col.rgb * f, col.a));
-    return SHADOW;
+    return opaque ? SHADOW : FOLIAGE | (uint(clamp(amount / max(pc.sun.w, 1e-3), 0.0, 1.0) * 255.0) << 8);
 }
 
 void main() {

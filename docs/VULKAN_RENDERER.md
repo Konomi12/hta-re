@@ -206,8 +206,13 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
 - Alpha-testowane rysowania (drzewa, wiatrak) idą do drugiego BLAS bez flagi `OPAQUE`
   (maska `0x02`). Vertex shader (sufiks cache `_r2`) zapisuje dla nich też UV (binding 13);
   numer zestawu `texcoord` wynika z `.meta` pixel shadera (`atc`).
-- W `rt_common.glsl` każdy kandydat jest testowany: UV z barycentryków, `textureLod` poziom 0
-  z tablicy tekstur klatki (do 1024), porównanie z `ALPHAREF`; limit 64 kandydatów na promień.
+- Cienie: liście nie blokują światła binarnie, tylko je przepuszczają częściowo —
+  `transmittance()` w `rt_common.glsl` mnoży `1 - pokrycie` kolejnych kart (alfa z rozmytego mipa,
+  ok. 48 tekseli na teksturę, `smoothstep(ref ± 0,25)`), do 64 kandydatów. Nieprzezroczysta
+  geometria dalej blokuje całkowicie.
+- Cienie z wycinanek są słabsze (0,4 siły cieni, `HTA_VK_RT_FOLIAGE=0..10`) i zanikają tam,
+  gdzie piksel już jest ciemny (jasność 0,20–0,40), bo gra ma wypalone cienie pod drzewami.
+- Test widoczności (`HTA_VK_RTDEBUG=3`) nadal robi twardy alpha-test z poziomu 0.
 - Wycinanki rzucają cienie, ale ich nie przyjmują.
 
 ### Ray tracing — menu, konfiguracja, statystyki (etap 5)
