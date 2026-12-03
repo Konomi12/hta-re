@@ -14,3 +14,4 @@ decomp/
 prefix/
 run_proton.log
 ghidra/log_*.txt
+hta_ref_*.bgra

@@ -74,7 +74,12 @@ HTA_STREAM=16000:3 tools/to_gameplay.sh 230 16001      # nagranie 3 klatek z mis
 make -C vk/host && vk/host/hta_vk game/hta_stream.bin out/vkframes .
 ```
 
-**Wynik (3.12.2026):** pierwsza klatka misji odtworzona w całości przez Vulkan (wszystkie
+**Wynik po poprawkach (3.12.2026):** średnia różnica względem dokładnego obrazu D3D9 z tej samej
+klatki **0,9/255** (HUD i niebo ~0); test: `tools/vk_regress.sh` (CPU + walidacja, próg 2,0).
+Naprawione: `TFACTOR` w emulacji fixed-function, `expp`/`logp` w vs_1_1, kierunek korekty
+środka piksela D3D9 (+0,5 px), zasiew render targetów, reset viewportu przy `SetRenderTarget`.
+
+Poprzedni wynik (przed poprawkami): pierwsza klatka misji odtworzona w całości przez Vulkan (wszystkie
 ~1240 draw calli, render targety, postprocess, HUD) — `docs/img/vulkan_vs_d3d9_016001.png`
 (góra D3D9, dół Vulkan). Do poprawy: lekka mgiełka/rozjaśnienie terenu, ostrość tekstur
 ziemi (filtrowanie), przygaszony tekst UI.

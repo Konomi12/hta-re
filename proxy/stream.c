@@ -437,10 +437,40 @@ static void snapshot(IDirect3DDevice9 *dev)
 #define LOCK() EnterCriticalSection(&g_scs)
 #define UNLOCK() LeaveCriticalSection(&g_scs)
 
+/* exact D3D9 reference for the recorded frame: hta_ref_<frame>.bgra (u32 w, u32 h, BGRA rows) */
+static void save_reference(IDirect3DDevice9 *d, int frame)
+{
+    typedef HRESULT(WINAPI *pf_getbb)(IDirect3DDevice9 *, UINT, UINT, D3DBACKBUFFER_TYPE, IDirect3DSurface9 **);
+    typedef HRESULT(WINAPI *pf_cops)(IDirect3DDevice9 *, UINT, UINT, D3DFORMAT, D3DPOOL, IDirect3DSurface9 **, HANDLE *);
+    typedef HRESULT(WINAPI *pf_grtd)(IDirect3DDevice9 *, IDirect3DSurface9 *, IDirect3DSurface9 *);
+    IDirect3DSurface9 *bb = NULL, *sys = NULL;
+    if (FAILED(ORIG(18, pf_getbb)(d, 0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) || !bb) return;
+    D3DSURFACE_DESC desc;
+    IDirect3DSurface9_GetDesc(bb, &desc);
+    if (SUCCEEDED(ORIG(36, pf_cops)(d, desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &sys, NULL)) && sys &&
+        SUCCEEDED(ORIG(32, pf_grtd)(d, bb, sys))) {
+        D3DLOCKED_RECT lr;
+        if (SUCCEEDED(IDirect3DSurface9_LockRect(sys, &lr, NULL, D3DLOCK_READONLY))) {
+            char name[64];
+            snprintf(name, sizeof name, "hta_ref_%06d.bgra", frame);
+            FILE *f = fopen(name, "wb");
+            if (f) {
+                uint32_t hdr[2] = {desc.Width, desc.Height};
+                fwrite(hdr, 4, 2, f);
+                for (UINT y = 0; y < desc.Height; y++) fwrite((char *)lr.pBits + y * lr.Pitch, 4, desc.Width, f);
+                fclose(f);
+            }
+            IDirect3DSurface9_UnlockRect(sys);
+        }
+    }
+    if (sys) IDirect3DSurface9_Release(sys);
+    IDirect3DSurface9_Release(bb);
+}
+
 static HRESULT WINAPI w_Present(IDirect3DDevice9 *d, const RECT *a, const RECT *b, HWND c, const RGNDATA *e)
 {
     LOCK();
-    if (ACTIVE) REC(ST_PRESENT, (uint32_t)g_frame);
+    if (ACTIVE) { save_reference(d, g_frame); REC(ST_PRESENT, (uint32_t)g_frame); }
     g_frame++;
     if (g_out && !g_done) {
         if (g_frame == g_first) {

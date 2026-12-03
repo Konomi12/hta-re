@@ -3,6 +3,7 @@
 // vertices, diffuse colour, one texture coordinate). Params live in the VS constant block:
 // c[0..3] = rows of (World*View*Proj)^T, c[4] = (rhw, has_color, vp_w, vp_h), c[5] = (vp_x, vp_y, 0, 0)
 layout(set = 0, binding = 0, std140) uniform VSConst { vec4 c[256]; } vc;
+layout(push_constant) uniform VK { layout(offset = 80) vec4 hp; } vk;
 layout(location = 0) in vec4 in_pos;
 layout(location = 1) in vec4 in_col;
 layout(location = 2) in vec4 in_tc;
@@ -19,6 +20,7 @@ void main() {
     } else {
         gl_Position = vec4(dot(p, vc.c[0]), dot(p, vc.c[1]), dot(p, vc.c[2]), dot(p, vc.c[3]));
     }
+    gl_Position.xy += vk.hp.xy * gl_Position.w;
     out_d0 = vc.c[4].y > 0.5 ? in_col : vec4(1.0);
     out_t0 = in_tc;
     out_fog = vec4(1.0);

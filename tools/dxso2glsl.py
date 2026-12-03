@@ -307,6 +307,14 @@ class Translator:
             e = f"vec4(lessThan({S(0)}, {S(1)}))"
         elif name == "sge":
             e = f"vec4(greaterThanEqual({S(0)}, {S(1)}))"
+        elif name == "expp" and self.major < 2:
+            # vs_1_1 partial-precision exp: (2^floor(x), frac(x), 2^x, 1) - often used to emulate frc
+            a = SS(0)
+            e = f"vec4(exp2(floor({a})), fract({a}), exp2({a}), 1.0)"
+        elif name == "logp" and self.major < 2:
+            # vs_1_1: (exponent, mantissa in [1,2), log2|x|, 1)
+            a = SS(0)
+            e = f"logp_({a})"
         elif name in ("exp", "expp"):
             e = f"vec4(exp2({SS(0)}))"
         elif name in ("log", "logp"):
@@ -421,6 +429,8 @@ class Translator:
         L += ["float rcp_(float x) { return x == 0.0 ? 3.0e38 : 1.0 / x; }",
               "float rsq_(float x) { x = abs(x); return x == 0.0 ? 3.0e38 : inversesqrt(x); }",
               "float log_(float x) { x = abs(x); return x == 0.0 ? -3.0e38 : log2(x); }",
+              "vec4 logp_(float x) { x = abs(x); if (x == 0.0) return vec4(-3.0e38, 1.0, -3.0e38, 1.0);"
+              " float e = floor(log2(x)); return vec4(e, x / exp2(e), log2(x), 1.0); }",
               "vec4 nrm_(vec4 v) { float l = dot(v.xyz, v.xyz); return l == 0.0 ? vec4(0.0) : v * inversesqrt(l); }",
               "vec4 lit_(vec4 s) { float d = max(s.x, 0.0); float p = clamp(s.w, -128.0, 128.0);"
               " return vec4(1.0, d, (s.x > 0.0) ? pow(max(s.y, 0.0), p) : 0.0, 1.0); }"]
@@ -445,6 +455,8 @@ class Translator:
                     pass
         if not self.is_ps:
             L.append("layout(location = 10) out vec4 out_fog;")
+            # D3D9 samples pixel centres at integer coordinates: shift by -0.5 px (host supplies hp)
+            L.append("layout(push_constant) uniform VK { layout(offset = 80) vec4 hp; } vk;")
         L.append("void main() {")
         if not self.is_ps:
             L.append("    out_fog = vec4(1.0);")
@@ -476,6 +488,7 @@ class Translator:
             L.append("    out_frag = col;")
         else:
             L.append("    gl_Position = out_pos;")
+            L.append("    gl_Position.xy += vk.hp.xy * gl_Position.w;")
             if "out_psize" in self.outputs:
                 L.append("    gl_PointSize = out_psize.x;")
         L.append("}")

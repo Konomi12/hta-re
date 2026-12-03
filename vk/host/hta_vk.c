@@ -742,9 +742,9 @@ static void init_pipeline_layout(void)
         b[2 + i] = (VkDescriptorSetLayoutBinding){(uint32_t)(2 + i), VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT};
     VkDescriptorSetLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 10, .pBindings = b};
     CHECK(vkCreateDescriptorSetLayout(dev, &lci, NULL, &dsl));
-    VkPushConstantRange pc = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, 64};
+    VkPushConstantRange pc[2] = {{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 80}, {VK_SHADER_STAGE_VERTEX_BIT, 80, 16}};
     VkPipelineLayoutCreateInfo pci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl,
-                                      .pushConstantRangeCount = 1, .pPushConstantRanges = &pc};
+                                      .pushConstantRangeCount = 2, .pPushConstantRanges = pc};
     CHECK(vkCreatePipelineLayout(dev, &pci, NULL, &playout));
     VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2 * 8192}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * 8192}};
     VkDescriptorPoolCreateInfo dci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 8192, .poolSizeCount = 2, .pPoolSizes = ps};
@@ -1076,7 +1076,11 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, 1, &set, 0, NULL);
 
     /* push constants: alpha test + fog */
-    struct { int32_t func; float ref; int32_t fog; float pad; float color[4]; int32_t cop, ca1, ca2, aop, aa1, aa2, has_tex, pad2; } pk = {0};
+    struct { int32_t func; float ref; int32_t fog; float pad; float color[4]; int32_t cop, ca1, ca2, aop, aa1, aa2, has_tex, pad2; float tf[4]; } pk = {0};
+    pk.tf[0] = ((rs[60] >> 16) & 0xFF) / 255.0f;
+    pk.tf[1] = ((rs[60] >> 8) & 0xFF) / 255.0f;
+    pk.tf[2] = (rs[60] & 0xFF) / 255.0f;
+    pk.tf[3] = ((rs[60] >> 24) & 0xFF) / 255.0f;
     pk.cop = tss[0][1]; pk.ca1 = tss[0][2]; pk.ca2 = tss[0][3];
     pk.aop = tss[0][4]; pk.aa1 = tss[0][5]; pk.aa2 = tss[0][6];
     pk.has_tex = cur_tex[0] != 0;
@@ -1089,6 +1093,10 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     pk.color[2] = (rs[34] & 0xFF) / 255.0f;
     pk.color[3] = 1.0f;
     vkCmdPushConstants(fcb, playout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pk, &pk);
+    /* D3D9 samples at integer pixel coords, Vulkan at +0.5: move geometry +0.5 px right/down */
+    float hp[4] = {vp[2] > 0 ? 1.0f / vp[2] : 0, vp[3] > 0 ? -1.0f / vp[3] : 0, 0, 0};
+    if (getenv("HTA_VK_NOHALFPX")) hp[0] = hp[1] = 0;
+    vkCmdPushConstants(fcb, playout, VK_SHADER_STAGE_VERTEX_BIT, 80, sizeof hp, hp);
 
     /* vertex streams */
     VkBuffer bufs[17];
