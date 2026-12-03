@@ -225,8 +225,52 @@ static void do_cursor(int i)
     if (g_log) fprintf(g_log, "# frame %ld: cursor %d,%d -> %s\n", g_frame, g_cur_x[i], g_cur_y[i], w ? "ok" : "no window");
 }
 
+/* ---- widescreen (Hor+): m198 = SetProjection(const float m[16]) ----
+ * Cameras build projections from data FovX/FovY (120/90) tuned for 4:3, so on
+ * wider screens the image stretches. Keep the vertical FOV and widen the
+ * horizontal one: m[0] *= (4/3) / aspect. Matrices that already match the
+ * screen aspect (a few render-to-texture paths use width/height) are left alone.
+ * We hand the renderer a corrected copy; the game's own matrix is untouched.
+ * HTA_WIDESCREEN=0 disables. */
+#define M_SET_PROJECTION 198
+static float g_proj_buf[8][16];
+static int g_proj_slot;
+static float g_aspect;
+static int g_widescreen = 1;
+
+static float screen_aspect(void *self)
+{
+    if (g_aspect > 0) return g_aspect;
+    IDirect3DDevice9 *dev = *(IDirect3DDevice9 **)((char *)self + DEVICE_OFFSET);
+    IDirect3DSurface9 *bb = NULL;
+    D3DSURFACE_DESC d;
+    if (dev && SUCCEEDED(IDirect3DDevice9_GetBackBuffer(dev, 0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) {
+        IDirect3DSurface9_GetDesc(bb, &d);
+        IDirect3DSurface9_Release(bb);
+        if (d.Height) g_aspect = (float)d.Width / (float)d.Height;
+        if (g_log) fprintf(g_log, "# backbuffer %ux%u aspect %.4f\n", d.Width, d.Height, g_aspect);
+    }
+    return g_aspect;
+}
+
+static void fix_projection(void *self, uint32_t *args)
+{
+    const float *m = (const float *)(uintptr_t)args[0];
+    if (!m) return;
+    if (m[3] != 0.0f || m[11] < 0.99f || m[11] > 1.01f || m[15] != 0.0f || m[0] <= 0.0f) return;
+    float aspect = screen_aspect(self);
+    if (aspect < 1.34f) return;                      /* 4:3 or narrower: nothing to do */
+    float ratio = m[5] / m[0];
+    if (ratio > aspect - 0.02f && ratio < aspect + 0.02f) return;  /* already screen-correct */
+    float *dst = g_proj_buf[g_proj_slot++ & 7];
+    memcpy(dst, m, sizeof(float) * 16);
+    dst[0] = m[0] * (4.0f / 3.0f) / aspect;
+    args[0] = (uint32_t)(uintptr_t)dst;              /* original reads our copy */
+}
+
 void __cdecl rnd_log_call(void *self, int idx, uint32_t *args)
 {
+    if (idx == M_SET_PROJECTION && g_widescreen) fix_projection(self, args);
     if (idx == M_PRESENT) {
         g_frame++;
         for (int i = 0; i < g_ncur; i++)
@@ -296,6 +340,10 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved)
         parse_keys_env();
         parse_mouse_env();
         parse_cursor_env();
+        {
+            char ws[8];
+            if (GetEnvironmentVariableA("HTA_WIDESCREEN", ws, sizeof ws) && ws[0] == '0') g_widescreen = 0;
+        }
         g_last_dump = GetTickCount();
     } else if (reason == DLL_PROCESS_DETACH) {
         dump_counts();
