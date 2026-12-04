@@ -124,3 +124,23 @@ Proxy (`proxy/`), format strumienia, mysz/wejście, wektory ruchu i DLSS poza in
 ## Ustalenia
 
 (uzupełniać w trakcie: parametry mgły gry, wybrane wartości domyślne, czasy, rozmiary bibliotek tekstur)
+
+### FX3a — biblioteka tekstur HD (offline)
+
+- `tools/texdump.py` (5 nagrań, ok. 5 s): **253 tekstury**, `out/texrep/src` 36 MB. Manifest ma dodatkowo
+  kolumny `atest` / `blend` (liczba rysowań z testem alfy / z mieszaniem, tekstura na stage 0).
+- `tools/texupscale.sh` (RTX 5080): **164 tekstury HD**, całość od zera 138 s (w tym Real-ESRGAN 39 s),
+  `out/texrep/hd` 491 MB PNG; rozpakowane z mipami ok. 1,8 GB w GPU (mieści się w limicie 3 GB).
+  Pamięć podręczna `out/texrep/work/x4` (467 MB) może być skasowana.
+- Wykluczone **89** (`out/texrep/exclude.txt`): 39 impostorów drzew, 28 HUD/interfejs, 11 map normalnych,
+  4 z napisami, 3 czcionki, 2 minimapy, 2 efekty (flara, dym).
+- **Wariant**: 70 % x4plus + 30 % oryginału (Lanczos), plus przywrócenie niskich częstotliwości
+  oryginału (rozmycie 3 teksele). Sam x4plus wygładzał piach i żwir i ochładzał kolory (kanał R średnio
+  o −3, najgorzej −7 z 255); po korekcie średni kolor różni się o ≤ 0,5. Inne warianty:
+  `BLEND=1.0 tools/texupscale.sh` itd. (bez ponownego liczenia na GPU).
+- Alfa: wycinanka = rysowana z testem alfy i mało wartości pośrednich (18 tekstur) — ostrzenie wokół
+  progu 105; pozostała alfa (miękkie krawędzie dróg, maski połysku) tylko Lanczos.
+- **Dla FX3b**: `exclude.txt` leży w `out/` (poza gitem). Impostory drzew (A8R8G8B8 256×256) gra renderuje
+  przy wczytaniu i ich hash zmienia się między uruchomieniami. Zrzut z `HTA_VK_TEXDUMP=1` trzeba dopisać do
+  `manifest.tsv` (z `atest`), a nowe mapy normalnych / HUD do `exclude.txt` — skrypt ich sam nie rozpoznaje.
+  Pokrycie wycinanek w mipach z blitów warto sprawdzić na liściach.
