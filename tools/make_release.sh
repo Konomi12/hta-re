@@ -14,10 +14,10 @@ make -s -C vk/host hta_vk DLSS_SDK=/nonexistent
 D=dist/hta-vk-$VER
 rm -rf "$D" && mkdir -p "$D"/{tools,proxy,notes,out,vk/host,vk/third_party/fsr1}
 cp LICENSE README.md "$D/"
-cp tools/{common.sh,install_game.sh,play_vulkan.sh,prefix_setup.py,apply_render_scale.py,add_import.py,dxso2glsl.py} "$D/tools/"
+cp tools/{common.sh,install_game.sh,play_vulkan.sh,prefix_setup.py,apply_render_scale.py,add_import.py,dxso2glsl.py,texdump.py,texupscale.sh} "$D/tools/"
 cp proxy/{dxrender9.dll,input_di8.dll,htamod.dll} "$D/proxy/"
 cp notes/irenderer_vtable.tsv "$D/notes/"
-cp out/{ffp.vert.spv,ffp.frag.spv,flat.spv,fsr_easu.spv,fsr_rcas.spv} "$D/out/"
+for f in $(sed -n 's/^SPV = //p' vk/host/Makefile); do cp "vk/host/$f" "$D/out/"; done   # every shader the host loads (RT, fog, grading, DLSS MVs)
 cp vk/host/hta_vk "$D/vk/host/"
 cp vk/third_party/fsr1/LICENSE.txt "$D/vk/third_party/fsr1/"
 make -s -C vk/host hta_vk >/dev/null 2>&1 || true   # rebuild the local DLSS-enabled binary
