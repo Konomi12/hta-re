@@ -49,7 +49,7 @@ void main() {
         else occ = pc.foliage * (1.0 - transmittance(o, s, tmin, pc.radius));
         // only surfaces of the opaque scene: leaves have noise for normals, the sky is a depth-only wall.
         // Asked only when something was hit.
-        if (occ > 0.0 && trace(vec3(0.0), dir, 0.99 * z, 1.01 * z, MASK_SCENE, false) < 0.0) occ = 0.0;
+        if (occ > 0.0 && trace(vec3(0.0), dir, 0.99 * z, 1.01 * z, MASK_SURFACE, false) < 0.0) occ = 0.0;
         vis = 1.0 - occ * (1.0 - smoothstep(AO_FADE, AO_FAR, z));
     }
     imageStore(raw_img, p, vec4(vis, 0.0, 0.0, 0.0));

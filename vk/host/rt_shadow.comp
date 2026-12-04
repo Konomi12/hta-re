@@ -19,6 +19,7 @@ layout(push_constant) uniform PC {
     float jx, jy;  // DLSS jitter of this frame in pixels (0 without DLSS)
     uint w, h, nwall, flags; // flags: 1 write the mask
     float foliage; // strength of the shadows of cut-outs, relative to the others
+    vec4 up;       // world up in view space
 } pc;
 
 const uint LIT = 0u, SHADOW = 1u, AWAY = 2u, WALL = 3u, NODEPTH = 4u, NOTCAPTURED = 5u, FOLIAGE = 6u; // mask codes
@@ -30,8 +31,26 @@ const uint LIT = 0u, SHADOW = 1u, AWAY = 2u, WALL = 3u, NODEPTH = 4u, NOTCAPTURE
 
 #include "rt_depth.glsl"
 
+// Shadows of distant things are left out: there the terrain's coarse triangles shadow each other in
+// hard polygons, and the game has its own light and shade baked in.
+#ifndef FAR_FADE0
+#define FAR_FADE0 120.0
+#endif
+#ifndef FAR_FADE1
+#define FAR_FADE1 220.0
+#endif
+const float CUT_SELF = 1.5; // grass and leaves ignore cut-outs this close: their own tuft or branch
+
+// is the pixel a blade of grass, a leaf, a fence: an alpha tested card at exactly this depth, standing
+// free? A card lying on a surface (the emblem on the truck's door) is lit like that surface.
+bool on_cutout(vec3 dir, float z) {
+    if (!(trace(vec3(0.0), dir, 0.998 * z - 0.02, 1.002 * z + 0.02, MASK_CUTOUT, false) >= 0.0)) return false;
+    float eps = 0.002 * z + 0.3; // along the view ray: a blade a hand above the ground is far more than this in front of it
+    return trace(vec3(0.0), dir, z - eps, z + eps, MASK_SURFACE, false) < 0.0;
+}
+
 // is there opaque scene geometry where the depth buffer says the surface is? (primary ray, dir.z = 1)
-bool surface_in_tlas(vec3 dir, float z) { return trace(vec3(0.0), dir, 0.99 * z, 1.01 * z, MASK_SCENE, false) >= 0.0; }
+bool surface_in_tlas(vec3 dir, float z) { return trace(vec3(0.0), dir, 0.99 * z, 1.01 * z, MASK_SURFACE, false) >= 0.0; }
 
 uint shade(ivec2 p) {
     float d = texelFetch(depth_tex, p, 0).r;
@@ -40,24 +59,28 @@ uint shade(ivec2 p) {
     vec3 dir = ray_dir(p), c = dir * z;
     // for the mask only: label the sky (the lit path below does not need to know)
     if ((pc.flags & 1u) != 0u && on_wall(dir, z) && !surface_in_tlas(dir, z)) return WALL;
-    vec3 n = depth_normal(p, c);
+    float reach = 1.0 - smoothstep(FAR_FADE0, FAR_FADE1, z);
+    if (reach <= 0.0) return LIT;
+    // Cut-outs have noise for depth normals: they are lit as if they were the ground they stand on, so
+    // a shadow falls on the tufts as it does between them.
+    bool cutout = on_cutout(dir, z);
+    vec3 n = cutout ? pc.up.xyz : depth_normal(p, c);
     if (n == vec3(0.0)) return AWAY;
     float ndl = dot(n, pc.sun.xyz);
     if (ndl <= 0.0) return AWAY; // turned away from the sun: the game's own lighting already has it dark
     // opaque geometry blocks the sun completely; cut-outs (leaves) only let part of the light through
-    vec3 o = c + n * (0.001 * z + 0.03);
+    vec3 o = c + n * (0.001 * z + (cutout ? 0.05 : 0.03));
     float tmin = 0.002 * z + 0.05, T = 0.0;
     bool opaque = trace(o, pc.sun.xyz, tmin, 5000.0, MASK_SCENE, false) >= 0.0;
     if (!opaque) {
-        T = transmittance(o, pc.sun.xyz, tmin, 5000.0);
+        T = transmittance(o, pc.sun.xyz, cutout ? max(tmin, CUT_SELF) : tmin, 5000.0);
         if (T > 0.99 || !(pc.foliage > 0.0)) return LIT;
     }
-    // Darken only surfaces of the opaque scene. This leaves out the sky (its depth is the depth-only
-    // wall) and cut-outs (they cast shadows but do not receive them: their depth-derived normals are
-    // noise and would speckle them). Asked only after a shadow hit, so lit pixels cost one ray.
-    if (!surface_in_tlas(dir, z)) return NOTCAPTURED;
+    // Darken only what is known to be there: surfaces of the opaque scene, blended ones, and cut-outs.
+    // This leaves out the sky (its depth is the depth-only wall). Asked only after a shadow hit.
+    if (!cutout && !surface_in_tlas(dir, z)) return NOTCAPTURED;
     vec4 col = imageLoad(img, p);
-    float amount = pc.sun.w;
+    float amount = pc.sun.w * reach;
     if (!opaque) {
         // The game bakes its own shadows under trees into the terrain: foliage shadows are weaker and
         // fade out where the surface is already dark, so the two do not pile up. `col` is the BGRA
@@ -65,8 +88,9 @@ uint shade(ivec2 p) {
         float luma = dot(col.rgb, vec3(0.114, 0.587, 0.299));
         amount *= pc.foliage * (1.0 - T) * smoothstep(LUMA_DARK, LUMA_LIT, luma);
     }
-    // fade in over grazing angles, so there is no hard step next to the surfaces turned away
-    float f = 1.0 - amount * smoothstep(0.0, 0.15, ndl);
+    // fade in over grazing angles, so there is no hard step next to the surfaces turned away; wider with
+    // distance, where the normal is that of one large triangle of the terrain
+    float f = 1.0 - amount * smoothstep(0.0, mix(0.15, 0.45, smoothstep(30.0, 100.0, z)), ndl);
     imageStore(img, p, vec4(col.rgb * f, col.a));
     return opaque ? SHADOW : FOLIAGE | (uint(clamp(amount / max(pc.sun.w, 1e-3), 0.0, 1.0) * 255.0) << 8);
 }

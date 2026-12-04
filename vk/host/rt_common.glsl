@@ -7,7 +7,8 @@ layout(set = 1, binding = 1, std430) readonly buffer CutGeoms { CutInfo g[]; } c
 layout(set = 1, binding = 2, std430) readonly buffer CutUv { vec2 v[]; } uvs;
 layout(set = 1, binding = 3, std430) readonly buffer CutIdx { uint v[]; } cut_idx;
 
-const uint MASK_SCENE = 0x01u, MASK_CUTOUT = 0x02u;
+// scene: opaque; cut-outs: alpha tested; receivers: blended surfaces, which only tell what a pixel is
+const uint MASK_SCENE = 0x01u, MASK_CUTOUT = 0x02u, MASK_RECV = 0x04u, MASK_SURFACE = 0x05u;
 #ifndef FOLIAGE_TEXELS
 #define FOLIAGE_TEXELS 48.0
 #endif

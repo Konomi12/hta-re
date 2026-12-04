@@ -2300,6 +2300,9 @@ static int g_rtdbg_pending;
 #define RT_KIND_SCENE 0  /* in the TLAS */
 #define RT_KIND_WALL 1   /* depth-only wall: never in the TLAS, its pixels are recognised by it */
 #define RT_KIND_CUTOUT 2 /* alpha-tested: a second BLAS whose hits are confirmed by the shader */
+#define RT_KIND_RECV 3   /* alpha-blended with depth write (road strips, patches lying on the terrain): its own
+                            BLAS, not an occluder - rays only use it to recognise the surface of a pixel */
+#define RT_BLAS 3        /* scene, cut-outs, receivers */
 #define RT_MAX_WALL 64u  /* wall triangles kept for the shaders */
 typedef struct { uint32_t first_slot, nverts, first_index, nindices, kind, tex, alpha; } rt_geom; /* tex/alpha: cut-outs */
 /* textures of this frame's cut-outs (index = rt_geom.tex); the views stay alive until the frame is done */
@@ -2401,6 +2404,9 @@ static void rt_capture_draw(int32_t rt[4], uint32_t pt, int indexed, int32_t bas
         kind = RT_KIND_CUTOUT;
         alpha = (rs[24] & 0xFF) | (rs[25] == 7 ? 256u : 0u);
     }
+    /* Blended surfaces lie just above the ground and are see-through at their edges: as occluders they
+       put black holes along the roads. Checked after the cut-outs, which may blend too. */
+    if (kind == RT_KIND_SCENE && rs[27]) kind = RT_KIND_RECV;
     if (vp[0] != 0 || vp[1] != 0 || vp[2] != (float)bb_w || vp[3] != (float)bb_h || vp[4] != 0 || vp[5] != 1) { g_rt_skip.viewport++; return; }
     uint32_t nelem = prim_vertices(pt, count); /* vertices / indices the draw consumes */
     uint32_t nv = indexed ? num_vertices : nelem;
@@ -2851,7 +2857,7 @@ typedef struct {
     VkAccelerationStructureKHR as;
     VkDeviceAddress addr;
 } rt_as;
-static rt_as g_blas[2], g_tlas; /* g_blas[1]: cut-outs (debug) */
+static rt_as g_blas[RT_BLAS], g_tlas; /* scene, cut-outs, receivers */
 static buffer_t g_rt_view, g_rt_scratch, g_rt_instances;
 static buffer_t g_rt_wallbuf; /* the wall triangles' slots for the shaders */
 static buffer_t g_cut_info;    /* per geometry of the cut-out BLAS: first_slot, first_index, texture, alpha test */
@@ -2931,7 +2937,7 @@ static void rt_as_init(void)
     rt_compute("rt_xform.spv", t, 2, 20, &g_xform_pipe, &g_xform_layout, &g_xform_set, VK_NULL_HANDLE);
     g_rt_view = make_buffer((VkDeviceSize)RT_MAX_VERTS * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
                                                                  VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, 0);
-    g_rt_instances = make_buffer(2 * sizeof(VkAccelerationStructureInstanceKHR),
+    g_rt_instances = make_buffer(RT_BLAS * sizeof(VkAccelerationStructureInstanceKHR),
                                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, 1);
     g_rt_wallbuf = make_buffer(RT_MAX_WALL * 3 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1);
     g_cut_info = make_buffer((VkDeviceSize)RT_MAX_GEOMS * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1);
@@ -3021,9 +3027,9 @@ static void rt_bind_cutouts(VkPipelineLayout layout)
 }
 
 /* what the build of one BLAS needs: geometries of one kind, within the device limits */
-static VkAccelerationStructureGeometryKHR g_as_geo[2][RT_MAX_GEOMS];
-static VkAccelerationStructureBuildRangeInfoKHR g_as_range[2][RT_MAX_GEOMS];
-static uint32_t g_as_prims[2][RT_MAX_GEOMS];
+static VkAccelerationStructureGeometryKHR g_as_geo[RT_BLAS][RT_MAX_GEOMS];
+static VkAccelerationStructureBuildRangeInfoKHR g_as_range[RT_BLAS][RT_MAX_GEOMS];
+static uint32_t g_as_prims[RT_BLAS][RT_MAX_GEOMS];
 
 static uint32_t rt_collect(int b, int kind, uint32_t *tris)
 {
@@ -3061,9 +3067,10 @@ static void rt_build(void)
     rt_as_init();
     end_pass();
     g_rt_as_dropped = 0;
-    uint32_t tris[2] = {0, 0}, ngeo[2];
-    ngeo[0] = rt_collect(0, RT_KIND_SCENE, &tris[0]);
-    ngeo[1] = rt_collect(1, RT_KIND_CUTOUT, &tris[1]);
+    uint32_t tris[RT_BLAS] = {0}, ngeo[RT_BLAS];
+    static const int kinds[RT_BLAS] = {RT_KIND_SCENE, RT_KIND_CUTOUT, RT_KIND_RECV};
+    static const uint32_t masks[RT_BLAS] = {0x01, 0x02, 0x04}; /* MASK_* in rt_common.glsl */
+    for (int b = 0; b < RT_BLAS; b++) ngeo[b] = rt_collect(b, kinds[b], &tris[b]);
     g_rt_as_geoms = ngeo[0];
     g_rt_as_tris = tris[0];
     if (!ngeo[0]) return;
@@ -3087,11 +3094,11 @@ static void rt_build(void)
     rt_timestamp(1);
     ckpt(fcb, CK_AS_BUILD, g_rt_as_tris);
     /* BLAS(es) and TLAS: sizes first, so every buffer is in place before anything is recorded */
-    VkAccelerationStructureBuildGeometryInfoKHR info[3];
-    VkAccelerationStructureBuildSizesInfoKHR size[3];
-    int nblas = ngeo[1] ? 2 : 1;
-    VkDeviceSize scratch = 0;
-    for (int b = 0; b < nblas; b++) {
+    VkAccelerationStructureBuildGeometryInfoKHR info[RT_BLAS + 1]; /* the last one: the TLAS */
+    VkAccelerationStructureBuildSizesInfoKHR size[RT_BLAS + 1];
+    VkDeviceSize scratch = 0, blas_scratch = 0, at[RT_BLAS];
+    for (int b = 0; b < RT_BLAS; b++) {
+        if (!ngeo[b]) continue;
         info[b] = (VkAccelerationStructureBuildGeometryInfoKHR){
             VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR, .type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR,
             .flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR, .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
@@ -3099,43 +3106,53 @@ static void rt_build(void)
         size[b] = (VkAccelerationStructureBuildSizesInfoKHR){VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
         pfn_as_sizes(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info[b], g_as_prims[b], &size[b]);
         rt_as_reserve(&g_blas[b], VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, size[b].accelerationStructureSize);
-        if (size[b].buildScratchSize > scratch) scratch = size[b].buildScratchSize;
+        at[b] = blas_scratch; /* each BLAS its own part of the scratch buffer: they are built together */
+        VkDeviceSize al = g_rt_scratch_align > 256 ? g_rt_scratch_align : 256;
+        blas_scratch += (size[b].buildScratchSize + al - 1) / al * al;
+        scratch = blas_scratch;
     }
     VkAccelerationStructureGeometryKHR tg = {
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR, .geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR,
         .geometry.instances = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR, .data.deviceAddress = rt_address(g_rt_instances.buf)}};
-    info[2] = (VkAccelerationStructureBuildGeometryInfoKHR){
+    info[RT_BLAS] = (VkAccelerationStructureBuildGeometryInfoKHR){
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR, .type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
         .flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR, .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         .geometryCount = 1, .pGeometries = &tg};
-    uint32_t ninst = (uint32_t)nblas;
-    size[2] = (VkAccelerationStructureBuildSizesInfoKHR){VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
-    pfn_as_sizes(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info[2], &ninst, &size[2]);
-    rt_as_reserve(&g_tlas, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, size[2].accelerationStructureSize);
-    if (size[2].buildScratchSize > scratch) scratch = size[2].buildScratchSize;
+    uint32_t ninst = 0;
+    for (int b = 0; b < RT_BLAS; b++) ninst += ngeo[b] != 0;
+    size[RT_BLAS] = (VkAccelerationStructureBuildSizesInfoKHR){VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+    pfn_as_sizes(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info[RT_BLAS], &ninst, &size[RT_BLAS]);
+    rt_as_reserve(&g_tlas, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, size[RT_BLAS].accelerationStructureSize);
+    if (size[RT_BLAS].buildScratchSize > scratch) scratch = size[RT_BLAS].buildScratchSize;
     VkDeviceAddress sa = rt_scratch(scratch);
     VkAccelerationStructureInstanceKHR *in = g_rt_instances.map; /* written by the host before the submit */
-    for (int b = 0; b < nblas; b++) {
-        in[b] = (VkAccelerationStructureInstanceKHR){.transform = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}},
-                                                     .mask = b ? RT_MASK_CUTOUT : RT_MASK_SCENE,
-                                                     .flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR,
-                                                     .accelerationStructureReference = g_blas[b].addr};
+    for (int b = 0, k = 0; b < RT_BLAS; b++) {
+        if (!ngeo[b]) continue;
+        in[k++] = (VkAccelerationStructureInstanceKHR){.transform = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}},
+                                                       .mask = masks[b],
+                                                       .flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR,
+                                                       .accelerationStructureReference = g_blas[b].addr};
         info[b].dstAccelerationStructure = g_blas[b].as;
-        info[b].scratchData.deviceAddress = sa;
-        const VkAccelerationStructureBuildRangeInfoKHR *pr = g_as_range[b];
-        pfn_as_build(fcb, 1, &info[b], &pr);
-        /* the scratch buffer is shared by the builds, and the TLAS reads the BLASes */
-        rt_barrier(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
-                   VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                   VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+        info[b].scratchData.deviceAddress = sa + at[b];
     }
+    /* one command for all BLASes: the GPU builds them side by side */
+    VkAccelerationStructureBuildGeometryInfoKHR binfo[RT_BLAS];
+    const VkAccelerationStructureBuildRangeInfoKHR *brange[RT_BLAS];
+    uint32_t nbuild = 0;
+    for (int b = 0; b < RT_BLAS; b++)
+        if (ngeo[b]) { binfo[nbuild] = info[b]; brange[nbuild++] = g_as_range[b]; }
+    pfn_as_build(fcb, nbuild, binfo, brange);
+    /* the TLAS reads the BLASes and reuses the scratch buffer */
+    rt_barrier(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+               VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+               VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
     rt_timestamp(2);
     ckpt(fcb, CK_TLAS_BUILD, ninst);
-    info[2].dstAccelerationStructure = g_tlas.as;
-    info[2].scratchData.deviceAddress = sa;
+    info[RT_BLAS].dstAccelerationStructure = g_tlas.as;
+    info[RT_BLAS].scratchData.deviceAddress = sa;
     VkAccelerationStructureBuildRangeInfoKHR tr = {.primitiveCount = ninst};
     const VkAccelerationStructureBuildRangeInfoKHR *ptr = &tr;
-    pfn_as_build(fcb, 1, &info[2], &ptr);
+    pfn_as_build(fcb, 1, &info[RT_BLAS], &ptr);
     rt_barrier(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR);
     rt_timestamp(3);
@@ -3338,7 +3355,7 @@ static void rt_shadows(void)
         VkDescriptorType t[7] = {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                  VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
-        rt_compute("rt_shadow.spv", t, 7, 72, &g_shadow_pipe, &g_shadow_layout, &g_shadow_set, g_cut_dsl);
+        rt_compute("rt_shadow.spv", t, 7, 96, &g_shadow_pipe, &g_shadow_layout, &g_shadow_set, g_cut_dsl);
         g_shadow_nomask = make_buffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
     }
     end_pass();
@@ -3384,9 +3401,11 @@ static void rt_shadows(void)
         {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_shadow_set, .dstBinding = 5, .descriptorCount = 1,
          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &bi[2]}};
     vkUpdateDescriptorSets(dev, 6, w, 0, NULL);
-    struct { float sun[4]; float p00, p11, p20, p21, p22, p32, jx, jy; uint32_t w, h, nwall, flags; float foliage; } pc = {
+    struct { float sun[4]; float p00, p11, p20, p21, p22, p32, jx, jy; uint32_t w, h, nwall, flags; float foliage, pad[3], up[4]; } pc = {
         {-sun[0], -sun[1], -sun[2], strength}, g_cam_proj[0], g_cam_proj[5], g_cam_proj[8], g_cam_proj[9], g_cam_proj[10], g_cam_proj[14],
         g_dlss_on ? g_jx : 0.0f, g_dlss_on ? g_jy : 0.0f, bb_w, bb_h, g_rt_nwall, dump ? 1u : 0u, rt_foliage_strength()};
+    static const float world_up[3] = {0, 1, 0};
+    rt_dir_view(world_up, pc.up);
     vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_shadow_pipe);
     vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_shadow_layout, 0, 1, &g_shadow_set, 0, NULL);
     rt_bind_cutouts(g_shadow_layout);

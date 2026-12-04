@@ -276,6 +276,23 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
   czeka na wątek, więc obraz nie zależy od czasu; `HTA_VK_HDLOG=1` wypisuje hash każdej tekstury.
 - `HTA_VK_TEXDUMP=1`: tekstury bez zamiennika trafiają do `out/texrep/src/` i `manifest.tsv`.
 
+### Ray tracing — poprawki po teście na zapisie „bledy rt” (r1m1)
+
+- **Rysowania z mieszaniem alfa i zapisem głębi** (paski drogi, łaty na terenie; w zapisie ok. 11 %
+  rysowań sceny) są w osobnym BLAS „odbiorców” (`MASK_RECV`): przyjmują cień i AO, ale ich nie
+  rzucają. Jako zwykłe nieprzezroczyste dawały rząd czarnych plam wzdłuż dróg; samo usunięcie ich
+  z RT kasowało cień ciężarówki (to one są widoczną nawierzchnią). Przewody rysowane z mieszaniem nie
+  rzucają już cienia.
+- **Wycinanki stojące wolno** (kępy, liście, płoty; z zapisem głębi) przyjmują cień z normalną „góra
+  świata”, a wycinanki bliżej niż 1,5 jednostki ich nie cieniują. Wycinanka leżąca na powierzchni
+  (emblemat na drzwiach) jest oświetlana jak ta powierzchnia. Trawa rysowana bez zapisu głębi ciemnieje
+  razem z ziemią — bez zmian.
+- **Dal**: cienie od słońca zanikają między 120 a 220 jednostkami, a przejście przy kątach stycznych
+  poszerza się z odległością (0,15 → 0,45). Wcześniej duże trójkąty gór wpadały w cień całymi płatami.
+- Wszystkie BLAS budowane są jednym `vkCmdBuildAccelerationStructuresKHR` (każdy z własnym fragmentem
+  scratcha): budowa ok. 0,4–0,5 ms zamiast 0,7–0,8.
+- `tools/load_save.sh <slot> <sekundy> [klatki]` wczytuje zapis bez udziału człowieka.
+
 ### Diagnostyka awarii GPU
 
 - `VK_NV_device_diagnostic_checkpoints` (jeśli jest): znaczniki w buforach komend — początek

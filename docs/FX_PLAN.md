@@ -237,3 +237,22 @@ Proxy (`proxy/`), format strumienia, mysz/wejście, wektory ruchu i DLSS poza in
   (`HTA_VK_HDTEX_MB`) licznik „over the limit” w logu trzeba obserwować.
 - Tekstury spoza nagrań nie mają informacji o teście alfy: za wycinankę uznawane są tylko te z wyraźnie
   dwuwartościową alfą.
+
+## Poprawki po teście użytkownika (zapisy „bledy rt” i „spadek klatek”)
+
+- Obrazy: `out/bledy_rt/przed_po.png` (3 ujęcia z zapisu 00000003), `out/bledy_rt/trawa_TEST_*.png`
+  (wymuszone słońce). Nagrania: `out/save_bledy_stream{,2,3}/`, `out/save_spadek_stream/`.
+- Czarne plamy na drodze i płaty na górach: na tych ujęciach zniknęły; cienie ciężarówki, budynków
+  i płotu zostały. Szczegóły: `docs/VULKAN_RENDERER.md`, „poprawki po teście”.
+- **Trawa**: błędu „kępy nie przyjmują cienia” nie udało się odtworzyć — w nagraniach trawa przy ziemi
+  jest rysowana bez zapisu głębi i ciemnieje z ziemią. Poprawka obejmuje wycinanki z zapisem głębi
+  (sprawdzona na drzewach i naklejkach), do potwierdzenia przez użytkownika w miejscu błędu.
+- **Spadek klatek** (slot 00000002, na żywo, 2560×1440, DLAA): bez efektów ok. 208–231 fps, ze
+  wszystkimi ok. 105–120 fps; bez przycięć w trakcie gry. Koszt: ray tracing i mgła ok. 2,5 ms GPU,
+  do tego DLSS i przechwytywanie geometrii na CPU; CPU hosta i GPU pracują po sobie (jedna klatka w
+  locie). Po zmianach przy podobnej liczbie rysowań: 121 fps zamiast 115, RT 2,5 ms zamiast 2,9.
+  Zapis powstał przed dodaniem efektów wizualnych, więc pierwotnej przyczyny pomiar nie przesądza.
+  Większy zysk dałoby nakładanie CPU i GPU (dwie klatki w locie) — osobne zadanie.
+- **Testy**: regresja PASS; DLSS bez RT wobec `out/dt5/perf_new` 300/300; bez RT i mgły bajt w bajt
+  jak w 85c2a8b; 0 błędów walidacji (lavapipe i RTX); migotanie z DLSS bez zmian (0,374 → 0,371);
+  brak nowych Xid; ustawienia i profile gry przywrócone.

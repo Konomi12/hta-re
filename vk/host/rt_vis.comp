@@ -25,10 +25,10 @@ void main() {
     if (d < 1.0) {
         float z = pc.p32 / (d - pc.p22);
         // nearest hit of the scene and of the cut-outs (alpha tested), as the rasterizer would see them
-        float t = trace(vec3(0.0), dir, 0.5, 1.0e5, MASK_SCENE | MASK_CUTOUT, true);
+        float t = trace(vec3(0.0), dir, 0.5, 1.0e5, MASK_SCENE | MASK_CUTOUT | MASK_RECV, true);
         bool hit = t >= 0.0;
         if (hit && abs(t - z) <= 0.01 * z)
-            code = trace(vec3(0.0), dir, 0.99 * z, 1.01 * z, MASK_SCENE, false) >= 0.0 ? MATCH : MATCH_CUTOUT;
+            code = trace(vec3(0.0), dir, 0.99 * z, 1.01 * z, MASK_SURFACE, false) >= 0.0 ? MATCH : MATCH_CUTOUT;
         else if (hit && t < z) code = NEARER;
         else if (on_wall(dir, z)) code = hit ? WALL_BEHIND : WALL;
         else code = MISSING;
