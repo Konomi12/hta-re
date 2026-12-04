@@ -1,0 +1,126 @@
+# Efekty wizualne — plan (mgła wolumetryczna + promienie słońca, korekcja kolorów, tekstury HD)
+
+Plan wykonawczy w tej samej formie co `docs/RT_PLAN.md`: etapy, kryteria „gotowe”, czego nie ruszać.
+Etapy robione po kolei; po każdym przegląd i test na żywo przez prowadzącego (Opus).
+
+**Zasada nadrzędna od użytkownika: efekt ma być wyraźny, ale nie może zniszczyć klimatu gry**
+(spłowiała, ciepła, postapokaliptyczna paleta, lekko zamglone dale). Dlatego:
+- każdy efekt ma w menu F1 „wył.” i siłę 0..10; **domyślnie umiarkowanie** (ok. 4–5 / 10);
+- przy domyślnych ustawieniach średnia jasność sceny nie zmienia się o więcej niż ~5 %, a odcień nie
+  przesuwa się wyraźnie (wyjątek: świadomie wybrany styl kolorów);
+- wyłączony efekt = obraz bajt w bajt jak przed zmianą (regresja + `cmp` DLSS z `out/dt5/perf_new`).
+
+Zasady bezpieczeństwa z `docs/RT_PLAN.md` sekcja 0 obowiązują w całości, plus:
+- obrazy i bufory wymieniane w trakcie klatki tylko przez `image_retire()` / listę dead,
+  nigdy natychmiastowe `vkDestroy*` + `vkDeviceWaitIdle`;
+- replaye nie pokrywają resetu DLSS ani zmian rozmiaru — test na żywo z `HTA_VK_VALIDATE=1` robi Opus;
+- nagrania: `game/hta_stream.bin`, `out/pan_stream`, `out/drive_stream`, `out/start_stream`
+  (1420 klatek od startu gry: intro + menu; replay bez zapisu klatek → katalog wyjściowy `/nonexistent/x`).
+
+---
+
+## FX1 — mgła wolumetryczna i promienie słońca (god rays)
+
+Cel: snopy światła przez korony drzew i między budynkami, delikatna mgła przy ziemi i w dali,
+lekka poświata wokół słońca. Korzysta z TLAS z ray tracingu (cienie promieni).
+
+1. **Miejsce w potoku**: `scene_end()`, po cieniach/AO RT, przed DLSS; na `color`
+   (rozdzielczość renderowania). Działa z DLSS i bez.
+2. **Marsz promienia** w compute (`fx_fog.comp`) w **ćwiartce rozdzielczości** (pół szerokości,
+   pół wysokości): od kamery do `min(głębia, zasięg mgły)`, 16–24 kroki z przesunięciem
+   (blue noise / Halton z indeksem klatki). W każdym kroku:
+   - gęstość: mgła wysokościowa (wykładnicza, gęstsza nisko — „góra świata” znana z etapu 1 RT)
+     + stała bazowa;
+   - widoczność słońca: `rayQuery` do słońca (jak cienie: nieprzezroczyste = 0, wycinanki =
+     przepuszczalność z mipa jak w 6b, limit iteracji);
+   - rozpraszanie: funkcja fazy Henyey-Greenstein (g ≈ 0,5–0,7: mocniej patrząc w stronę słońca).
+3. **Kolor**: rozpraszanie zabarwione kolorem mgły gry (D3DRS_FOGCOLOR `rs[34]`, gdy mgła gry jest
+   włączona; inaczej ciepły szary dobrany do nieba) i kolorem słońca (diffuse światła słońca).
+   Zasięg/gęstość bazowa wyprowadzone z parametrów mgły gry (`rs[36]` FOGSTART, `rs[37]` FOGEND,
+   `rs[38]` DENSITY jako float), jeśli są ustawione — mgła gry zostaje, nasza ją uzupełnia.
+4. **Odszumianie**: akumulacja czasowa przez wektory ruchu (`g_mv`, liczone gdy efekt włączony —
+   jak w RTAO) + odrzucanie po głębi; złożenie do pełnej rozdzielczości bilateralnie po głębi
+   (żadnych „halo” na krawędziach budynków).
+5. **Kompozycja**: `color = color * T + inscatter` (T = przepuszczalność). Niebo (ściana nieba z etapu
+   RT 2/3) dostaje tylko poświatę wokół słońca, ograniczoną; nie rozjaśniać całego nieba.
+6. **Bez RT** (karta bez ray query): sama mgła wysokościowa bez snopów (bez `rayQuery`).
+   Gdy `rt=0`, a mgła włączona — TLAS trzeba i tak budować (koszt ~0,5–0,9 ms), opisać w menu.
+7. **Menu F1 / cfg**: „Mgla i promienie: N / 10” (0 = wył.), cfg `fog=`; env `HTA_VK_FOG` dla testów.
+
+Gotowe: obrazy przed/po w `out/fx1/` (wioska — snopy między budynkami, droga przez drzewa, dal);
+koszt ≤ 1,5 ms przy 2560×1418 (RTX, zapytania timestamp); stabilność w ruchu na `out/pan_stream`
+(średnia różnica kolejnych klatek nie rośnie wyraźnie względem efektu wył.); jasność średnia przy
+domyślnej sile w granicy +5 %; wył. = bajt w bajt; 0 błędów walidacji; 0 Xid.
+
+## FX2 — korekcja kolorów i tone mapping
+
+Gra renderuje w 8 bitach (LDR) — to korekcja wyglądu, nie pełny HDR.
+
+1. **Miejsce**: `scene_end()` na końcu łańcucha (po mgle, przed DLSS) — tylko scena 3D, **bez HUD**.
+2. **Operacje** w jednym compute z tablicą LUT 3D (32³, RGBA8 albo RGBA16F), generowaną na CPU:
+   łagodna krzywa „filmowa” (S-curve kontrastu w liniowym), saturacja/vibrance, temperatura i tint,
+   podniesienie cieni / przytrzymanie świateł. Sterowanie: styl + siła (mieszanie z oryginałem).
+3. **Style** (menu „Kolory”): `oryginal` (wył.), `naturalny` (domyślny przy włączeniu: delikatnie
+   więcej kontrastu i głębi kolorów, zachowany ciepły odcień gry), `cieply` (pustynny, złoto-brązowy),
+   `chlodny` (stalowy, bardziej ponury). Do tego wczytanie własnej LUT `.cube` z
+   `game/mods/<mod>/lut.cube` lub `out/lut.cube` (styl `wlasny`), jeśli plik istnieje.
+4. Menu F1 / cfg: `grade=` (styl), `grade_str=` (0..10).
+
+Gotowe: obrazy wszystkich stylów na 3 scenach w `out/fx2/`; koszt ≤ 0,3 ms; `oryginal` = bajt w bajt;
+przy `naturalny` jasność średnia ±5 %, brak przepaleń (piksele 255 nie przybywa > 0,5 % obrazu).
+
+## FX3 — tekstury HD (AI upscaling ×4)
+
+Tekstury są podmieniane **po stronie hosta** po haszu danych (jak w Remixie), więc nie trzeba znać
+formatów plików gry. **Przetworzone tekstury pochodzą z plików gry — nigdy nie trafiają do git ani do
+wydań** (`out/` i `ext/` są w `.gitignore`; w repo tylko narzędzia).
+
+### FX3a — narzędzia offline (osobna sesja, równolegle; dotyka tylko `tools/`, `ext/`, `out/texrep*`)
+
+1. `tools/texdump.py <strumień>...`: z rekordów `ST_DEF_TEX` + `ST_TEX_LEVEL` (poziom 0, face 0)
+   wyciąga tekstury 2D, dekoduje formaty (DXT1/3/5, A8R8G8B8, X8R8G8B8, R5G6B5, X1R5G5B5,
+   A1R5G5B5, A4R4G4B4, L8, A8L8, A8) do RGBA PNG: `out/texrep/src/<hash>.png` + `manifest.tsv`
+   (hash, w, h, format D3D, ma alfę, liczba wystąpień, z którego nagrania).
+   **Hash (wspólny z hostem, nie zmieniać):** FNV-1a 64-bit po kolejno: `format` (u32 LE), `w`, `h`
+   (u32 LE), potem bajty poziomu 0 **ciasno upakowane** (wiersze bez paddingu `pitch`: dla DXT
+   `ceil(w/4)` bloków × 8/16 B na wiersz bloków, `ceil(h/4)` wierszy; dla pozostałych `w * bpp`
+   na wiersz, `h` wierszy). Zapis 16 cyfr hex małymi literami.
+   Źródła: wszystkie nagrania z listy wyżej. Pomijać: render targety, tekstury < 64 px w obu
+   wymiarach, kostki (cube), formaty nieznane.
+2. Real-ESRGAN: oficjalne wydanie `realesrgan-ncnn-vulkan` z GitHuba autorów
+   (`xinntao/Real-ESRGAN`, releases) do `ext/realesrgan/` (Vulkan, działa na RTX); model
+   `realesrgan-x4plus`. `tools/texupscale.sh`: RGB ×4, kanał alfa osobno (skalowanie ×4 Lanczos,
+   a dla wycinanek progowanie po skalowaniu, żeby nie rozmyć krawędzi liści), wynik
+   **przeskalowany Lanczosem do min(×4, maks. 2048 px)** — mniej artefaktów „malowania”, rozsądna
+   pamięć. Wynik `out/texrep/hd/<hash>.png`.
+3. **Kontrola klimatu**: arkusz porównawczy 20 losowych tekstur (oryginał powiększony bilinear vs HD)
+   w `out/texrep/compare.png`; tekstury z tekstem / interfejsem (HUD, czcionki, mapy) wykluczyć
+   listą `out/texrep/exclude.txt` (ESRGAN psuje litery). Jeśli `x4plus` wyraźnie zmienia charakter
+   tekstur (np. zbyt „plastikowo”), porównać z mieszaniem 50/50 z oryginałem powiększonym i wybrać.
+4. Gotowe: liczba tekstur, czas, rozmiar na dysku, arkusz porównawczy; nic w git poza narzędziami.
+
+### FX3b — podmiana w hoście (po FX2, w sesji głównej)
+
+1. Przy `TEX_LEVEL` poziomu 0 host liczy hash (jak wyżej, wspólna funkcja) i zapisuje go w `obj_t`.
+   Jeśli istnieje `out/texrep/hd/<hash>.png` (albo `game/mods/<mod>/textures_hd/<hash>.png`)
+   i opcja włączona: wczytanie PNG (systemowy `libpng`) **w wątku tła**, potem utworzenie obrazu
+   RGBA8 z pełnym łańcuchem mipów (blity) w buforze poleceń klatki i podmiana widoku tekstury.
+   Do czasu wczytania używany jest oryginał — żadnych przycięć (linie `hitch:` jak bez HD).
+2. Zachować z oryginału: `tex_solid` / logikę wycinanek i UV (współrzędne są znormalizowane).
+3. Limit pamięci (np. 3 GB na tekstury HD), nadmiar → oryginał; licznik w logu.
+4. Menu F1 / cfg: „Tekstury HD: wl./wyl.” (`hdtex=`), zmiana od następnego wczytania tekstury
+   (dopuszczalne: wymaga restartu — opisać w menu).
+5. `HTA_VK_TEXDUMP=1`: host zapisuje brakujące tekstury (hash nieznany) do `out/texrep/src/`
+   w trakcie gry, żeby można było uzupełnić bibliotekę z dalszych poziomów.
+
+Gotowe: obrazy przed/po z bliska (droga, ciężarówka, budynki); brak nowych linii `hitch:`;
+pamięć GPU w logu; wył. = bajt w bajt; 0 błędów walidacji; 0 Xid.
+
+## Czego nie ruszać
+
+Proxy (`proxy/`), format strumienia, mysz/wejście, wektory ruchu i DLSS poza integracją w
+`scene_end()`, uploady bez przycięć (`stage_alloc`, `used_seq`), kod NVIDIA.
+
+## Ustalenia
+
+(uzupełniać w trakcie: parametry mgły gry, wybrane wartości domyślne, czasy, rozmiary bibliotek tekstur)
