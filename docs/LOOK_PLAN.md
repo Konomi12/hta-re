@@ -1,0 +1,124 @@
+# Wygląd — plan L1–L4 (mniej płasko, bez utraty klimatu)
+
+**Stan: sam plan, nic z L1–L4 nie jest zaimplementowane.** Praca wstrzymana, wznowienie za ok. tydzień.
+
+Cel od użytkownika: gra ma wyglądać mniej płasko i surowo, ale **bez niszczenia klimatu** — efekt wyraźny,
+a jednak subtelny i w oryginalnej palecie (jak przy mgle i kolorach). Dalszy kierunek: edytor wyglądu w grze
+(suwaki, presety), a docelowo prawdziwy remaster.
+
+## 0. Zasady (jak w RT_PLAN i FX_PLAN)
+
+- Etapy po kolei: **L1 → L2 → L3 → L4**. Po każdym: commit (bez push), krótki raport z arkuszem przed/po
+  w `out/look/lN/` i **stop** do przeglądu.
+- Każdy efekt ma klucz w `game/hta_vk.cfg`, przełącznik w F1 i zmienną `HTA_VK_*` do testów.
+- Wyłączone nowe efekty = obraz bajt w bajt jak przed etapem (DLSS, 150 klatek), `tools/vk_regress.sh`
+  i `tools/vk_rt_check.sh` przechodzą.
+- Bezpieczeństwo GPU: najpierw lavapipe z walidacją, potem RTX na replayu, na końcu gra na żywo; Xid przed
+  i po; nigdy nie zabijać gry użytkownika; kopia i przywrócenie cfg i profili. Znana, niewyjaśniona awaria
+  Xid 69 (VULKAN_RENDERER, „Awaria Xid 69”) — przy nowej zachować log z punktami kontrolnymi.
+- Zmierzch i noc: każdy efekt używa wspólnego `rt_day()` (wysokość słońca), zmienia się płynnie, nigdy
+  skokiem między klatkami (test: największy skok średniej jasności, wymuszona zmiana słońca).
+- W repo żadnych plików gry ani kodu NVIDIA. Commit jako `Konomi12` z linią `Co-Authored-By`.
+- Miejsca testowe: zapisy 00000003 („bledy rt”), 00000002 („spadek klatek”), 00000004 (zmierzch), dzień
+  z `game/hta_stream.bin` i `out/pan_stream`; nagrania z zapisów: `out/save_*_stream*/`.
+
+## 1. Budżet
+
+Łącznie L1–L4: **≤ ok. 3 ms na klatkę** (2560×1440, DLSS, RTX 5080). Podział wyjściowy: L1 0,8 ms,
+L2 0,8 ms, L3 0,2 ms, L4 1,2 ms. Punkt odniesienia dziś (zapis 2, na żywo): RT i mgła ok. 2,5 ms GPU,
+105–128 fps; CPU hosta i GPU pracują po sobie, więc **koszt CPU liczy się tak samo** (zwłaszcza L4).
+
+## 2. Jedna struktura parametrów
+
+Wszystkie strojone wartości nowych efektów — a przy dotykaniu mgły, kolorów i RT także ich — w **jednym
+miejscu**: `vk/host/look_params.h` ze strukturą `look_params` (wartości domyślne obok pól), kopiowaną co
+klatkę do jednego bufora uniform (std140, ten sam plik włączany do GLSL przez `#include`). Shadery czytają
+parametry z tego bloku; stałe push zostają tylko na rzeczy zależne od klatki (macierze, rozmiary).
+Bez interfejsu i suwaków — to ma tylko umożliwić je później (nazwane pola, zakres w komentarzu).
+
+```c
+typedef struct {            /* std140: same grupy po vec4 */
+    float day[4];           /* wygaszanie ze słońcem: próg dolny, górny (sin wysokości), klatki trzymania, klatki przejścia */
+    /* L1 */ float nrm[4];   /* siła, udział otoczenia, siła w cieniu, zasięg */
+    /* L2 */ float head[4];  /* jasność, kąt wewn., kąt zewn., zasięg */   float head_col[4];
+    /* L3 */ float sky[4];   /* tarcza, halo, krycie chmur, prędkość */    float sky_tint[4];
+    /* L4 */ float grass[4]; /* gęstość, zasięg, wysokość, wiatr */
+    /* istniejące */
+    float fog[4], fog_light[4], shaft[4];  /* dziś: fp[8], SHAFT_* w fx_fog.glsl, SHAFT_MAX/GAIN */
+    float rt[4];             /* FAR_FADE0/1, przejście styczne, CUT_SELF */
+    float grade[4];          /* tabela stylów zostaje w C; tu siła i udział po zmierzchu (0,3) */
+} look_params;
+```
+
+Przeniesienie istniejących stałych ma nie zmienić obrazu (porównanie bajtowe) i być osobnym pierwszym
+krokiem w L1.
+
+## L1 — mapy normalnych i oświetlenie na piksel
+
+- **Dane**: `tools/texnormal.py` offline z biblioteki HD (`out/texrep/hd/`, ok. 1200 plików): wysokość
+  z luminancji (po usunięciu niskich częstotliwości), Sobel, siła wg klasy materiału; wynik
+  `out/texrep/hd/<hash>_n.png` (BC5 albo RG8). Pomijać: niebo, HUD/czcionki/mapy (`exclude.txt`), naklejki,
+  wycinanki, które po tym źle wyglądają. Lista klas i wyjątków w pliku tekstowym w `out/texrep/`.
+- **Wczytywanie**: wątek `hdtex.c` (ten sam hash, przyrostek `_n`), podmiana na początku klatki jak HD;
+  limit pamięci wspólny, liczony w logu (HD zajmuje dziś do 1,4 GB).
+- **Shader**: ramka styczna z pochodnych ekranowych pozycji widoku i UV (bez stycznych w wierzchołkach);
+  wynik jako **iloraz** oświetlenia `(a + k·max(n_szczegół·s,0)) / (a + k·max(n_geom·s,0))`, ograniczony,
+  dla przegłosowanego słońca i otoczenia — kolory i oświetlenie wierzchołkowe gry zostają bazą.
+  W cieniu RT i przy `day → 0` zostaje słaby relief z otoczenia.
+- **Trudność**: kolor sceny powstaje w shaderach przetłumaczonych z gry (`tools/dxso2glsl.py`) i w ścieżce
+  fixed-function. Wariant A: wstrzyknięcie fragmentu w tłumaczu (pozycja widoku jako dodatkowy varying,
+  druga tekstura, blok parametrów) — dokładny, ale dotyka każdego pipeline'u. Wariant B: zapis normalnej
+  szczegółu do drugiego załącznika i przebieg compute po scenie — mniej ingerencji, koszt pasma. Decyzja
+  po prototypie na terenie i budynku.
+- **Testy**: arkusz 3 miejsc × (wył./wł./2 siły); migotanie na `pan_stream` z DLSS; średnia jasność ±5 %;
+  koszt GPU; czas wczytania i pamięć; brak nowych `hitch:`.
+
+## L2 — reflektory jako prawdziwe światła
+
+- **Źródło danych — otwarte.** W nagraniu o zmierzchu gra ustawia wyłącznie jedno światło kierunkowe
+  (`SetLight` typu 3, 159 tys. rekordów, żadnego punktowego ani stożkowego): reflektory **nie są** światłami
+  D3D9. Do sprawdzenia, w tej kolejności: (1) rysowania poświat/stożków (mieszanie addytywne, stała
+  tekstura po haszu) → pozycja i kierunek z ich macierzy świata; (2) stałe shaderów pojazdów i terenu
+  o zmierzchu; (3) stan gry przez `htamod` (RE: obiekt pojazdu, flaga świateł).
+- **Efekt**: 2 światła stożkowe gracza (+ pojazdów w pobliżu, jeśli tanio): oświetlenie na piksel w przebiegu
+  compute po scenie (pozycja z głębi, normalna z głębi/L1, albedo przybliżone kolorem bazowym), promień
+  cienia RT do światła, udział w mgle (`fx_fog.comp`, krótki zasięg).
+- Tylko gdy gra ma światła włączone; zapalanie i gaszenie przez ok. 0,25 s.
+- **Testy**: zapis 4 (zmierzch) i jazda nocna; przepalenia (piksele 255), cienie bez samozacienienia,
+  stabilność w ruchu, koszt z 2 i 6 światłami.
+
+## L3 — lepsze niebo
+
+- **Baza**: tekstura nieba gry zostaje. Niebo rozpoznajemy jak dziś po ścianie `depth-only` (`fx_sky.glsl`).
+- **Dodatki** (przebieg compute na pikselach nieba, przed mgłą): barwa pory dnia z wysokości słońca, miękka
+  tarcza i halo tylko gdy słońce nad horyzontem i na ekranie, warstwa chmur z szumu przesuwana w przestrzeni
+  świata (kierunek promienia z macierzy widoku), barwiona kolorem mgły gry. Zakrycie tarczy przez
+  geometrię przez głębię.
+- Żadnych błysków: wszystkie składniki przez `rt_day()`, miękki limit jasności.
+- **Testy**: obrót kamery o 360° (skoki jasności), dzień i zmierzch, szwy na horyzoncie z górami i mgłą.
+
+## L4 — gęsta trawa i drobne detale ziemi
+
+- **Gdzie**: trójkąty terenu z geometrii przechwyconej dla RT; klasa po haszu tekstury terenu (trawa
+  i ziemia tak; droga, asfalt, skała nie) — lista w `out/texrep/terrain.txt`, narzędzie do jej ułożenia.
+- **Rozsiewanie**: ziarno z pozycji w świecie (stała siatka komórek), więc nic nie wyskakuje i nie migocze;
+  zanik z odległością (przerzedzanie, nie przezroczystość), kołysanie na wietrze, rysowanie instancjami
+  (compute wypełnia bufor instancji, `vkCmdDrawIndirect`); wektory ruchu dla DLSS; cień słońca RT i mgła
+  jak dla reszty sceny. Bez kolizji i wpływu na rozgrywkę.
+- **Tekstury**: kępy i kamyki z plików gry użytkownika w czasie działania (istniejące tekstury roślin);
+  nic z gry nie trafia do repo.
+- **Uwaga na RT**: nowa geometria nie wchodzi do BLAS (koszt budowy); wycinanki przyjmują cień z normalną
+  „góra świata” jak dziś.
+- **Testy**: przejazd (popping, migotanie z DLSS), droga bez trawy, koszt CPU i GPU, pamięć.
+
+## Pytania otwarte
+
+1. L2: skąd brać reflektory (poświaty, stałe shaderów czy stan gry)?
+2. L1: wariant A (w shaderach gry) czy B (przebieg po scenie)? Czy impostory i wycinanki dostają relief?
+3. Czy tekstury terenu da się rozdzielić po haszu (teren bywa mieszany z kilku warstw w jednym rysowaniu)?
+4. Czy niebo gry to jedna tekstura/kopuła, czy kilka warstw — i czy gra sama rysuje tarczę słońca?
+5. Budżet CPU: czy przed L4 zrobić dwie klatki w locie (osobne, większe zadanie)?
+
+## Ustalenia
+
+(uzupełniać w trakcie)
