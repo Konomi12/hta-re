@@ -205,6 +205,7 @@ static image_t make_image(VkFormat fmt, uint32_t w, uint32_t h, uint32_t levels,
                             .arrayLayers = im.layers, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
                             .usage = usage, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     CHECK(vkCreateImage(dev, &ci, NULL, &im.img));
+    if (getenv("HTA_VK_IMGLOG")) fprintf(stderr, "imglog: image 0x%llx %ux%u fmt %d usage 0x%x\n", (unsigned long long)(uintptr_t)im.img, w, h, (int)fmt, (unsigned)usage);
     VkMemoryRequirements mr;
     vkGetImageMemoryRequirements(dev, im.img, &mr);
     VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
@@ -214,7 +215,9 @@ static image_t make_image(VkFormat fmt, uint32_t w, uint32_t h, uint32_t levels,
     VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im.img,
                                 .viewType = cube ? VK_IMAGE_VIEW_TYPE_CUBE : VK_IMAGE_VIEW_TYPE_2D, .format = fmt,
                                 .components = swz, .subresourceRange = {aspect, 0, levels, 0, im.layers}};
-    CHECK(vkCreateImageView(dev, &vi, NULL, &im.view));
+    /* copy-only images (e.g. the F1 menu) get no view: views need a sampled/storage/attachment usage */
+    if (usage & (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+        CHECK(vkCreateImageView(dev, &vi, NULL, &im.view));
     return im;
 }
 
@@ -565,9 +568,9 @@ static void pool_frame_done(void) /* previous frame finished on the GPU */
 }
 
 /* GPU objects of released D3D objects die only after the frame that may still use them */
-#define DEAD_MAX 16384
-static struct { VkImage img; VkImageView v1, v2; VkDeviceMemory mem; VkShaderModule mod; VkPipeline pipe; } g_dead[DEAD_MAX];
-static int g_ndead;
+typedef struct { VkImage img; VkImageView v1, v2; VkDeviceMemory mem; VkShaderModule mod; VkPipeline pipe; } dead_t;
+static dead_t *g_dead;
+static int g_ndead, g_dead_cap;
 static void dead_flush(void) /* call when no frame is in flight */
 {
     for (int i = 0; i < g_ndead; i++) {
@@ -582,10 +585,25 @@ static void dead_flush(void) /* call when no frame is in flight */
 }
 static void dead_push(VkImage img, VkImageView v1, VkImageView v2, VkDeviceMemory mem, VkShaderModule mod, VkPipeline pipe)
 {
-    if (g_ndead == DEAD_MAX) { vkDeviceWaitIdle(dev); dead_flush(); }
+    if (g_ndead == g_dead_cap) { /* grow: flushing here would destroy objects the frame being recorded still uses */
+        int cap = g_dead_cap ? g_dead_cap * 2 : 16384;
+        dead_t *n = realloc(g_dead, (size_t)cap * sizeof *n);
+        if (!n) die("out of memory (dead list)");
+        g_dead = n;
+        g_dead_cap = cap;
+    }
     g_dead[g_ndead].img = img; g_dead[g_ndead].v1 = v1; g_dead[g_ndead].v2 = v2;
     g_dead[g_ndead].mem = mem; g_dead[g_ndead].mod = mod; g_dead[g_ndead].pipe = pipe;
     g_ndead++;
+}
+
+/* An image replaced while a frame is being recorded (size change) may still be used by commands already
+   recorded in that frame: destroying it at once let the driver hand its handle to the next new image, and
+   the GPU then ran those commands on the wrong image (Xid 69). Retire it until the frame has finished. */
+static void image_retire(image_t *im)
+{
+    if (im->img) dead_push(im->img, im->view, VK_NULL_HANDLE, im->mem, VK_NULL_HANDLE, VK_NULL_HANDLE);
+    memset(im, 0, sizeof *im);
 }
 
 static void cpu_copy_ensure(obj_t *o, uint32_t size)
@@ -1341,12 +1359,7 @@ static int ensure_pass(void)
 static void ensure_color(void)
 {
     if (color.img && color.w == bb_w && color.h == bb_h) return;
-    if (color.img) {
-        vkDeviceWaitIdle(dev);
-        vkDestroyImageView(dev, color.view, NULL);
-        vkDestroyImage(dev, color.img, NULL);
-        vkFreeMemory(dev, color.mem, NULL);
-    }
+    image_retire(&color);
     VkComponentMapping id = SWZ_ID;
     color = make_image(VK_FORMAT_B8G8R8A8_UNORM, bb_w, bb_h, 1, 0,
                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -1610,10 +1623,8 @@ static void fsr_init(void)
 static void fsr_images(uint32_t w, uint32_t h)
 {
     if (g_fsr_out.img && g_fsr_out.w == w && g_fsr_out.h == h) return;
-    vkDeviceWaitIdle(dev);
-    image_t *ims[2] = {&g_fsr_mid, &g_fsr_out};
-    for (int i = 0; i < 2; i++)
-        if (ims[i]->img) { vkDestroyImageView(dev, ims[i]->view, NULL); vkDestroyImage(dev, ims[i]->img, NULL); vkFreeMemory(dev, ims[i]->mem, NULL); }
+    image_retire(&g_fsr_mid);
+    image_retire(&g_fsr_out);
     VkComponentMapping id = SWZ_ID;
     g_fsr_mid = make_image(VK_FORMAT_R8G8B8A8_UNORM, w, h, 1, 0, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT, id);
     g_fsr_out = make_image(VK_FORMAT_R8G8B8A8_UNORM, w, h, 1, 0, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT, id);
@@ -1838,14 +1849,14 @@ static void dlss_images(void)
 {
     VkComponentMapping id = SWZ_ID;
     if (!g_dlss_raw.img || g_dlss_raw.w != g_out_w || g_dlss_raw.h != g_out_h) {
-        vkDeviceWaitIdle(dev);
-        if (g_dlss_raw.img) { vkDestroyImageView(dev, g_dlss_raw.view, NULL); vkDestroyImage(dev, g_dlss_raw.img, NULL); vkFreeMemory(dev, g_dlss_raw.mem, NULL); }
-        g_dlss_raw = make_image(VK_FORMAT_R8G8B8A8_UNORM, g_out_w, g_out_h, 1, 0, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        image_retire(&g_dlss_raw);
+        /* NGX clears its output on a reset: TRANSFER_DST is required (without it: Xid 69 on the RTX) */
+        g_dlss_raw = make_image(VK_FORMAT_R8G8B8A8_UNORM, g_out_w, g_out_h, 1, 0,
+                                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                                 VK_IMAGE_ASPECT_COLOR_BIT, id);
     }
     if (!g_final.img || g_final.w != g_out_w || g_final.h != g_out_h) {
-        vkDeviceWaitIdle(dev);
-        if (g_final.img) { vkDestroyImageView(dev, g_final.view, NULL); vkDestroyImage(dev, g_final.img, NULL); vkFreeMemory(dev, g_final.mem, NULL); }
+        image_retire(&g_final);
         g_final = make_image(VK_FORMAT_R8G8B8A8_UNORM, g_out_w, g_out_h, 1, 0,
                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
@@ -1859,8 +1870,7 @@ static void mv_image(void)
 {
     VkComponentMapping id = SWZ_ID;
     if (!g_mv.img || g_mv.w != bb_w || g_mv.h != bb_h) {
-        vkDeviceWaitIdle(dev);
-        if (g_mv.img) { vkDestroyImageView(dev, g_mv.view, NULL); vkDestroyImage(dev, g_mv.img, NULL); vkFreeMemory(dev, g_mv.mem, NULL); }
+        image_retire(&g_mv);
         g_mv = make_image(VK_FORMAT_R16G16_SFLOAT, bb_w, bb_h, 1, 0,
                           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
@@ -2967,10 +2977,7 @@ static void rt_shadows(void)
     end_pass();
     if (!g_shadow_img.img || g_shadow_img.w != bb_w || g_shadow_img.h != bb_h) {
         VkComponentMapping id = SWZ_ID;
-        if (g_shadow_img.img) {
-            vkDeviceWaitIdle(dev);
-            vkDestroyImageView(dev, g_shadow_img.view, NULL); vkDestroyImage(dev, g_shadow_img.img, NULL); vkFreeMemory(dev, g_shadow_img.mem, NULL);
-        }
+        image_retire(&g_shadow_img);
         g_shadow_img = make_image(VK_FORMAT_R8G8B8A8_UNORM, bb_w, bb_h, 1, 0,
                                   VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                                   VK_IMAGE_ASPECT_COLOR_BIT, id);
