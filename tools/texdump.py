@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
-"""Extract 2D textures (level 0) from hta-vk command streams into a texture library.
+"""Extract 2D textures (level 0) into a texture library, from hta-vk command streams
+or from the game's own DDS / TGA files.
 
     .venv/bin/python tools/texdump.py [-o out/texrep] [stream ...]
+    .venv/bin/python tools/texdump.py [-o out/texrep] --files [game/data]
+
+Both modes merge into the same manifest: each refreshes its own columns and keeps
+what the other one wrote, and the lines the host appended (HTA_VK_TEXDUMP). The file mode also appends to exclude.txt (interface,
+cursors, normal maps, effects, text) for textures that have no HD image yet.
 
 Writes <out>/src/<hash>.png (RGBA) and <out>/manifest.tsv (atest/blend: draws
 that had the texture on stage 0 with alpha test only / with alpha blending, used
@@ -13,7 +19,10 @@ FNV-1a 64 over format, w, h (u32 LE), then level 0 packed tightly (no pitch
 padding; block formats: ceil(w/4) blocks per row, ceil(h/4) rows).
 """
 import argparse
+import csv
+import multiprocessing
 import os
+import re
 import struct
 import sys
 
@@ -24,6 +33,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STREAMS = ['game/hta_stream.bin', 'out/pan_stream/hta_stream.bin', 'out/drive_stream/hta_stream.bin',
            'out/start_stream/hta_stream.bin', 'out/menu_stream/hta_stream.bin']
 MIN_SIZE = 64  # skip textures smaller than this in both dimensions
+COLUMNS = ['hash', 'w', 'h', 'format', 'format_name', 'alpha', 'count', 'streams', 'atest', 'blend', 'files']
 
 def fourcc(s):
     return struct.unpack('<I', s.encode())[0]
@@ -172,16 +182,204 @@ def records(path):
             yield op, memoryview(payload)
 
 
+def file_level0(path):
+    """(format, w, h, packed level 0) as the game hands the file to Direct3D, or a reason to skip.
+    Checked against the recordings: DDS data goes through unchanged; 24-bit sources (DDS or TGA)
+    become X8R8G8B8 with a zero X byte (D3DX conversion), 32-bit TGA becomes A8R8G8B8."""
+    with open(path, 'rb') as f:
+        d = f.read()
+    if d[:4] == b'DDS ':  # also many files named .tga
+        h, w = struct.unpack_from('<II', d, 12)
+        flags, cc, bits, rmask, _g, _b, amask = struct.unpack_from('<I4s5I', d, 80)
+        if struct.unpack_from('<I', d, 112)[0] & 0x200200:  # cube or volume
+            return 'cube/volume'
+        if flags & 4:
+            fmt = struct.unpack('<I', cc)[0]
+            if fmt not in BLOCK:
+                return 'unknown format'
+        elif bits == 32 and rmask == 0xff0000:
+            fmt = 21 if amask else 22
+        elif bits == 24 and rmask == 0xff0000:
+            fmt = 22
+        elif bits == 16 and rmask in (0xf00, 0xf800, 0x7c00):
+            fmt = {0xf00: 26, 0xf800: 23, 0x7c00: 25 if amask else 24}[rmask]
+        else:
+            return 'unknown format'
+        if fmt in BLOCK:
+            n = (w + 3) // 4 * ((h + 3) // 4) * BLOCK[fmt]
+        else:
+            n = w * h * (bits // 8)
+        data = d[128:128 + n]
+        if len(data) < n:
+            return 'truncated'
+        if bits == 24 and not flags & 4:
+            data = to_bgrx(np.frombuffer(data, np.uint8).reshape(h, w, 3))
+    else:
+        try:
+            im = Image.open(path)
+            im.load()
+        except Exception:  # PIL raises many types for damaged files
+            return 'unreadable'
+        w, h = im.size
+        if im.mode == 'RGB':
+            fmt, data = 22, to_bgrx(np.asarray(im)[..., ::-1])
+        elif im.mode == 'RGBA':
+            fmt, data = 21, np.asarray(im)[..., [2, 1, 0, 3]].tobytes()
+        else:
+            return 'unknown format'
+    if max(w, h) < MIN_SIZE:
+        return 'small'
+    return fmt, w, h, data
+
+
+def to_bgrx(bgr):
+    out = np.zeros(bgr.shape[:2] + (4,), np.uint8)
+    out[..., :3] = bgr
+    return out.tobytes()
+
+
+def is_normal_map(img):
+    """Unit vectors pointing mostly out of the surface, with no mean tilt."""
+    rgb = img[..., :3].astype(np.float32)
+    v = rgb / 127.5 - 1
+    unit = (np.abs(np.sqrt((v * v).sum(-1)) - 1) < 0.15) & (v[..., 2] > 0.3)
+    return bool(unit.mean() > 0.5 and (np.abs(rgb[..., :2].mean((0, 1)) - 128) < 20).all())
+
+
+# Paths (relative to game/data, lower case) whose textures keep the original.
+EXCLUDE_PATHS = [
+    (r'^if/', 'interface (HUD, fonts, icons, menu frames, maps)'),
+    (r'^cursors/', 'cursor'),
+    (r'^profiles/', 'profile picture'),
+    (r'^fx/(?!wood/|rock/|decals/|protectors/)', 'soft effect (particles, flare, smoke)'),
+    (r'^weathertexs/(skythunder|lightning|rain|snow)', 'weather effect'),
+    (r'^textures/', 'shader data (waves, noise, film grain, rain)'),
+    (r'(^|/)(prefab)?grid\.dds$|(^|/)mask\.dds$', 'editor / data texture'),
+    (r'^maps/', 'level minimap / light map'),
+    (r'light_?map', 'light map'),
+    (r'(bump\d*|wheel\d+b)\.(dds|tga)$', 'bump / normal map'),
+    (r'^models/logos/|logotip', 'faction logo with lettering'),
+    (r'/(nadtrassnik_detail|tribuna|book(_n)?|tobacco|rr_sign|roket[^/]*|later|key2?|mol|cd1|fot|fence_vova|'
+     r'metal_elements_barre[^/]*)\.(dds|tga)$', 'text on texture'),
+    (r'/(lokatr|map|proba|snap)\.(dds|tga)$', 'editor / data texture'),
+    (r'stars', 'star field (upscaling would remove the stars)'),
+]
+
+
+def exclude_reason(files, img):
+    low = [f.lower() for f in files]
+    for pattern, reason in EXCLUDE_PATHS:
+        if any(re.search(pattern, f) for f in low):
+            return reason
+    if is_normal_map(img):
+        return 'normal map'
+    if max(img.shape[:2]) >= 2048:
+        return 'already 2048 px or larger'
+    return None
+
+
+def file_one(job):
+    path, src = job
+    got = file_level0(path)
+    if isinstance(got, str):
+        return path, got
+    fmt, w, h, data = got
+    digest = f'{fnv1a64(struct.pack("<III", fmt, w, h) + data):016x}'
+    png = os.path.join(src, digest + '.png')
+    if os.path.exists(png):
+        img = np.asarray(Image.open(png).convert('RGBA'))
+    else:
+        img = decode(fmt, w, h, data)
+        tmp = f'{png}.{os.getpid()}.tmp'  # two files may hold the same texture
+        Image.fromarray(img, 'RGBA').save(tmp, 'PNG')
+        os.replace(tmp, png)
+    return path, (digest, w, h, fmt, int(img[..., 3].min() < 255))
+
+
+def load_manifest(path):
+    found = {}
+    if os.path.exists(path):
+        for r in csv.DictReader(open(path), delimiter='\t'):
+            found[r['hash']] = {'w': int(r['w']), 'h': int(r['h']), 'fmt': int(r['format']), 'alpha': int(r['alpha']),
+                                'count': int(r['count']), 'streams': [x for x in r['streams'].split(',') if x],
+                                'atest': int(r['atest']), 'blend': int(r['blend']),
+                                'files': [x for x in (r.get('files') or '').split(';') if x]}
+    return found
+
+
+def save_manifest(path, found):
+    with open(path + '.tmp', 'w') as f:
+        f.write('\t'.join(COLUMNS) + '\n')
+        for digest, e in sorted(found.items()):
+            if not e['count'] and not e['files']:
+                continue
+            f.write(f"{digest}\t{e['w']}\t{e['h']}\t{e['fmt']}\t{NAMES.get(e['fmt'], e['fmt'])}\t{e['alpha']}\t{e['count']}\t"
+                    f"{','.join(e['streams'])}\t{e['atest']}\t{e['blend']}\t{';'.join(e['files'])}\n")
+    os.replace(path + '.tmp', path)
+
+
+def scan_files(root, out, src, found):
+    paths = sorted(os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs if f.lower().endswith(('.dds', '.tga')))
+    for e in found.values():
+        e['files'] = []
+    skipped, npot = {}, 0
+    with multiprocessing.Pool() as pool:
+        for path, got in pool.imap(file_one, [(p, src) for p in paths], chunksize=4):
+            if isinstance(got, str):
+                skipped[got] = skipped.get(got, 0) + 1
+                continue
+            digest, w, h, fmt, alpha = got
+            npot += bool(w & (w - 1) or h & (h - 1))
+            e = found.setdefault(digest, {'w': w, 'h': h, 'fmt': fmt, 'alpha': alpha, 'count': 0, 'streams': [],
+                                          'atest': 0, 'blend': 0, 'files': []})
+            e['files'].append(os.path.relpath(path, root).replace(os.sep, '/'))
+
+    exclude = os.path.join(out, 'exclude.txt')
+    listed = set()
+    if os.path.exists(exclude):
+        listed = {line.split('#')[0].strip() for line in open(exclude)}
+    added = {}
+    with open(exclude, 'a') as f:
+        for digest, e in sorted(found.items()):
+            if not e['files'] or digest in listed or os.path.exists(os.path.join(out, 'hd', digest + '.png')):
+                continue
+            reason = exclude_reason(e['files'], np.asarray(Image.open(os.path.join(src, digest + '.png'))))
+            if reason:
+                f.write(f"{digest} # {reason}: {e['files'][0]}\n")
+                added[reason] = added.get(reason, 0) + 1
+
+    in_files = [e for e in found.values() if e['files']]
+    in_streams = [e for e in found.values() if e['count']]
+    hit = sum(bool(e['files']) for e in in_streams)
+    print(f'{len(paths)} files -> {len(in_files)} textures; skipped {skipped}; {npot} with non-power-of-two size')
+    if in_streams:
+        print(f'hash check: {hit} of {len(in_streams)} textures seen in recordings come from a file '
+              f'({100 * hit / len(in_streams):.1f} %)')
+    print(f'exclude.txt: added {sum(added.values())} {added}')
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('streams', nargs='*', help='default: the recordings listed in docs/FX_PLAN.md')
     ap.add_argument('-o', '--out', default=os.path.join(ROOT, 'out/texrep'))
+    ap.add_argument('--files', nargs='?', const=os.path.join(ROOT, 'game/data'), metavar='DIR',
+                    help='scan DDS / TGA files (default game/data) instead of recordings')
     args = ap.parse_args()
-    ops = stream_ops()
 
     src = os.path.join(args.out, 'src')
     os.makedirs(src, exist_ok=True)
-    found = {}  # hash -> manifest entry
+    manifest = os.path.join(args.out, 'manifest.tsv')
+    found = load_manifest(manifest)  # hash -> manifest entry
+    if args.files:
+        scan_files(args.files, args.out, src, found)
+        save_manifest(manifest, found)
+        return
+    ops = stream_ops()
+    for e in found.values():
+        if 'host' in e['streams']:  # dumped by the host (HTA_VK_TEXDUMP): keep, recordings add to it
+            e.update(count=1, streams=['host'])
+        else:
+            e.update(count=0, streams=[], atest=0, blend=0)
     seen = {}  # (fmt, w, h, packed bytes) digest cache: the FNV loop in Python is slow
     for path in args.streams or [os.path.join(ROOT, s) for s in STREAMS]:
         if not os.path.exists(path):
@@ -235,18 +433,14 @@ def main():
                     img = decode(fmt, w, h, packed)
                     Image.fromarray(img, 'RGBA').save(os.path.join(src, digest + '.png'))
                     e = found[digest] = {'w': w, 'h': h, 'fmt': fmt, 'alpha': int(img[..., 3].min() < 255),
-                                         'count': 0, 'streams': [], 'atest': 0, 'blend': 0}
+                                         'count': 0, 'streams': [], 'atest': 0, 'blend': 0, 'files': []}
                 digest_of[tid] = digest
                 e['count'] += 1
                 if name not in e['streams']:
                     e['streams'].append(name)
         print(f'{name}: {len(found) - before} new textures, {len(found)} total', flush=True)
 
-    with open(os.path.join(args.out, 'manifest.tsv'), 'w') as f:
-        f.write('hash\tw\th\tformat\tformat_name\talpha\tcount\tstreams\tatest\tblend\n')
-        for digest, e in sorted(found.items()):
-            f.write(f"{digest}\t{e['w']}\t{e['h']}\t{e['fmt']}\t{NAMES[e['fmt']]}\t{e['alpha']}\t"
-                    f"{e['count']}\t{','.join(e['streams'])}\t{e['atest']}\t{e['blend']}\n")
+    save_manifest(manifest, found)
 
 
 if __name__ == '__main__':

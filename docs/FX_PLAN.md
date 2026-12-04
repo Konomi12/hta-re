@@ -141,8 +141,8 @@ Proxy (`proxy/`), format strumienia, mysz/wejście, wektory ruchu i DLSS poza in
 - Alfa: wycinanka = rysowana z testem alfy i mało wartości pośrednich (18 tekstur) — ostrzenie wokół
   progu 105; pozostała alfa (miękkie krawędzie dróg, maski połysku) tylko Lanczos.
 - **Dla FX3b**: `exclude.txt` leży w `out/` (poza gitem). Impostory drzew (A8R8G8B8 256×256) gra renderuje
-  przy wczytaniu i ich hash zmienia się między uruchomieniami. Zrzut z `HTA_VK_TEXDUMP=1` trzeba dopisać do
-  `manifest.tsv` (z `atest`), a nowe mapy normalnych / HUD do `exclude.txt` — skrypt ich sam nie rozpoznaje.
+  przy wczytaniu i ich hash zmienia się między uruchomieniami. Nowych map normalnych / HUD ze zrzutu
+  `HTA_VK_TEXDUMP=1` skrypt sam nie rozpoznaje — trzeba je dopisać do `exclude.txt`.
   Pokrycie wycinanek w mipach z blitów warto sprawdzić na liściach.
 
 ### FX1 — mgła i promienie słońca
@@ -220,3 +220,20 @@ Proxy (`proxy/`), format strumienia, mysz/wejście, wektory ruchu i DLSS poza in
   walidacji (lavapipe i RTX), brak nowych Xid. Bez testu na żywo.
 - Uwaga niezwiązana: replay `out/start_stream` z `HTA_VK_DLSSTEST=2` jest bardzo wolny (41 klatek w 90 s)
   tak samo w 2d00604 — do osobnego sprawdzenia.
+
+### FX3a (cd.) — tekstury z plików gry
+
+- `tools/texdump.py --files` czyta `game/data/**/*.dds|tga` (3399 plików; część `.tga` to w środku DDS):
+  2391 różnych tekstur ≥ 64 px (795 mniejszych i 17 kostek / wolumenów pominięte).
+- **Zgodność haszy**: z 253 tekstur widzianych w nagraniach 210 ma ten sam hash z pliku (bez 39 impostorów
+  drzew: 210 z 214 = 98,1 %). DDS trafiają do Direct3D bez zmian; źródła 24-bitowe stają się X8R8G8B8
+  z bajtem X = 0. Pozostałe 4 to pliki TGA, które gra przy wczytaniu sama kompresuje do DXT5 (nie do
+  odtworzenia; łapie je zrzut z hosta). 8 tekstur o wymiarach innych niż potęga 2 może nie trafiać.
+- `manifest.tsv`: 2434 wiersze, nowa kolumna `files`. `exclude.txt`: 1201 (interfejs, czcionki, kursory,
+  mapy poziomów i światła, mapy normalnych, efekty, dane shaderów, napisy i loga, gwiazdy) — reguły są
+  w `texdump.py`, dopisują tylko tekstury bez gotowego HD.
+- **HD razem: 1233** (164 wcześniejsze bez zmian + 1069 nowych w 304 s, w tym Real-ESRGAN 223 s),
+  `out/texrep/hd` 3,3 GB. Wszystkie naraz zajęłyby w GPU ok. 13,5 GB, więc przy limicie 3 GB
+  (`HTA_VK_HDTEX_MB`) licznik „over the limit” w logu trzeba obserwować.
+- Tekstury spoza nagrań nie mają informacji o teście alfy: za wycinankę uznawane są tylko te z wyraźnie
+  dwuwartościową alfą.
