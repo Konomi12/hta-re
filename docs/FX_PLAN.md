@@ -179,3 +179,22 @@ Proxy (`proxy/`), format strumienia, mysz/wejście, wektory ruchu i DLSS poza in
 - **Testy**: regresja PASS (0,86–0,89 / 255); `fog=0` bajt w bajt jak przed zmianą (DLSS bez RT wobec
   `out/dt5/perf_new` 300/300; `rt=1`, `rt=2` i bez DLSS wobec 59b1818); 0 błędów walidacji na lavapipe
   (w tym `HTA_NO_RT=1`) i RTX; brak nowych Xid. Bez testu na żywo.
+
+### FX2 — korekcja kolorów
+
+- **Style przy pełnej sile 10** (w świetle liniowym; krzywa S przez punkt 0,22 zachowuje czerń i biel):
+  `naturalny` kontrast 1,34, vibrance 0,48, saturacja 1,05, ciepło +0,012; `cieply` 1,24 / 0,20 / 1,04,
+  ciepło +0,14, zieleń -0,02, lekko podniesione cienie; `chlodny` 1,34, saturacja 0,76, ciepło -0,11.
+- **Arkusz** `out/fx2/arkusz_style.png` (3 sceny, siła 5, mgła 4, RT=2). `naturalny`: średnia jasność
+  -2,9..+1,0 %, rozrzut jasności +1..+12 %, nasycenie +4..+12 %, pikseli 255 przybywa najwyżej
+  0,008 % obrazu. `cieply` i `chlodny`: jasność -3,1..+1,1 %.
+- **Domyślnie w grze: `naturalny`, siła 5.** Oddaje głębię, którą spłaszcza mgła (głębsze cienie,
+  żywsze liście i drewno), a paleta i ciepły odcień zostają. Efekt jest umiarkowany; mocniej: siła
+  7-10, powrót do obrazu gry: „Kolory: oryginal”.
+
+- **Koszt** (RTX 5080): 0,067 ms (maks. 0,081) przy 2560×1418, 0,030 ms przy 1280×720.
+- **Testy**: regresja PASS; DLSS bez RT wobec `out/dt5/perf_new` 300/300 plików zgodnych; `oryginal`
+  (DLSS, `rt=2`, mgła 4) i obraz bez efektów bajt w bajt jak w 0e0a123; tablica `.cube` tożsamościowa
+  daje obraz bajt w bajt, uszkodzona jest ignorowana, zamieniająca R i B zmienia scenę, a nie HUD;
+  przełączanie stylów w menu i replaye bez błędów walidacji (lavapipe i RTX); brak nowych Xid.
+  Bez testu na żywo.

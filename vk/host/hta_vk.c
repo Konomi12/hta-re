@@ -8,6 +8,7 @@
  *
  * usage: hta_vk stream.bin out_dir [repo_root]
  */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -46,9 +47,13 @@ typedef struct {
     int rt_shadow;  /* shadow strength 0..10 */
     int rt_ao;      /* ambient occlusion strength 0..10 */
     int fog;        /* volumetric fog and sun shafts 0..10 (0 off); on in the live game by default */
+    int grade;      /* colour grading style: GRADE_*, 0 the original colours */
+    int grade_str;  /* its strength 0..10 */
 } hta_settings;
-static hta_settings g_set = {1, 0, 2, 0, 0, 0, 5, 0, 5, 6, 0}; /* fog 0 until the settings are loaded: replays stay as before */
+static hta_settings g_set = {1, 0, 2, 0, 0, 0, 5, 0, 5, 6, 0, 0, 5}; /* fog and grading off until the settings are loaded: replays stay as before */
 #define FOG_DEFAULT 4
+enum { GRADE_OFF, GRADE_NATURAL, GRADE_WARM, GRADE_COOL, GRADE_FILE, GRADE_COUNT };
+#define GRADE_DEFAULT GRADE_NATURAL
 #define RT_MODES 3
 static const char *k_rt[RT_MODES] = {"wyl.", "cienie", "cienie + AO"};
 static const float k_scale[5] = {1.0f, 0.667f, 0.58f, 0.5f, 0.333f};
@@ -78,6 +83,10 @@ static int g_rt_on;             /* RT mode of this frame (0 off) */
 static int g_fog_on;            /* volumetric fog this frame */
 static int g_rt_geo;            /* this frame captures the geometry and builds the TLAS (ray tracing or fog) */
 static float fog_strength(void);
+static int grade_style(void);
+static float grade_strength(void);
+static int grade_file_available(void);
+static int g_grade_on;          /* colour grading this frame */
 static void scene_end(void);
 static void rt_begin_frame(void);
 static void rt_observe_draw(void);
@@ -123,12 +132,12 @@ static VkSurfaceKHR g_surface;
    VK_EXT_device_fault adds what the driver knows about the fault. HTA_NO_DIAG=1 turns both off. */
 enum { CK_FRAME = 1, CK_ONCE, CK_DRAW, CK_SCENE_END, CK_MV, CK_CAPTURE, CK_AS_BUILD, CK_TLAS_BUILD, CK_AS_DONE, CK_SHADOWS,
        CK_SHADOWS_DONE, CK_AO, CK_AO_DONE, CK_DLSS_EVAL, CK_DLSS_DONE, CK_RCAS, CK_RCAS_DONE, CK_SCENE_DONE, CK_POST, CK_FSR,
-       CK_PRESENT, CK_FRAME_END, CK_FOG, CK_FOG_DONE, CK_COUNT };
+       CK_PRESENT, CK_FRAME_END, CK_FOG, CK_FOG_DONE, CK_GRADE, CK_GRADE_DONE, CK_COUNT };
 static const char *const k_ckpt[CK_COUNT] = {
     "?", "frame begin", "one-off upload", "draw", "scene_end", "motion vectors", "RT capture finish", "BLAS build", "TLAS build",
     "acceleration structures done", "RT shadows", "RT shadows done", "RT ambient occlusion", "RT ambient occlusion done",
     "DLSS evaluate (NGX)", "DLSS evaluate done", "RCAS", "RCAS done", "scene_end done", "game post-processing / HUD", "FSR",
-    "present (window blit)", "frame command buffer end", "volumetric fog", "volumetric fog done"};
+    "present (window blit)", "frame command buffer end", "volumetric fog", "volumetric fog done", "colour grading", "colour grading done"};
 static PFN_vkCmdSetCheckpointNV pfn_ckpt;
 static PFN_vkGetQueueCheckpointDataNV pfn_ckpt_data;
 static PFN_vkGetDeviceFaultInfoEXT pfn_fault_info;
@@ -1665,6 +1674,7 @@ static void settings_path(char *out, size_t n) { snprintf(out, n, "%s/game/hta_v
 static void settings_load(void)
 {
     g_set.fog = FOG_DEFAULT; /* unless the file says otherwise */
+    g_set.grade = GRADE_DEFAULT;
     char path[1024];
     settings_path(path, sizeof path);
     FILE *f = fopen(path, "r");
@@ -1684,6 +1694,8 @@ static void settings_load(void)
         else if (sscanf(line, "rt_shadow=%d", &v) == 1) g_set.rt_shadow = v < 0 ? 0 : v > 10 ? 10 : v;
         else if (sscanf(line, "rt_ao=%d", &v) == 1) g_set.rt_ao = v < 0 ? 0 : v > 10 ? 10 : v;
         else if (sscanf(line, "fog=%d", &v) == 1) g_set.fog = v < 0 ? 0 : v > 10 ? 10 : v;
+        else if (sscanf(line, "grade=%d", &v) == 1) g_set.grade = v < 0 || v >= GRADE_COUNT ? GRADE_OFF : v;
+        else if (sscanf(line, "grade_str=%d", &v) == 1) g_set.grade_str = v < 0 ? 0 : v > 10 ? 10 : v;
     }
     fclose(f);
     if (g_set.quality < 0 || g_set.quality > 4) g_set.quality = 0;
@@ -1703,6 +1715,7 @@ static void settings_save(void)
     fprintf(f, "upscaler=%d\nquality=%d\nsharpness=%d\nvsync=%d\nfullscreen=%d\nfps_limit=%d\npad_sens=%d\n", g_set.upscaler, g_set.quality,
             g_set.sharpness, g_set.vsync, g_set.fullscreen, g_set.fps_limit, g_set.pad_sens);
     fprintf(f, "rt=%d\nrt_shadow=%d\nrt_ao=%d\nfog=%d\n", g_set.rt, g_set.rt_shadow, g_set.rt_ao, g_set.fog);
+    fprintf(f, "grade=%d\ngrade_str=%d\n", g_set.grade, g_set.grade_str);
     if (ow) fprintf(f, "output_w=%d\noutput_h=%d\nrender_w=%d\nrender_h=%d\n", ow, oh, (int)(ow * k_scale[g_set.quality]) & ~1,
                     (int)(oh * k_scale[g_set.quality]) & ~1);
     fclose(f);
@@ -2516,6 +2529,7 @@ static void rt_begin_frame(void)
     g_rt_on = g_rt_supported ? mode : 0;
     g_fog_on = fog_strength() > 0;
     g_rt_geo = g_rt_supported && (g_rt_on || g_fog_on);
+    g_grade_on = grade_style() != GRADE_OFF && grade_strength() > 0;
     g_scene_done = 0;
     g_rt_nsun = 0;
     g_rt_vp_draws = g_rt_vp_col = g_rt_vp_row = 0;
@@ -2745,7 +2759,7 @@ static VkDeviceAddress rt_address(VkBuffer b)
 
 static void rt_timestamp(uint32_t slot)
 {
-    if (!g_rt_queries || slot >= 12) return;
+    if (!g_rt_queries || slot >= 14) return;
     vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_rt_queries, slot);
     g_rt_qmask |= 1u << slot;
 }
@@ -2817,7 +2831,7 @@ static void rt_as_init(void)
     VkQueueFamilyProperties qf[16];
     vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, qf);
     if (qfam < nq && qf[qfam].timestampValidBits) {
-        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 12};
+        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 14};
         CHECK(vkCreateQueryPool(dev, &qi, NULL, &g_rt_queries));
         g_ts_period = p.limits.timestampPeriod;
     }
@@ -2930,7 +2944,7 @@ static void rt_build(void)
     g_rt_as_geoms = ngeo[0];
     g_rt_as_tris = tris[0];
     if (!ngeo[0]) return;
-    if (g_rt_queries) vkCmdResetQueryPool(fcb, g_rt_queries, 0, 12);
+    if (g_rt_queries) vkCmdResetQueryPool(fcb, g_rt_queries, 0, 14);
     g_rt_qmask = 0;
     rt_timestamp(0);
     /* clip -> view */
@@ -3095,12 +3109,12 @@ static void rt_vis_write(uint32_t frame)
 
 /* Timestamps of the last submitted RT work (call after its fence). Returns the written slots, 0 when
    there is nothing or (without `wait`) a result is not ready: the CPU never stalls in live mode. */
-static uint32_t rt_read_times(uint64_t t[12], VkQueryResultFlags wait)
+static uint32_t rt_read_times(uint64_t t[14], VkQueryResultFlags wait)
 {
     uint32_t mask = g_rt_qmask;
     g_rt_qmask = 0;
     if (!g_rt_queries || (mask & 15) != 15) return 0;
-    for (uint32_t i = 0; i < 12; i++) /* only written slots: waiting for the others would never end */
+    for (uint32_t i = 0; i < 14; i++) /* only written slots: waiting for the others would never end */
         if ((mask & (1u << i)) &&
             vkGetQueryPoolResults(dev, g_rt_queries, i, 1, 8, &t[i], 8, VK_QUERY_RESULT_64_BIT | wait) != VK_SUCCESS)
             return 0;
@@ -3112,7 +3126,7 @@ static uint32_t rt_read_times(uint64_t t[12], VkQueryResultFlags wait)
 
 static void rt_live_timing(void)
 {
-    uint64_t t[12] = {0};
+    uint64_t t[14] = {0};
     uint32_t mask = rt_read_times(t, 0);
     if (!mask) return;
     double ticks = (double)(t[3] - t[0]) + ((mask & 0xC0) == 0xC0 ? (double)(t[7] - t[6]) : 0.0) +
@@ -3123,7 +3137,7 @@ static void rt_live_timing(void)
 
 static void rt_timing(uint32_t frame) /* replay: one line per frame */
 {
-    uint64_t t[12] = {0};
+    uint64_t t[14] = {0};
     uint32_t mask = rt_read_times(t, VK_QUERY_RESULT_WAIT_BIT);
     if (!mask) return;
     double ms = g_ts_period * 1e-6;
@@ -3134,6 +3148,7 @@ static void rt_timing(uint32_t frame) /* replay: one line per frame */
                  *(const uint32_t *)g_rt_stats.map);
     if ((mask & 0x300) == 0x300) snprintf(vis + strlen(vis), sizeof vis - strlen(vis), ", ambient occlusion %.3f ms", (t[9] - t[8]) * ms);
     if ((mask & 0xC00) == 0xC00) snprintf(vis + strlen(vis), sizeof vis - strlen(vis), ", fog %.3f ms", (t[11] - t[10]) * ms);
+    if ((mask & 0x3000) == 0x3000) snprintf(vis + strlen(vis), sizeof vis - strlen(vis), ", grading %.3f ms", (t[13] - t[12]) * ms);
     fprintf(stderr, "rt: frame %u: AS %u geometries, %u triangles, %u over the device limits; GPU xform %.3f ms, BLAS %.3f ms, TLAS %.3f ms%s\n",
             frame, g_rt_as_geoms, g_rt_as_tris, g_rt_as_dropped, (t[1] - t[0]) * ms, (t[2] - t[1]) * ms, (t[3] - t[2]) * ms, vis);
 }
@@ -3648,11 +3663,288 @@ static void fx_fog(void)
     rt_timestamp(11);
 }
 
+/* ================= colour grading (docs/FX_PLAN.md FX2) =================
+   A 32^3 table in display (sRGB) values made on the CPU and applied to the finished 3D scene
+   (fx_grade.comp), before DLSS and the HUD. The strength mixes the table with the identity. */
+#define LUT_N 32
+static VkPipeline g_grade_pipe;
+static VkPipelineLayout g_grade_layout;
+static VkDescriptorSet g_grade_set;
+static VkSampler g_grade_sampler;
+static image_t g_grade_lut;
+static buffer_t g_grade_stage;
+static int g_lut_style = -1;
+static float g_lut_str = -1;
+static float *g_cube; /* the user's .cube table, r fastest */
+static int g_cube_n;
+static float g_cube_min[3], g_cube_max[3];
+
+static int grade_load_cube(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char line[256];
+    int n = 0, got = 0, bad = 0;
+    float *t = NULL, lo[3] = {0, 0, 0}, hi[3] = {1, 1, 1};
+    while (!bad && fgets(line, sizeof line, f)) {
+        float r, g, b;
+        char *s = line + strspn(line, " \t");
+        if (!*s || *s == '#' || *s == '\r' || *s == '\n' || !strncmp(s, "TITLE", 5)) continue;
+        if (sscanf(s, "LUT_3D_SIZE %d", &n) == 1) {
+            if (n < 2 || n > 65 || t) bad = 1;
+            else t = malloc((size_t)n * n * n * 3 * sizeof *t);
+        } else if (sscanf(s, "DOMAIN_MIN %f %f %f", &lo[0], &lo[1], &lo[2]) == 3) continue;
+        else if (sscanf(s, "DOMAIN_MAX %f %f %f", &hi[0], &hi[1], &hi[2]) == 3) continue;
+        else if (sscanf(s, "%f %f %f", &r, &g, &b) == 3) {
+            if (!t || got >= n * n * n || !isfinite(r) || !isfinite(g) || !isfinite(b)) bad = 1;
+            else { t[got * 3] = r; t[got * 3 + 1] = g; t[got * 3 + 2] = b; got++; }
+        } else bad = 1;
+    }
+    fclose(f);
+    if (bad || !t || got != n * n * n || !(hi[0] > lo[0]) || !(hi[1] > lo[1]) || !(hi[2] > lo[2])) {
+        fprintf(stderr, "grade: %s is not a usable 3D .cube table - ignored\n", path);
+        free(t);
+        return 0;
+    }
+    g_cube = t;
+    g_cube_n = n;
+    memcpy(g_cube_min, lo, sizeof lo);
+    memcpy(g_cube_max, hi, sizeof hi);
+    fprintf(stderr, "grade: loaded %s (%d^3)\n", path, n);
+    return 1;
+}
+
+/* the style "wlasny": game/mods/<mod>/lut.cube of the first mod that has one (the load order of the
+   mod loader: mods/modlist.txt, else by name), else out/lut.cube. Looked up once. */
+static int grade_file_available(void)
+{
+    static int found = -1;
+    if (found >= 0) return found;
+    found = 0;
+    char path[1400], dir[1100];
+    snprintf(dir, sizeof dir, "%s/game/mods", g_root);
+    snprintf(path, sizeof path, "%s/modlist.txt", dir);
+    FILE *f = fopen(path, "r");
+    if (f) {
+        char line[256];
+        while (!found && fgets(line, sizeof line, f)) {
+            char *s = line + strspn(line, " \t");
+            s[strcspn(s, "\r\n")] = 0;
+            if (!*s || *s == '#' || *s == '-') continue;
+            snprintf(path, sizeof path, "%s/%s/lut.cube", dir, s);
+            found = grade_load_cube(path);
+        }
+        fclose(f);
+    } else {
+        struct dirent **names;
+        int n = scandir(dir, &names, NULL, alphasort);
+        for (int i = 0; i < n; i++) {
+            if (!found && names[i]->d_name[0] != '.') {
+                snprintf(path, sizeof path, "%s/%s/lut.cube", dir, names[i]->d_name);
+                found = grade_load_cube(path);
+            }
+            free(names[i]);
+        }
+        if (n >= 0) free(names);
+    }
+    if (!found) {
+        snprintf(path, sizeof path, "%s/out/lut.cube", g_root);
+        found = grade_load_cube(path);
+    }
+    return found;
+}
+
+/* the style of this frame: the setting grade, overridden by HTA_VK_GRADE (number or name; tests) */
+static int grade_style(void)
+{
+    static int env = -2;
+    if (env == -2) {
+        static const char *const names[GRADE_COUNT] = {"oryginal", "naturalny", "cieply", "chlodny", "wlasny"};
+        const char *e = getenv("HTA_VK_GRADE");
+        env = -1;
+        if (e) {
+            env = atoi(e);
+            for (int i = 0; i < GRADE_COUNT; i++)
+                if (!strcmp(e, names[i])) env = i;
+        }
+    }
+    int s = env >= 0 ? env : g_set.grade;
+    if (s <= GRADE_OFF || s >= GRADE_COUNT) return GRADE_OFF;
+    return s == GRADE_FILE && !grade_file_available() ? GRADE_OFF : s;
+}
+
+static float grade_strength(void)
+{
+    static float env = -2;
+    if (env == -2) env = getenv("HTA_VK_GRADE_STR") ? (float)atof(getenv("HTA_VK_GRADE_STR")) : -1;
+    float s = env >= 0 ? env : (float)g_set.grade_str;
+    return (s > 10 ? 10 : s) * 0.1f;
+}
+
+static float to_linear(float v) { return v <= 0.04045f ? v / 12.92f : powf((v + 0.055f) / 1.055f, 2.4f); }
+static float to_srgb(float v) { return v <= 0.0031308f ? v * 12.92f : 1.055f * powf(v, 1 / 2.4f) - 0.055f; }
+static float clamp01(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+
+/* The built-in styles at full strength (10). All work in linear light:
+   contrast: an S curve through `pivot` that keeps black and white (nothing clips);
+   vibrance: more saturation where there is little; saturation: of everything;
+   warmth / green: white balance, brightness kept; lift: raises the shadows. */
+typedef struct { float contrast, pivot, vibrance, saturation, warmth, green, lift; } grade_t;
+static const grade_t k_grades[GRADE_FILE] = {
+    [GRADE_NATURAL] = {1.34f, 0.22f, 0.48f, 1.05f, 0.012f, 0.0f, 0.000f},
+    [GRADE_WARM] = {1.24f, 0.22f, 0.20f, 1.04f, 0.140f, -0.020f, 0.004f},
+    [GRADE_COOL] = {1.34f, 0.23f, 0.00f, 0.76f, -0.110f, 0.0f, 0.000f},
+};
+
+static void grade_apply(const grade_t *g, const float in[3], float out[3])
+{
+    const float W[3] = {0.2126f, 0.7152f, 0.0722f};
+    float c[3] = {to_linear(in[0]), to_linear(in[1]), to_linear(in[2])};
+    float wb[3] = {1 + g->warmth, 1 + g->green, 1 - g->warmth};
+    float norm = W[0] * wb[0] + W[1] * wb[1] + W[2] * wb[2];
+    for (int i = 0; i < 3; i++) c[i] *= wb[i] / norm;
+    float y = W[0] * c[0] + W[1] * c[1] + W[2] * c[2];
+    if (y > 1e-6f && y < 1) { /* contrast on the luminance, the colour keeps its ratios */
+        float a = powf(y, g->contrast), k = powf(g->pivot / (1 - g->pivot), g->contrast - 1);
+        float t = a / (a + k * powf(1 - y, g->contrast));
+        t += g->lift * powf(1 - t, 4);
+        for (int i = 0; i < 3; i++) c[i] *= t / y;
+        y = t;
+    } else if (y <= 1e-6f) {
+        y = g->lift;
+        for (int i = 0; i < 3; i++) c[i] = y;
+    }
+    float mx = fmaxf(c[0], fmaxf(c[1], c[2])), mn = fminf(c[0], fminf(c[1], c[2]));
+    float sat = mx > 1e-6f ? (mx - mn) / mx : 0;
+    float s = g->saturation * (1 + g->vibrance * (1 - sat) * (1 - sat));
+    for (int i = 0; i < 3; i++) c[i] = y + (c[i] - y) * s;
+    mx = fmaxf(c[0], fmaxf(c[1], c[2]));
+    if (mx > 1 && mx > y) { /* a channel left the range: desaturate rather than clip */
+        float k = (1 - y) / (mx - y);
+        if (k < 0) k = 0;
+        for (int i = 0; i < 3; i++) c[i] = y + (c[i] - y) * k;
+    }
+    for (int i = 0; i < 3; i++) out[i] = to_srgb(clamp01(c[i]));
+}
+
+static void grade_cube(const float in[3], float out[3])
+{
+    float p[3], f[3];
+    int i0[3], i1[3], n = g_cube_n;
+    for (int i = 0; i < 3; i++) {
+        p[i] = clamp01((in[i] - g_cube_min[i]) / (g_cube_max[i] - g_cube_min[i])) * (n - 1);
+        i0[i] = (int)p[i];
+        i1[i] = i0[i] + 1 < n ? i0[i] + 1 : i0[i];
+        f[i] = p[i] - i0[i];
+    }
+    out[0] = out[1] = out[2] = 0;
+    for (int k = 0; k < 8; k++) {
+        float w = (k & 1 ? f[0] : 1 - f[0]) * (k & 2 ? f[1] : 1 - f[1]) * (k & 4 ? f[2] : 1 - f[2]);
+        const float *t = g_cube + 3 * ((k & 1 ? i1[0] : i0[0]) + n * ((k & 2 ? i1[1] : i0[1]) + n * (size_t)(k & 4 ? i1[2] : i0[2])));
+        for (int i = 0; i < 3; i++) out[i] += w * clamp01(t[i]);
+    }
+}
+
+/* fills the staging buffer: A2B10G10R10 texels, red fastest */
+static void grade_lut(int style, float strength, uint32_t *texel)
+{
+    for (int b = 0; b < LUT_N; b++)
+        for (int g = 0; g < LUT_N; g++)
+            for (int r = 0; r < LUT_N; r++) {
+                const float in[3] = {r / (LUT_N - 1.0f), g / (LUT_N - 1.0f), b / (LUT_N - 1.0f)};
+                float out[3];
+                if (style == GRADE_FILE) grade_cube(in, out);
+                else grade_apply(&k_grades[style], in, out);
+                uint32_t v = 3u << 30;
+                for (int i = 0; i < 3; i++) v |= (uint32_t)(clamp01(in[i] + (out[i] - in[i]) * strength) * 1023.0f + 0.5f) << (10 * i);
+                *texel++ = v;
+            }
+}
+
+static void grade_make_lut_image(void)
+{
+    image_t im = {0};
+    im.fmt = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    im.w = im.h = LUT_N;
+    im.levels = im.layers = 1;
+    im.aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    im.layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_3D, .format = im.fmt, .extent = {LUT_N, LUT_N, LUT_N},
+                            .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                            .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+    CHECK(vkCreateImage(dev, &ci, NULL, &im.img));
+    VkMemoryRequirements mr;
+    vkGetImageMemoryRequirements(dev, im.img, &mr);
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
+                               .memoryTypeIndex = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+    CHECK(vkAllocateMemory(dev, &ai, NULL, &im.mem));
+    CHECK(vkBindImageMemory(dev, im.img, im.mem, 0));
+    VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = im.img, .viewType = VK_IMAGE_VIEW_TYPE_3D, .format = im.fmt,
+                                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    CHECK(vkCreateImageView(dev, &vi, NULL, &im.view));
+    g_grade_lut = im;
+}
+
+static void fx_grade(void)
+{
+    int style = grade_style();
+    float strength = grade_strength();
+    if (style == GRADE_OFF || !(strength > 0) || !color.img) return;
+    if (!g_grade_pipe) {
+        VkDescriptorType t[2] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+        rt_compute("fx_grade.spv", t, 2, 8, &g_grade_pipe, &g_grade_layout, &g_grade_set, VK_NULL_HANDLE);
+        VkSamplerCreateInfo si = {VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .magFilter = VK_FILTER_LINEAR, .minFilter = VK_FILTER_LINEAR,
+                                  .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                  .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+        CHECK(vkCreateSampler(dev, &si, NULL, &g_grade_sampler));
+        g_grade_stage = make_buffer((VkDeviceSize)LUT_N * LUT_N * LUT_N * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1);
+    }
+    end_pass();
+    if (style != g_lut_style || strength != g_lut_str) { /* new table: a new image, the old one is retired */
+        g_lut_style = style;
+        g_lut_str = strength;
+        grade_lut(style, strength, g_grade_stage.map); /* the previous frame has completed */
+        image_retire(&g_grade_lut);
+        grade_make_lut_image();
+        to_layout(fcb, &g_grade_lut, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkBufferImageCopy bc = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {LUT_N, LUT_N, LUT_N}};
+        vkCmdCopyBufferToImage(fcb, g_grade_stage.buf, g_grade_lut.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bc);
+        to_layout(fcb, &g_grade_lut, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+    rt_shadow_image();
+    VkImageCopy ic = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                      .extent = {bb_w, bb_h, 1}};
+    int timed = g_rt_tlas_ready; /* the queries are reset with the acceleration structure build */
+    if (timed) rt_timestamp(12);
+    to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyImage(fcb, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_shadow_img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_GENERAL);
+    rt_ao_compute_barrier();
+    VkDescriptorImageInfo li = {g_grade_sampler, g_grade_lut.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo ii = {VK_NULL_HANDLE, g_shadow_img.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet w[2] = {
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_grade_set, .dstBinding = 0, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &li},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_grade_set, .dstBinding = 1, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &ii}};
+    vkUpdateDescriptorSets(dev, 2, w, 0, NULL);
+    const uint32_t pc[2] = {bb_w, bb_h};
+    vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_grade_pipe);
+    vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_grade_layout, 0, 1, &g_grade_set, 0, NULL);
+    vkCmdPushConstants(fcb, g_grade_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, pc);
+    vkCmdDispatch(fcb, (bb_w + 7) / 8, (bb_h + 7) / 8, 1);
+    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyImage(fcb, g_shadow_img.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    if (timed) rt_timestamp(13);
+}
+
 /* The 3D scene is complete: the HUD is about to be drawn or post-processing is about to read the back
    buffer. RT first (render resolution), then DLSS. Also called at the end of a frame without either. */
 static void scene_end(void)
 {
-    if (g_scene_done || g_post || (!g_mv_on && !g_rt_geo && !g_fog_on)) return;
+    if (g_scene_done || g_post || (!g_mv_on && !g_rt_geo && !g_fog_on && !g_grade_on)) return;
     g_scene_done = 1;
     g_ck_post = 0;
     ckpt(fcb, CK_SCENE_END, (uint32_t)frame_draws);
@@ -3687,6 +3979,11 @@ static void scene_end(void)
             }
         }
     }
+    if (g_grade_on && g_scene_depth_draws > 0) { /* after the fog, before DLSS and the HUD */
+        ckpt(fcb, CK_GRADE, 0);
+        fx_grade();
+        ckpt(fcb, CK_GRADE_DONE, 0);
+    }
     dlss_point();
     ckpt(fcb, CK_SCENE_DONE, 0);
 }
@@ -3702,9 +3999,9 @@ static SDL_Renderer *g_menu_ren;
 static image_t g_menu_img;
 static buffer_t g_menu_stage;
 #define MENU_W 560
-#define MENU_H 430
-#define MENU_ITEMS 12
-enum { MI_UPSCALER, MI_QUALITY, MI_SHARPNESS, MI_VSYNC, MI_FULLSCREEN, MI_FPS, MI_PAD, MI_RT, MI_RT_SHADOW, MI_RT_AO, MI_FOG, MI_CLOSE };
+#define MENU_H 456
+#define MENU_ITEMS 14
+enum { MI_UPSCALER, MI_QUALITY, MI_SHARPNESS, MI_VSYNC, MI_FULLSCREEN, MI_FPS, MI_PAD, MI_RT, MI_RT_SHADOW, MI_RT_AO, MI_FOG, MI_GRADE, MI_GRADE_STR, MI_CLOSE };
 static char g_menu_line[MENU_ITEMS][96];
 
 static void menu_render(void)
@@ -3734,6 +4031,9 @@ static void menu_render(void)
     /* the shafts need rays even with ray tracing off; without ray query only the height fog is drawn */
     if (!g_set.fog) snprintf(line[MI_FOG], 96, "Mgla/promienie: wyl.");
     else snprintf(line[MI_FOG], 96, "Mgla/promienie: %d / 10 (%s)", g_set.fog, g_rt_supported ? "uzywa RT" : "bez snopow");
+    static const char *const k_grade[GRADE_COUNT] = {"oryginal", "naturalny", "cieply", "chlodny", "wlasny (.cube)"};
+    snprintf(line[MI_GRADE], 96, "Kolory:      %s", k_grade[g_set.grade]);
+    snprintf(line[MI_GRADE_STR], 96, "Sila kolorow: %d / 10", g_set.grade_str);
     snprintf(line[MI_CLOSE], 96, "Zamknij menu");
     for (int i = 0; i < MENU_ITEMS; i++) {
         if (i == g_menu_sel) SDL_SetRenderDrawColor(g_menu_ren, 255, 255, 255, 255);
@@ -3797,6 +4097,8 @@ static void menu_change(int dir) /* dir -1/+1 changes the selected value */
     case MI_RT_SHADOW: g_set.rt_shadow += dir; if (g_set.rt_shadow < 0) g_set.rt_shadow = 0; if (g_set.rt_shadow > 10) g_set.rt_shadow = 10; break;
     case MI_RT_AO: g_set.rt_ao += dir; if (g_set.rt_ao < 0) g_set.rt_ao = 0; if (g_set.rt_ao > 10) g_set.rt_ao = 10; break;
     case MI_FOG: g_set.fog += dir; if (g_set.fog < 0) g_set.fog = 0; if (g_set.fog > 10) g_set.fog = 10; break;
+    case MI_GRADE: { int n = grade_file_available() ? GRADE_COUNT : GRADE_FILE; g_set.grade = (g_set.grade % n + n + dir) % n; } break;
+    case MI_GRADE_STR: g_set.grade_str += dir; if (g_set.grade_str < 0) g_set.grade_str = 0; if (g_set.grade_str > 10) g_set.grade_str = 10; break;
     case MI_CLOSE: g_menu_open = 0; break;
     }
     g_menu_dirty = 1;
@@ -4166,7 +4468,7 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     }
     if (!cur_ps) ps = &ffp_ps;
     if (!vs || !ps) { frame_skipped_ffp++; return; }
-    if ((g_mv_on || g_rt_geo || g_fog_on) && !g_scene_done && !g_post && cur_rt == backbuffer_id) {
+    if ((g_mv_on || g_rt_geo || g_fog_on || g_grade_on) && !g_scene_done && !g_post && cur_rt == backbuffer_id) {
         if (ffp_v == 2 && g_scene_depth_draws > 0) scene_end(); /* HUD/UI starts: the 3D scene is complete */
         else if (rs[7]) {
             g_scene_depth_draws++;

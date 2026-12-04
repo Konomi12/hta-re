@@ -252,6 +252,17 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
 - Menu F1 „Mgla/promienie: N / 10”, `fog=` w `game/hta_vk.cfg` (domyślnie 4, w replayu 0),
   `HTA_VK_FOG=0..10` nadpisuje. 0 = obraz bajt w bajt jak bez efektu.
 
+### Korekcja kolorów (FX2 z `docs/FX_PLAN.md`)
+
+- `scene_end()`, po mgle, przed DLSS: tylko scena 3D, bez HUD. `fx_grade.comp` próbkuje tablicę 3D 32³
+  (A2B10G10R10, wartości sRGB) liczoną na CPU w `grade_lut()`; siła jest wmieszana w tablicę. Zmiana
+  stylu lub siły = nowy obraz, stary przez `image_retire()`.
+- Menu F1 „Kolory” i „Sila kolorow”, `grade=` (0 oryginal, 1 naturalny, 2 cieply, 3 chlodny, 4 wlasny)
+  i `grade_str=` w `game/hta_vk.cfg` (w grze domyślnie `naturalny` 5, w replayu wyłączone).
+  `HTA_VK_GRADE` (numer lub nazwa), `HTA_VK_GRADE_STR` nadpisują.
+- `wlasny`: `game/mods/<mod>/lut.cube` (pierwszy mod w kolejności `modlist.txt` / alfabetycznej),
+  inaczej `out/lut.cube`; 3D `.cube` do 65³, czytany raz po starcie. Bez pliku stylu nie ma w menu.
+
 ### Diagnostyka awarii GPU
 
 - `VK_NV_device_diagnostic_checkpoints` (jeśli jest): znaczniki w buforach komend — początek
