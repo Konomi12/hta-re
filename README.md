@@ -14,6 +14,8 @@ on Linux without touching the game logic:
   post-processing and the whole HUD are drawn after DLSS at output resolution.
 - **Volumetric fog and sun shafts** (F1 menu, strength 0..10, default 4; shafts need ray query, without it
   only the height fog is drawn).
+- **HD textures**: your own upscaled copies of the game's textures (made locally with `tools/texupscale.sh`;
+  none are distributed) are loaded in the background and swapped in; F1 menu, on by default.
 - **Colour grading** of the 3D scene (not the HUD): natural (default), warm, cool, or your own 3D `.cube`
   table; F1 menu, strength 0..10.
 - **Ray-traced sun shadows and ambient occlusion** (Vulkan ray query, no vendor SDK; needs a GPU with ray

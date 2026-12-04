@@ -263,6 +263,19 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
 - `wlasny`: `game/mods/<mod>/lut.cube` (pierwszy mod w kolejności `modlist.txt` / alfabetycznej),
   inaczej `out/lut.cube`; 3D `.cube` do 65³, czytany raz po starcie. Bez pliku stylu nie ma w menu.
 
+### Tekstury HD (FX3b z `docs/FX_PLAN.md`)
+
+- Po wgraniu poziomu 0 tekstury 2D host kopiuje go do kolejki wątku tła (`vk/host/hdtex.c`, bez
+  wywołań Vulkana): hash jak w `tools/texdump.py`, `game/mods/<mod>/textures_hd/<hash>.png`, potem
+  `out/texrep/hd/<hash>.png` (wykluczenia z `out/texrep/exclude.txt`), odczyt libpng i mipmapy na CPU.
+- Główny wątek na początku klatki (przed pierwszym rysowaniem) tworzy obraz RGBA8 i kopiuje do niego
+  w buforze komend klatki, do 24 MB na klatkę. Do tego czasu rysowany jest oryginał. Nowe wgranie,
+  redefinicja i usunięcie tekstury odrzucają zamiennik (`image_retire()`).
+- Menu F1 „Tekstury HD *”, `hdtex=` (w grze domyślnie 1, zmiana po restarcie; w replayu wyłączone).
+  `HTA_VK_HDTEX=0/1` nadpisuje, limit pamięci `HTA_VK_HDTEX_MB` (3072). `HTA_VK_HDSYNC=1` (testy)
+  czeka na wątek, więc obraz nie zależy od czasu; `HTA_VK_HDLOG=1` wypisuje hash każdej tekstury.
+- `HTA_VK_TEXDUMP=1`: tekstury bez zamiennika trafiają do `out/texrep/src/` i `manifest.tsv`.
+
 ### Diagnostyka awarii GPU
 
 - `VK_NV_device_diagnostic_checkpoints` (jeśli jest): znaczniki w buforach komend — początek

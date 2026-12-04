@@ -198,3 +198,25 @@ Proxy (`proxy/`), format strumienia, mysz/wejście, wektory ruchu i DLSS poza in
   daje obraz bajt w bajt, uszkodzona jest ignorowana, zamieniająca R i B zmienia scenę, a nie HUD;
   przełączanie stylów w menu i replaye bez błędów walidacji (lavapipe i RTX); brak nowych Xid.
   Bez testu na żywo.
+
+### FX3b — podmiana w hoście
+
+- **Hash** liczony przez host dla 5 nagrań: 253/253 pozycji manifestu, 164/164 plików HD użytych,
+  89/89 wykluczonych pominiętych.
+- **Odstępstwo od punktu 1**: mipmapy liczy wątek tła na CPU (filtr 2×2), nie blity w buforze klatki.
+- **Wycinanki** dostają HD razem z alfą: sylwetki liści bez widocznej zmiany, udział liści na tle nieba
+  rośnie o 1,2–1,8 punktu procentowego (nie przerzedzają się). `tex_solid` i UV z oryginału.
+- **Domyślnie w grze włączone**: ciężarówka i dachy wyraźnie ostrzejsze, droga i trawa trochę, a średni
+  kolor i jasność bez zmian (różnica < 0,2 / 255). Obrazy: `out/fx3/przed_po_zblizenia.png`
+  (RT=2, mgła 4, `naturalny`).
+- **Pamięć** (z mipami): jazda 683 MB (56 tekstur), przelot 631 MB (58), menu / start 1,4 GB (128);
+  limit 3072 MB.
+- **Czas** (RTX 5080): poziom gotowy po ok. 1,7 s pracy w tle (menu ok. 3,8 s), do tego czasu oryginały;
+  w wątku renderującym najwyżej 4,9 ms na klatkę.
+- **Stabilność** na `out/pan_stream` z DLSS (średnia różnica kolejnych klatek, wył. / wł.): 0,367 / 0,322.
+- **Testy**: regresja PASS; DLSS bez RT wobec `out/dt5/perf_new` 300/300; `hdtex` wył. (DLSS, RT=2,
+  mgła, kolory) bajt w bajt jak w 2d00604; zrzut `HTA_VK_TEXDUMP` 101/101 PNG identycznych z
+  `texdump.py`; podmiana z `textures_hd` moda, uszkodzony PNG i limit pamięci sprawdzone; 0 błędów
+  walidacji (lavapipe i RTX), brak nowych Xid. Bez testu na żywo.
+- Uwaga niezwiązana: replay `out/start_stream` z `HTA_VK_DLSSTEST=2` jest bardzo wolny (41 klatek w 90 s)
+  tak samo w 2d00604 — do osobnego sprawdzenia.

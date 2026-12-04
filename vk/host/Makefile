@@ -17,8 +17,8 @@ dlss_stub.o: dlss_stub.c
 	$(CC) -O2 -c -o $@ $<
 ../../out/ngx/libnvidia-ngx-dlss.so.310.9.16:
 	mkdir -p ../../out/ngx && cp $(DLSS_SDK)/lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.9.16 $@
-hta_vk: hta_vk.c fsr_con.c stream.h ring.h $(DLSS_OBJ) $(DLSS_SO)
-	$(CC) $(CFLAGS) -o $@ hta_vk.c fsr_con.c $(DLSS_OBJ) -I$(FSR) -lvulkan -lSDL3 -lm $(DLSS_LIBS)
+hta_vk: hta_vk.c fsr_con.c hdtex.c hdtex.h stream.h ring.h $(DLSS_OBJ) $(DLSS_SO)
+	$(CC) $(CFLAGS) -o $@ hta_vk.c fsr_con.c hdtex.c $(DLSS_OBJ) -I$(FSR) -lvulkan -lSDL3 -lm -lpng16 -lpthread $(DLSS_LIBS)
 clean:
 	rm -f hta_vk
 

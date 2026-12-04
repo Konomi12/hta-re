@@ -23,6 +23,7 @@
 
 #include "stream.h"
 #include "ring.h"
+#include "hdtex.h"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <time.h>
@@ -49,11 +50,13 @@ typedef struct {
     int fog;        /* volumetric fog and sun shafts 0..10 (0 off); on in the live game by default */
     int grade;      /* colour grading style: GRADE_*, 0 the original colours */
     int grade_str;  /* its strength 0..10 */
+    int hdtex;      /* HD textures (read at startup) */
 } hta_settings;
-static hta_settings g_set = {1, 0, 2, 0, 0, 0, 5, 0, 5, 6, 0, 0, 5}; /* fog and grading off until the settings are loaded: replays stay as before */
+static hta_settings g_set = {1, 0, 2, 0, 0, 0, 5, 0, 5, 6, 0, 0, 5, 0}; /* fog, grading and HD textures off until the settings are loaded: replays stay as before */
 #define FOG_DEFAULT 4
 enum { GRADE_OFF, GRADE_NATURAL, GRADE_WARM, GRADE_COOL, GRADE_FILE, GRADE_COUNT };
 #define GRADE_DEFAULT GRADE_NATURAL
+#define HDTEX_DEFAULT 1
 #define RT_MODES 3
 static const char *k_rt[RT_MODES] = {"wyl.", "cienie", "cienie + AO"};
 static const float k_scale[5] = {1.0f, 0.667f, 0.58f, 0.5f, 0.333f};
@@ -626,6 +629,9 @@ typedef struct {
     int8_t atc[8]; /* PS: texcoord set each sampler is read with, unchanged (-1: none or computed) */
     uint32_t tout; /* VS: texcoord outputs it writes */
     int tex_solid; /* texture: level 0 has (practically) no texel the game's alpha test would remove */
+    image_t rep;      /* HD replacement (RGBA8), sampled instead of img when present */
+    uint32_t rep_gen; /* the level 0 upload a pending replacement has to answer (0 none) */
+    size_t rep_bytes;
     /* surface (kind 7) */
     uint32_t sf_tex, sf_face, sf_level, sf_w, sf_h, sf_fmt, sf_usage;
     image_t own;          /* standalone render target / depth surface */
@@ -894,9 +900,116 @@ static image_t solid_image(uint32_t rgba, int cube)
     return im;
 }
 
+/* ---------- HD textures (docs/FX_PLAN.md FX3b) ----------
+   hdtex.c reads the replacement on its own thread; here, on the Vulkan thread, the image is made and
+   filled in the frame's command buffer before the first draw (a descriptor never changes under a draw),
+   a few per frame. Until then, and for textures without a replacement, the original is used. */
+#define HD_FRAME_BYTES (24u << 20) /* uploaded per frame (one 2048^2 chain is 22.4 MB) */
+static int g_hd_on, g_hd_sync;
+static uint32_t g_hd_gen;
+static size_t g_hd_limit, g_hd_used;
+static unsigned g_hd_live, g_hd_applied, g_hd_over;
+static buffer_t g_hd_stage;
+static double g_hd_max_ms, g_hd_first, g_hd_last;
+
+static void hd_drop(obj_t *o)
+{
+    o->rep_gen = 0;
+    if (!o->rep.img) return;
+    g_hd_used -= o->rep_bytes;
+    g_hd_live--;
+    image_retire(&o->rep);
+}
+
+static void hd_init(void)
+{
+    const char *e = getenv("HTA_VK_HDTEX");
+    g_hd_on = e ? atoi(e) != 0 : g_set.hdtex;
+    int dump = getenv("HTA_VK_TEXDUMP") && atoi(getenv("HTA_VK_TEXDUMP"));
+    g_hd_on = g_hd_on || dump;
+    if (!g_hd_on) return;
+    g_hd_sync = getenv("HTA_VK_HDSYNC") != NULL; /* tests: wait for the replacements, same image every run */
+    g_hd_limit = (size_t)(getenv("HTA_VK_HDTEX_MB") ? atoi(getenv("HTA_VK_HDTEX_MB")) : 3072) << 20;
+    if (e && !atoi(e)) g_hd_limit = 0; /* dump only */
+    else if (!e && !g_set.hdtex) g_hd_limit = 0;
+    hd_start(g_root, dump);
+}
+
+static void hd_report(const char *when)
+{
+    if (!g_hd_on) return;
+    hd_counts c;
+    hd_get_counts(&c);
+    fprintf(stderr, "hdtex: %s: %u in use, %.0f MB of %zu MB; uploads %u, no file %u, excluded %u, unreadable %u, over the limit %u, dumped %u; "
+            "background %.0f ms, window %.1f s, longest on the render thread %.2f ms\n", when, g_hd_live, g_hd_used / 1048576.0,
+            g_hd_limit >> 20, g_hd_applied, c.missing, c.excluded, c.failed, g_hd_over, c.dumped, c.decode_ms, g_hd_last - g_hd_first, g_hd_max_ms);
+}
+
+static void hd_apply(VkCommandBuffer cb, const hd_result *r, VkDeviceSize off)
+{
+    obj_t *o = get_obj(r->id, 3, 0);
+    if (!o || !o->has_img || o->rep_gen != r->gen) return; /* destroyed or uploaded again meanwhile */
+    if (g_hd_used + r->bytes > g_hd_limit) { g_hd_over++; return; }
+    memcpy((char *)g_hd_stage.map + off, r->px, r->bytes);
+    VkComponentMapping id = SWZ_ID;
+    image_retire(&o->rep);
+    o->rep = make_image(VK_FORMAT_R8G8B8A8_UNORM, r->w, r->h, r->levels, 0, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                        VK_IMAGE_ASPECT_COLOR_BIT, id);
+    o->rep_bytes = r->bytes;
+    to_layout(cb, &o->rep, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    VkBufferImageCopy c[16];
+    VkDeviceSize at = off;
+    uint32_t w = r->w, h = r->h;
+    for (uint32_t l = 0; l < r->levels && l < 16; l++) {
+        c[l] = (VkBufferImageCopy){.bufferOffset = at, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1}, .imageExtent = {w, h, 1}};
+        at += (VkDeviceSize)w * h * 4;
+        w = w > 1 ? w / 2 : 1;
+        h = h > 1 ? h / 2 : 1;
+    }
+    vkCmdCopyBufferToImage(cb, g_hd_stage.buf, o->rep.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, r->levels, c);
+    to_layout(cb, &o->rep, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    g_hd_used += r->bytes;
+    g_hd_live++;
+    g_hd_applied++;
+}
+
+/* start of a frame (the previous one has completed, so the staging buffer is free) */
+static void hd_frame(void)
+{
+    static int was_busy;
+    if (!g_hd_on) return;
+    int busy = hd_busy();
+    if (busy) {
+        double t0 = now_s();
+        if (!g_hd_first) g_hd_first = t0;
+        if (!g_hd_stage.buf) g_hd_stage = make_buffer(HD_FRAME_BYTES, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1);
+        size_t used = 0;
+        hd_result r;
+        /* tests (HTA_VK_HDSYNC): wait for everything, one submit per texture, the same image every run */
+        while (hd_poll(&r, HD_FRAME_BYTES - used, g_hd_sync)) {
+            if (g_hd_sync) {
+                VkCommandBuffer cb = begin_once();
+                hd_apply(cb, &r, 0);
+                end_once(cb);
+            } else {
+                hd_apply(fcb, &r, used);
+                used += (r.bytes + 15) & ~(size_t)15;
+                if (used > HD_FRAME_BYTES) used = HD_FRAME_BYTES;
+            }
+            free(r.px);
+        }
+        g_hd_last = now_s();
+        double ms = (g_hd_last - t0) * 1000;
+        if (!g_hd_sync && ms > g_hd_max_ms) g_hd_max_ms = ms;
+    }
+    if (was_busy && !busy) hd_report("loaded");
+    was_busy = busy;
+}
+
 static void def_tex(const uint32_t *p)
 {
     obj_t *o = get_obj(p[0], 3, 1);
+    hd_drop(o);
     if (o->has_img) { /* redefined: the old image dies after the frames that may use it */
         dead_push(o->img.img, o->img.view, VK_NULL_HANDLE, o->img.mem, VK_NULL_HANDLE, VK_NULL_HANDLE);
         memset(&o->img, 0, sizeof o->img);
@@ -1033,6 +1146,13 @@ static void tex_level(const uint32_t *p, const uint8_t *data, uint32_t n)
     b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     vkCmdPipelineBarrier2(cb, &di);
     if (!staged) { end_once(cb); free_buffer(&st); }
+    if (!level && !face) {
+        hd_drop(o); /* new contents: whatever replaced the old ones no longer fits */
+        if (g_hd_on && !o->is_rt && o->tex_kind == 0) {
+            o->rep_gen = ++g_hd_gen;
+            hd_submit(o->id, o->rep_gen, o->tex_fmt, w, h, pitch, data, n);
+        }
+    }
 }
 
 /* ---------- shaders ---------- */
@@ -1531,6 +1651,7 @@ static void begin_frame(void)
     dead_flush();
     dlss_begin_frame();
     rt_begin_frame();
+    hd_frame();
     CHECK(vkResetDescriptorPool(dev, dpool, 0));
     frame_draws = frame_skipped_ffp = frame_skipped_rt = frame_skipped_other = 0;
 }
@@ -1675,6 +1796,7 @@ static void settings_load(void)
 {
     g_set.fog = FOG_DEFAULT; /* unless the file says otherwise */
     g_set.grade = GRADE_DEFAULT;
+    g_set.hdtex = HDTEX_DEFAULT;
     char path[1024];
     settings_path(path, sizeof path);
     FILE *f = fopen(path, "r");
@@ -1695,6 +1817,7 @@ static void settings_load(void)
         else if (sscanf(line, "rt_ao=%d", &v) == 1) g_set.rt_ao = v < 0 ? 0 : v > 10 ? 10 : v;
         else if (sscanf(line, "fog=%d", &v) == 1) g_set.fog = v < 0 ? 0 : v > 10 ? 10 : v;
         else if (sscanf(line, "grade=%d", &v) == 1) g_set.grade = v < 0 || v >= GRADE_COUNT ? GRADE_OFF : v;
+        else if (sscanf(line, "hdtex=%d", &v) == 1) g_set.hdtex = v != 0;
         else if (sscanf(line, "grade_str=%d", &v) == 1) g_set.grade_str = v < 0 ? 0 : v > 10 ? 10 : v;
     }
     fclose(f);
@@ -1715,7 +1838,7 @@ static void settings_save(void)
     fprintf(f, "upscaler=%d\nquality=%d\nsharpness=%d\nvsync=%d\nfullscreen=%d\nfps_limit=%d\npad_sens=%d\n", g_set.upscaler, g_set.quality,
             g_set.sharpness, g_set.vsync, g_set.fullscreen, g_set.fps_limit, g_set.pad_sens);
     fprintf(f, "rt=%d\nrt_shadow=%d\nrt_ao=%d\nfog=%d\n", g_set.rt, g_set.rt_shadow, g_set.rt_ao, g_set.fog);
-    fprintf(f, "grade=%d\ngrade_str=%d\n", g_set.grade, g_set.grade_str);
+    fprintf(f, "grade=%d\ngrade_str=%d\nhdtex=%d\n", g_set.grade, g_set.grade_str, g_set.hdtex);
     if (ow) fprintf(f, "output_w=%d\noutput_h=%d\nrender_w=%d\nrender_h=%d\n", ow, oh, (int)(ow * k_scale[g_set.quality]) & ~1,
                     (int)(oh * k_scale[g_set.quality]) & ~1);
     fclose(f);
@@ -2245,7 +2368,7 @@ static int rt_cutout_source(const obj_t *vs, const obj_t *ps, int ffp_v, int *st
 static int rt_cut_texture(int stage)
 {
     obj_t *t = get_obj(cur_tex[stage], 3, 0);
-    VkImageView v = t->img.view;
+    VkImageView v = t->rep.img ? t->rep.view : t->img.view;
     VkSampler sm = get_sampler(stage);
     for (uint32_t i = 0; i < g_cut_ntex; i++)
         if (g_cut_view[i] == v && g_cut_samp[i] == sm) return (int)i;
@@ -3999,9 +4122,9 @@ static SDL_Renderer *g_menu_ren;
 static image_t g_menu_img;
 static buffer_t g_menu_stage;
 #define MENU_W 560
-#define MENU_H 456
-#define MENU_ITEMS 14
-enum { MI_UPSCALER, MI_QUALITY, MI_SHARPNESS, MI_VSYNC, MI_FULLSCREEN, MI_FPS, MI_PAD, MI_RT, MI_RT_SHADOW, MI_RT_AO, MI_FOG, MI_GRADE, MI_GRADE_STR, MI_CLOSE };
+#define MENU_H 469
+#define MENU_ITEMS 15
+enum { MI_UPSCALER, MI_QUALITY, MI_SHARPNESS, MI_VSYNC, MI_FULLSCREEN, MI_FPS, MI_PAD, MI_RT, MI_RT_SHADOW, MI_RT_AO, MI_FOG, MI_GRADE, MI_GRADE_STR, MI_HDTEX, MI_CLOSE };
 static char g_menu_line[MENU_ITEMS][96];
 
 static void menu_render(void)
@@ -4034,6 +4157,7 @@ static void menu_render(void)
     static const char *const k_grade[GRADE_COUNT] = {"oryginal", "naturalny", "cieply", "chlodny", "wlasny (.cube)"};
     snprintf(line[MI_GRADE], 96, "Kolory:      %s", k_grade[g_set.grade]);
     snprintf(line[MI_GRADE_STR], 96, "Sila kolorow: %d / 10", g_set.grade_str);
+    snprintf(line[MI_HDTEX], 96, "Tekstury HD: %s *", g_set.hdtex ? "wl." : "wyl.");
     snprintf(line[MI_CLOSE], 96, "Zamknij menu");
     for (int i = 0; i < MENU_ITEMS; i++) {
         if (i == g_menu_sel) SDL_SetRenderDrawColor(g_menu_ren, 255, 255, 255, 255);
@@ -4099,6 +4223,7 @@ static void menu_change(int dir) /* dir -1/+1 changes the selected value */
     case MI_FOG: g_set.fog += dir; if (g_set.fog < 0) g_set.fog = 0; if (g_set.fog > 10) g_set.fog = 10; break;
     case MI_GRADE: { int n = grade_file_available() ? GRADE_COUNT : GRADE_FILE; g_set.grade = (g_set.grade % n + n + dir) % n; } break;
     case MI_GRADE_STR: g_set.grade_str += dir; if (g_set.grade_str < 0) g_set.grade_str = 0; if (g_set.grade_str > 10) g_set.grade_str = 10; break;
+    case MI_HDTEX: g_set.hdtex = !g_set.hdtex; break; /* from the next start */
     case MI_CLOSE: g_menu_open = 0; break;
     }
     g_menu_dirty = 1;
@@ -4566,7 +4691,7 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     for (int s = 0; s < 8; s++) {
         obj_t *t = get_obj(cur_tex[s], 3, 0);
         image_t *im = &g_white;
-        if (t && t->has_img) im = (g_post && t->hi.img && t->hi_index == g_dlss_index) ? &t->hi : &t->img;
+        if (t && t->has_img) im = (g_post && t->hi.img && t->hi_index == g_dlss_index) ? &t->hi : t->rep.img ? &t->rep : &t->img;
         else if (t && t->is_rt) im = &g_black;
         else if (t && t->tex_kind == 1) im = &g_white_cube;
         ii[s] = (VkDescriptorImageInfo){get_sampler(s), im->view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
@@ -4778,6 +4903,7 @@ static void destroy_obj(uint32_t id, uint32_t kind)
                 free(o->cpu);
                 if (o->has_img) dead_push(o->img.img, o->img.view, VK_NULL_HANDLE, o->img.mem, VK_NULL_HANDLE, VK_NULL_HANDLE);
                 if (o->hi.img) dead_push(o->hi.img, o->hi.view, VK_NULL_HANDLE, o->hi.mem, VK_NULL_HANDLE, VK_NULL_HANDLE);
+                hd_drop(o);
                 if (o->own.img) dead_push(o->own.img, o->own.view, o->att_view, o->own.mem, VK_NULL_HANDLE, VK_NULL_HANDLE);
                 else if (o->att_view) dead_push(VK_NULL_HANDLE, o->att_view, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
                 if (o->mod) dead_push(VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, o->mod, VK_NULL_HANDLE);
@@ -5268,6 +5394,7 @@ static void live_loop(void)
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     rh->host_ready = 1;
     settings_load();
+    hd_init();
     if (g_set.fullscreen) SDL_SetWindowFullscreen(g_window, true);
     settings_save();
     fprintf(stderr, "live: waiting for the game (start it with HTA_STREAM=live)\n");
@@ -5373,9 +5500,15 @@ int main(int argc, char **argv)
     if (g_live) live_loop();
     else {
         if (getenv("HTA_VK_CFG")) settings_load(); /* test: the settings file of repo_root */
+        hd_init();
         replay(d, st.st_size);
     }
     print_profile();
+    if (g_hd_sync) { /* tests: let the thread finish, so that every hash is logged */
+        hd_result r;
+        while (hd_poll(&r, (size_t)-1, 1)) free(r.px);
+    }
+    hd_report("end");
     vkDeviceWaitIdle(dev);
     return 0;
 }
