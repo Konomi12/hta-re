@@ -42,12 +42,13 @@ typedef struct {
     int fullscreen;
     int fps_limit;  /* 0 none, else frames per second */
     int pad_sens;   /* gamepad right stick speed 1..10 */
-    int rt;         /* ray tracing mode: 0 off, 1 shadows (RT_PLAN stage 7 adds 2 = shadows + AO) */
+    int rt;         /* ray tracing mode: 0 off, 1 shadows, 2 shadows + ambient occlusion */
     int rt_shadow;  /* shadow strength 0..10 */
+    int rt_ao;      /* ambient occlusion strength 0..10 */
 } hta_settings;
-static hta_settings g_set = {1, 0, 2, 0, 0, 0, 5, 0, 5};
-#define RT_MODES 2
-static const char *k_rt[RT_MODES] = {"wyl.", "cienie"};
+static hta_settings g_set = {1, 0, 2, 0, 0, 0, 5, 0, 5, 6};
+#define RT_MODES 3
+static const char *k_rt[RT_MODES] = {"wyl.", "cienie", "cienie + AO"};
 static const float k_scale[5] = {1.0f, 0.667f, 0.58f, 0.5f, 0.333f};
 static const char *k_quality[5] = {"Native (100%)", "Quality (67%)", "Balanced (58%)", "Performance (50%)", "Ultra perf. (33%)"};
 static const int k_fps[5] = {0, 60, 120, 144, 240};
@@ -79,13 +80,15 @@ static void rt_debug_write(uint32_t frame);
 static void rt_points_write(uint32_t frame);
 static void rt_vis_write(uint32_t frame);
 static void rt_mask_write(uint32_t frame);
+static void rt_ao_write(uint32_t frame);
 static void rt_timing(uint32_t frame);
 static void rt_live_timing(void);
 static double g_rt_ms;  /* live statistics (rt_live_timing) */
 static int g_rt_frames;
 /* HTA_VK_RTDEBUG (replay): 1 = view-space depth reconstructed from the depth buffer,
-   2 = captured vertices projected back onto the frame, 3 = primary rays vs the depth buffer, 4 = shadow mask */
+   2 = captured vertices projected back onto the frame, 3 = primary rays vs the depth buffer, 4 = shadow mask, 5 = ambient occlusion */
 static int rt_debug(void) { static int t = -1; if (t < 0) t = getenv("HTA_VK_RTDEBUG") ? atoi(getenv("HTA_VK_RTDEBUG")) : 0; return t; }
+static int rt_mode(void);
 static int g_mv_on;    /* this frame records per-object motion vectors into g_mv (DLSS, or HTA_VK_MVTEST) */
 static int g_pass_mv;  /* the active pass has g_mv as colour attachment 1 */
 static float g_jx, g_jy;
@@ -1538,6 +1541,7 @@ static void settings_load(void)
         /* kept as written on a device without ray query: the menu then shows it as unavailable */
         else if (sscanf(line, "rt=%d", &v) == 1) g_set.rt = v < 0 ? 0 : v >= RT_MODES ? RT_MODES - 1 : v;
         else if (sscanf(line, "rt_shadow=%d", &v) == 1) g_set.rt_shadow = v < 0 ? 0 : v > 10 ? 10 : v;
+        else if (sscanf(line, "rt_ao=%d", &v) == 1) g_set.rt_ao = v < 0 ? 0 : v > 10 ? 10 : v;
     }
     fclose(f);
     if (g_set.quality < 0 || g_set.quality > 4) g_set.quality = 0;
@@ -1556,7 +1560,7 @@ static void settings_save(void)
     fprintf(f, "# hta-vk settings (F1 menu). quality = render scale, applied when the game starts\n");
     fprintf(f, "upscaler=%d\nquality=%d\nsharpness=%d\nvsync=%d\nfullscreen=%d\nfps_limit=%d\npad_sens=%d\n", g_set.upscaler, g_set.quality,
             g_set.sharpness, g_set.vsync, g_set.fullscreen, g_set.fps_limit, g_set.pad_sens);
-    fprintf(f, "rt=%d\nrt_shadow=%d\n", g_set.rt, g_set.rt_shadow);
+    fprintf(f, "rt=%d\nrt_shadow=%d\nrt_ao=%d\n", g_set.rt, g_set.rt_shadow, g_set.rt_ao);
     if (ow) fprintf(f, "output_w=%d\noutput_h=%d\nrender_w=%d\nrender_h=%d\n", ow, oh, (int)(ow * k_scale[g_set.quality]) & ~1,
                     (int)(oh * k_scale[g_set.quality]) & ~1);
     fclose(f);
@@ -1671,6 +1675,7 @@ static void fsr_run(uint32_t w, uint32_t h)
 
 /* ======================= DLSS ======================= */
 static int g_dlss_on;          /* DLSS active for the current frame */
+static int g_mv_ready;         /* this frame's motion vectors are complete (per object + camera) */
 static int g_post;             /* past the DLSS point: the back buffer is g_final (output resolution) */
 static VkImage g_depth_view_img;
 static VkImageView g_depth_view;
@@ -1737,6 +1742,7 @@ static void dlss_begin_frame(void)
     g_dlss_on = 0;
     g_mv_on = 0;
     g_mv_cleared = 0;
+    g_mv_ready = 0;
     if (mv_test()) { g_mv_on = 1; mv_frame_begin(); return; } /* motion vectors without DLSS (lavapipe test) */
     /* HTA_VK_DLSSTEST=<output/render ratio>: DLSS on a replayed stream (quality HTA_VK_DLSSQ, default 0 = DLAA) */
     static float test_ratio = -1;
@@ -1747,7 +1753,7 @@ static void dlss_begin_frame(void)
     float sx = test_ratio > 0 ? test_ratio : (float)g_swap_w / bb_w, sy = test_ratio > 0 ? test_ratio : (float)g_swap_h / bb_h, sc = sx < sy ? sx : sy;
     g_out_w = (uint32_t)(bb_w * sc) & ~1u;
     g_out_h = (uint32_t)(bb_h * sc) & ~1u;
-    if (g_out_w < bb_w) return; /* DLSS does not downscale */
+    if (g_out_w < bb_w) { mv_frame_begin(); return; } /* DLSS does not downscale */
     float ratio = (float)g_out_w / bb_w;
     uint32_t phases = (uint32_t)(8.0f * ratio * ratio + 0.5f);
     if (phases < 8) phases = 8;
@@ -1775,6 +1781,7 @@ static void mv_frame_begin(void)
     if (!g_mvk[0]) {
         for (int i = 0; i < 2; i++) { g_mvk[i] = calloc(MVK_SLOTS, sizeof(mvk_t)); g_mva[i] = malloc(MVA_SIZE); }
     }
+    if (g_rt_supported && rt_mode() >= 2) g_mv_on = 1; /* ambient occlusion reprojects its history */
     if (!g_mv_on) { g_mv_was_on = 0; return; }
     if (!g_mv_was_on) memset(g_mvk[g_mvcur], 0, MVK_SLOTS * sizeof(mvk_t)); /* nothing valid from before */
     g_mv_was_on = 1;
@@ -1882,9 +1889,10 @@ static image_t *depth_target(uint32_t id);
 static void end_pass(void);
 static int g_dlss_ran;
 
-/* DLSS step of scene_end(): upscale the finished scene and continue the frame at output resolution. */
+/* Motion vectors of the finished scene: the per-object ones are in g_mv already; fill the rest with
+   camera motion from the depth. Used by ambient occlusion and by DLSS. */
 static buffer_t g_mvdump;  /* HTA_VK_MVTEST: copy of the motion vectors of this frame */
-static void dlss_point(void)
+static void mv_finish(void)
 {
     if (!g_mv_on || g_post) return;
     g_mv_on = 0; /* motion vectors of this frame are complete */
@@ -1929,13 +1937,32 @@ static void dlss_point(void)
                            .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
     VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
     vkCmdPipelineBarrier2(fcb, &dep);
-    if (!g_dlss_on || (!g_live && getenv("HTA_VK_MVDUMP"))) { /* HTA_VK_MVTEST: keep the vectors for end_frame */
+    if (mv_test() || (!g_live && getenv("HTA_VK_MVDUMP"))) { /* HTA_VK_MVTEST: keep the vectors for end_frame */
         if (!g_mvdump.buf) g_mvdump = make_buffer((VkDeviceSize)bb_w * bb_h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1);
         VkBufferImageCopy c = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {bb_w, bb_h, 1}};
         vkCmdCopyImageToBuffer(fcb, g_mv.img, VK_IMAGE_LAYOUT_GENERAL, g_mvdump.buf, 1, &c);
         vkCmdPipelineBarrier2(fcb, &dep);
     }
-    if (!g_dlss_on) { memcpy(g_prev_vp, vp, sizeof vp); return; }
+    memcpy(g_prev_vp, vp, sizeof vp);
+    g_mv_ready = 1;
+}
+
+/* DLSS step of scene_end(): upscale the finished scene and continue the frame at output resolution. */
+static void dlss_point(void)
+{
+    mv_finish();
+    if (!g_mv_ready || !g_dlss_on || g_post) return;
+    image_t *di = depth_target(main_ds);
+    end_pass();
+    to_layout(fcb, di, VK_IMAGE_LAYOUT_GENERAL); /* the RT passes may have moved them since mv_finish() */
+    to_layout(fcb, &g_mv, VK_IMAGE_LAYOUT_GENERAL);
+    to_layout(fcb, &color, VK_IMAGE_LAYOUT_GENERAL);
+    to_layout(fcb, &g_final, VK_IMAGE_LAYOUT_GENERAL);
+    to_layout(fcb, &g_dlss_raw, VK_IMAGE_LAYOUT_GENERAL);
+    VkMemoryBarrier2 mb = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                           .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
+    VkDependencyInfo dep = {VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
     int q = g_set.quality; /* 0 native = DLAA */
     float js = getenv("HTA_DLSS_JSIGN") ? -1.0f : 1.0f;
     if (g_ring_hdr) g_ring_hdr->host_heartbeat++; /* feature creation can take seconds: tell the game we live */
@@ -1960,7 +1987,6 @@ static void dlss_point(void)
         vkCmdDispatch(fcb, (g_out_w + 7) / 8, (g_out_h + 7) / 8, 1);
         vkCmdPipelineBarrier2(fcb, &dep);
     }
-    memcpy(g_prev_vp, vp, sizeof vp);
     g_dlss_reset = 0;
     if (!ok) { g_dlss_on = 0; return; }
     g_post = 1;
@@ -2315,13 +2341,18 @@ static void rt_points_write(uint32_t frame)
             on_screen ? 100.0 * n[3] / on_screen : 0, path);
 }
 
-static void rt_begin_frame(void)
+/* the RT mode asked for: the setting, overridden by HTA_VK_RT (tests) */
+static int rt_mode(void)
 {
-    /* the mode is fixed for a whole frame: a menu change takes effect with the next one.
-       HTA_VK_RT overrides the setting (tests). */
     static int env = -2;
     if (env == -2) env = getenv("HTA_VK_RT") ? atoi(getenv("HTA_VK_RT")) : -1;
-    int mode = env >= 0 ? env : g_set.rt;
+    return env >= 0 ? env : g_set.rt;
+}
+
+static void rt_begin_frame(void)
+{
+    /* the mode is fixed for a whole frame: a menu change takes effect with the next one */
+    int mode = rt_mode();
     static int warned;
     if (mode && !g_rt_supported && !warned) { fprintf(stderr, "rt: requested, but the device has no ray query - off\n"); warned = 1; }
     g_rt_on = g_rt_supported ? mode : 0;
@@ -2541,7 +2572,7 @@ static VkDeviceAddress rt_address(VkBuffer b)
 
 static void rt_timestamp(uint32_t slot)
 {
-    if (!g_rt_queries || slot >= 8) return;
+    if (!g_rt_queries || slot >= 10) return;
     vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_rt_queries, slot);
     g_rt_qmask |= 1u << slot;
 }
@@ -2613,7 +2644,7 @@ static void rt_as_init(void)
     VkQueueFamilyProperties qf[16];
     vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, qf);
     if (qfam < nq && qf[qfam].timestampValidBits) {
-        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 8};
+        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 10};
         CHECK(vkCreateQueryPool(dev, &qi, NULL, &g_rt_queries));
         g_ts_period = p.limits.timestampPeriod;
     }
@@ -2726,7 +2757,7 @@ static void rt_build(void)
     g_rt_as_geoms = ngeo[0];
     g_rt_as_tris = tris[0];
     if (!ngeo[0]) return;
-    if (g_rt_queries) vkCmdResetQueryPool(fcb, g_rt_queries, 0, 8);
+    if (g_rt_queries) vkCmdResetQueryPool(fcb, g_rt_queries, 0, 10);
     g_rt_qmask = 0;
     rt_timestamp(0);
     /* clip -> view */
@@ -2889,12 +2920,12 @@ static void rt_vis_write(uint32_t frame)
 
 /* Timestamps of the last submitted RT work (call after its fence). Returns the written slots, 0 when
    there is nothing or (without `wait`) a result is not ready: the CPU never stalls in live mode. */
-static uint32_t rt_read_times(uint64_t t[8], VkQueryResultFlags wait)
+static uint32_t rt_read_times(uint64_t t[10], VkQueryResultFlags wait)
 {
     uint32_t mask = g_rt_qmask;
     g_rt_qmask = 0;
     if (!g_rt_queries || (mask & 15) != 15) return 0;
-    for (uint32_t i = 0; i < 8; i++) /* only written slots: waiting for the others would never end */
+    for (uint32_t i = 0; i < 10; i++) /* only written slots: waiting for the others would never end */
         if ((mask & (1u << i)) &&
             vkGetQueryPoolResults(dev, g_rt_queries, i, 1, 8, &t[i], 8, VK_QUERY_RESULT_64_BIT | wait) != VK_SUCCESS)
             return 0;
@@ -2906,25 +2937,27 @@ static uint32_t rt_read_times(uint64_t t[8], VkQueryResultFlags wait)
 
 static void rt_live_timing(void)
 {
-    uint64_t t[8] = {0};
+    uint64_t t[10] = {0};
     uint32_t mask = rt_read_times(t, 0);
     if (!mask) return;
-    double ticks = (double)(t[3] - t[0]) + ((mask & 0xC0) == 0xC0 ? (double)(t[7] - t[6]) : 0.0);
+    double ticks = (double)(t[3] - t[0]) + ((mask & 0xC0) == 0xC0 ? (double)(t[7] - t[6]) : 0.0) +
+                   ((mask & 0x300) == 0x300 ? (double)(t[9] - t[8]) : 0.0);
     g_rt_ms += ticks * g_ts_period * 1e-6;
     g_rt_frames++;
 }
 
 static void rt_timing(uint32_t frame) /* replay: one line per frame */
 {
-    uint64_t t[8] = {0};
+    uint64_t t[10] = {0};
     uint32_t mask = rt_read_times(t, VK_QUERY_RESULT_WAIT_BIT);
     if (!mask) return;
     double ms = g_ts_period * 1e-6;
-    char vis[192] = "";
+    char vis[256] = "";
     if ((mask & 0x30) == 0x30) snprintf(vis, sizeof vis, ", visibility test %.3f ms", (t[5] - t[4]) * ms);
     if ((mask & 0xC0) == 0xC0)
         snprintf(vis + strlen(vis), sizeof vis - strlen(vis), ", shadows %.3f ms (candidate limit hit in %u pixels)", (t[7] - t[6]) * ms,
                  *(const uint32_t *)g_rt_stats.map);
+    if ((mask & 0x300) == 0x300) snprintf(vis + strlen(vis), sizeof vis - strlen(vis), ", ambient occlusion %.3f ms", (t[9] - t[8]) * ms);
     fprintf(stderr, "rt: frame %u: AS %u geometries, %u triangles, %u over the device limits; GPU xform %.3f ms, BLAS %.3f ms, TLAS %.3f ms%s\n",
             frame, g_rt_as_geoms, g_rt_as_tris, g_rt_as_dropped, (t[1] - t[0]) * ms, (t[2] - t[1]) * ms, (t[3] - t[2]) * ms, vis);
 }
@@ -2960,6 +2993,26 @@ static float rt_foliage_strength(void)
     return s;
 }
 
+/* ambient occlusion strength 0..1: the setting rt_ao (0..10), overridden by HTA_VK_RT_AO (tests) */
+static float rt_ao_strength(void)
+{
+    static float env = -2;
+    if (env == -2) env = getenv("HTA_VK_RT_AO") ? (float)atof(getenv("HTA_VK_RT_AO")) : -1;
+    float s = env >= 0 ? env : (float)g_set.rt_ao;
+    return (s > 10 ? 10 : s) * 0.1f;
+}
+
+/* g_shadow_img: bit copy of the colour buffer that compute can write, at its size */
+static void rt_shadow_image(void)
+{
+    if (g_shadow_img.img && g_shadow_img.w == bb_w && g_shadow_img.h == bb_h) return;
+    VkComponentMapping id = SWZ_ID;
+    image_retire(&g_shadow_img);
+    g_shadow_img = make_image(VK_FORMAT_R8G8B8A8_UNORM, bb_w, bb_h, 1, 0,
+                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                              VK_IMAGE_ASPECT_COLOR_BIT, id);
+}
+
 static void rt_shadows(void)
 {
     image_t *di = main_ds ? depth_target(main_ds) : NULL;
@@ -2975,13 +3028,7 @@ static void rt_shadows(void)
         g_shadow_nomask = make_buffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
     }
     end_pass();
-    if (!g_shadow_img.img || g_shadow_img.w != bb_w || g_shadow_img.h != bb_h) {
-        VkComponentMapping id = SWZ_ID;
-        image_retire(&g_shadow_img);
-        g_shadow_img = make_image(VK_FORMAT_R8G8B8A8_UNORM, bb_w, bb_h, 1, 0,
-                                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                                  VK_IMAGE_ASPECT_COLOR_BIT, id);
-    }
+    rt_shadow_image();
     int dump = rt_debug() == 4 && !g_live;
     VkDeviceSize msize = (VkDeviceSize)bb_w * bb_h * 4;
     if (dump && g_shadow_mask.size < msize) { /* replay only: nothing in flight uses it */
@@ -3082,12 +3129,196 @@ static void rt_mask_write(uint32_t frame)
             100 * n[4] / all, 100 * n[5] / all, path);
 }
 
+/* ---- ambient occlusion (stage 7, rt mode 2): one ray per pixel, accumulated over frames along the motion
+   vectors, lightly blurred, then multiplied into the render-resolution colour. ---- */
+#define RT_AO_RADIUS 2.0f  /* ray length in game units; the truck is 2.2 wide, so about metres */
+#define RT_AO_FRAMES 24.0f /* history length */
+static VkPipeline g_ao_pipe[3]; /* rays, accumulate, blur + apply */
+static VkPipelineLayout g_ao_layout[3];
+static VkDescriptorSet g_ao_set[3];
+static image_t g_ao_raw, g_ao_gbuf, g_ao_hist[2];
+static uint32_t g_ao_seq;  /* frame that wrote the history (0: none) */
+static int g_ao_cur;
+static buffer_t g_ao_dump, g_ao_nodump;
+static uint32_t g_ao_w, g_ao_h;
+static int g_ao_pending;
+
+static void rt_ao_compute_barrier(void)
+{
+    rt_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+               VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+}
+
+static void rt_ao_write_set(VkDescriptorSet set, uint32_t binding, VkDescriptorType type, VkImageView view, VkBuffer buf)
+{
+    VkDescriptorImageInfo ii = {type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ? rt_sampler() : VK_NULL_HANDLE, view,
+                                VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorBufferInfo bi = {buf, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = binding, .descriptorCount = 1,
+                              .descriptorType = type, .pImageInfo = buf ? NULL : &ii, .pBufferInfo = buf ? &bi : NULL};
+    vkUpdateDescriptorSets(dev, 1, &w, 0, NULL);
+}
+
+static void rt_ao(void)
+{
+    image_t *di = main_ds ? depth_target(main_ds) : NULL;
+    float strength = rt_ao_strength();
+    if (!g_rt_tlas_ready || !g_mv_ready || !(strength > 0) || !di || !color.img || di->w < bb_w || di->h < bb_h) return;
+    const VkDescriptorType SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                           TX = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    if (!g_ao_pipe[0]) {
+        VkDescriptorType t0[6] = {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, TX, SB, SB, SI, SI};
+        VkDescriptorType t1[5] = {SI, SI, TX, TX, SI};
+        VkDescriptorType t2[5] = {SI, SI, SI, TX, SB};
+        rt_compute("rt_ao.spv", t0, 6, 56, &g_ao_pipe[0], &g_ao_layout[0], &g_ao_set[0], g_cut_dsl);
+        rt_compute("rt_ao_accum.spv", t1, 5, 16, &g_ao_pipe[1], &g_ao_layout[1], &g_ao_set[1], VK_NULL_HANDLE);
+        rt_compute("rt_ao_apply.spv", t2, 5, 16, &g_ao_pipe[2], &g_ao_layout[2], &g_ao_set[2], VK_NULL_HANDLE);
+        g_ao_nodump = make_buffer(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+    }
+    end_pass();
+    if (!g_ao_raw.img || g_ao_raw.w != bb_w || g_ao_raw.h != bb_h) {
+        VkComponentMapping id = SWZ_ID;
+        image_t *all[4] = {&g_ao_raw, &g_ao_gbuf, &g_ao_hist[0], &g_ao_hist[1]};
+        for (int i = 0; i < 4; i++) {
+            image_retire(all[i]); /* may still be used by commands recorded earlier */
+            *all[i] = make_image(VK_FORMAT_R16G16B16A16_SFLOAT, bb_w, bb_h, 1, 0, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                 VK_IMAGE_ASPECT_COLOR_BIT, id);
+        }
+        g_ao_seq = 0;
+    }
+    rt_shadow_image(); /* the writable bit copy of the colour buffer, shared with the shadow pass */
+    int dump = rt_debug() == 5 && !g_live;
+    VkDeviceSize dsize = (VkDeviceSize)bb_w * bb_h * 16;
+    if (dump && g_ao_dump.size < dsize) { /* replay only: nothing in flight uses it */
+        free_buffer(&g_ao_dump);
+        g_ao_dump = make_buffer(dsize, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1);
+    }
+    int reset = !g_ao_seq || g_ao_seq + 1 != g_frame_seq; /* no history of the previous frame */
+    g_ao_seq = g_frame_seq;
+    g_ao_cur ^= 1;
+    image_t *hist_out = &g_ao_hist[g_ao_cur], *hist_in = &g_ao_hist[g_ao_cur ^ 1];
+    memcpy(g_rt_wallbuf.map, g_rt_wall, (size_t)g_rt_nwall * 12);
+    VkImageView dview = rt_depth_view(di);
+    rt_timestamp(8);
+    to_layout(fcb, di, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    to_layout(fcb, &g_mv, VK_IMAGE_LAYOUT_GENERAL);
+    to_layout(fcb, &g_ao_raw, VK_IMAGE_LAYOUT_GENERAL);
+    to_layout(fcb, &g_ao_gbuf, VK_IMAGE_LAYOUT_GENERAL);
+    to_layout(fcb, hist_out, VK_IMAGE_LAYOUT_GENERAL);
+    to_layout(fcb, hist_in, VK_IMAGE_LAYOUT_GENERAL);
+    /* the previous frame's writes of the history, and this frame's camera motion vectors */
+    rt_barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+               VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    /* pass 1: rays */
+    VkWriteDescriptorSetAccelerationStructureKHR wa = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+                                                       .accelerationStructureCount = 1, .pAccelerationStructures = &g_tlas.as};
+    VkWriteDescriptorSet w0 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .pNext = &wa, .dstSet = g_ao_set[0], .dstBinding = 0, .descriptorCount = 1,
+                               .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR};
+    vkUpdateDescriptorSets(dev, 1, &w0, 0, NULL);
+    VkDescriptorImageInfo dii = {rt_sampler(), dview, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet w1 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_ao_set[0], .dstBinding = 1, .descriptorCount = 1,
+                               .descriptorType = TX, .pImageInfo = &dii};
+    vkUpdateDescriptorSets(dev, 1, &w1, 0, NULL);
+    rt_ao_write_set(g_ao_set[0], 2, SB, VK_NULL_HANDLE, g_rt_view.buf);
+    rt_ao_write_set(g_ao_set[0], 3, SB, VK_NULL_HANDLE, g_rt_wallbuf.buf);
+    rt_ao_write_set(g_ao_set[0], 4, SI, g_ao_raw.view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_ao_set[0], 5, SI, g_ao_gbuf.view, VK_NULL_HANDLE);
+    struct { float p00, p11, p20, p21, p22, p32, jx, jy; uint32_t w, h, nwall, frame; float radius, foliage; } pc = {
+        g_cam_proj[0], g_cam_proj[5], g_cam_proj[8], g_cam_proj[9], g_cam_proj[10], g_cam_proj[14],
+        g_dlss_on ? g_jx : 0.0f, g_dlss_on ? g_jy : 0.0f, bb_w, bb_h, g_rt_nwall, g_frame_seq, RT_AO_RADIUS, rt_foliage_strength()};
+    vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_ao_pipe[0]);
+    vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_ao_layout[0], 0, 1, &g_ao_set[0], 0, NULL);
+    rt_bind_cutouts(g_ao_layout[0]);
+    vkCmdPushConstants(fcb, g_ao_layout[0], VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vkCmdDispatch(fcb, (bb_w + 7) / 8, (bb_h + 7) / 8, 1);
+    rt_ao_compute_barrier();
+    /* pass 2: accumulate */
+    rt_ao_write_set(g_ao_set[1], 0, SI, g_ao_raw.view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_ao_set[1], 1, SI, g_ao_gbuf.view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_ao_set[1], 2, TX, g_mv.view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_ao_set[1], 3, TX, hist_in->view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_ao_set[1], 4, SI, hist_out->view, VK_NULL_HANDLE);
+    struct { uint32_t w, h, reset; float max_frames; } ac = {bb_w, bb_h, (uint32_t)reset, RT_AO_FRAMES};
+    vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_ao_pipe[1]);
+    vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_ao_layout[1], 0, 1, &g_ao_set[1], 0, NULL);
+    vkCmdPushConstants(fcb, g_ao_layout[1], VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof ac, &ac);
+    vkCmdDispatch(fcb, (bb_w + 7) / 8, (bb_h + 7) / 8, 1);
+    /* pass 3: blur and darken the colour (through the bit copy) */
+    VkImageCopy ic = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                      .extent = {bb_w, bb_h, 1}};
+    to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyImage(fcb, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_shadow_img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_GENERAL);
+    rt_ao_compute_barrier();
+    rt_ao_write_set(g_ao_set[2], 0, SI, hist_out->view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_ao_set[2], 1, SI, g_ao_gbuf.view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_ao_set[2], 2, SI, g_shadow_img.view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_ao_set[2], 3, TX, g_mv.view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_ao_set[2], 4, SB, VK_NULL_HANDLE, dump ? g_ao_dump.buf : g_ao_nodump.buf);
+    struct { uint32_t w, h, flags; float strength; } fc = {bb_w, bb_h, dump ? 1u : 0u, strength};
+    vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_ao_pipe[2]);
+    vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_ao_layout[2], 0, 1, &g_ao_set[2], 0, NULL);
+    vkCmdPushConstants(fcb, g_ao_layout[2], VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof fc, &fc);
+    vkCmdDispatch(fcb, (bb_w + 7) / 8, (bb_h + 7) / 8, 1);
+    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyImage(fcb, g_shadow_img.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    rt_timestamp(9);
+    if (dump) {
+        rt_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+        g_ao_w = bb_w;
+        g_ao_h = bb_h;
+        g_ao_pending = 1;
+    }
+}
+
+/* HTA_VK_RTDEBUG=5: rtao_<frame>.ppm = the blurred occlusion (white open, dark occluded; without the
+   strength), rtao_<frame>.pfm = (visibility, motion x, motion y) for temporal checks */
+static void rt_ao_write(uint32_t frame)
+{
+    if (!g_ao_pending) return;
+    g_ao_pending = 0;
+    uint32_t w = g_ao_w, h = g_ao_h;
+    const float *v = g_ao_dump.map;
+    uint8_t *px = malloc((size_t)w * h * 4);
+    float *row = malloc((size_t)w * 12);
+    double sum = 0;
+    size_t geo = 0;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/rtao_%06u.pfm", g_outdir, frame);
+    FILE *f = fopen(path, "wb");
+    if (f) fprintf(f, "PF\n%u %u\n-1.0\n", w, h);
+    for (uint32_t y = 0; y < h; y++) {
+        for (uint32_t x = 0; x < w; x++) {
+            const float *a = v + 4 * ((size_t)(h - 1 - y) * w + x); /* PFM rows are bottom-up */
+            row[3 * x] = a[3] > 0 ? a[0] : -1.0f;
+            row[3 * x + 1] = a[1];
+            row[3 * x + 2] = a[2];
+            const float *t = v + 4 * ((size_t)y * w + x);
+            uint8_t g = (uint8_t)(255.0f * (t[0] < 0 ? 0 : t[0] > 1 ? 1 : t[0]));
+            uint8_t *o = px + ((size_t)y * w + x) * 4;
+            o[0] = o[1] = o[2] = g;
+            o[3] = 255;
+            if (t[3] > 0) { sum += t[0]; geo++; }
+        }
+        if (f) fwrite(row, 12, w, f);
+    }
+    if (f) fclose(f);
+    snprintf(path, sizeof path, "%s/rtao_%06u.ppm", g_outdir, frame);
+    write_ppm(path, px, w, h);
+    free(px);
+    free(row);
+    fprintf(stderr, "rt: frame %u: ambient occlusion: mean visibility %.3f over geometry -> %s\n", frame, geo ? sum / geo : 0, path);
+}
+
 /* The 3D scene is complete: the HUD is about to be drawn or post-processing is about to read the back
    buffer. RT first (render resolution), then DLSS. Also called at the end of a frame without either. */
 static void scene_end(void)
 {
     if (g_scene_done || g_post || (!g_mv_on && !g_rt_on)) return;
     g_scene_done = 1;
+    if (g_rt_on >= 2) mv_finish(); /* ambient occlusion needs the motion vectors before DLSS */
     if (g_rt_on && g_scene_depth_draws > 0) {
         if (g_cam_proj[11] == 1.0f && g_cam_proj[0] != 0 && g_cam_proj[5] != 0) { /* perspective camera */
             rt_log(g_last_frame);
@@ -3097,7 +3328,8 @@ static void scene_end(void)
             if (rt_debug() == 1 && !g_live) rt_debug_depth();
             if (rt_debug() == 2 && !g_live) rt_debug_points();
             if (rt_debug() == 3 && !g_live) rt_debug_vis();
-            rt_shadows(); /* RT mode 1 and 2 (ambient occlusion: stage 7) */
+            rt_shadows(); /* RT mode 1 and 2 */
+            if (g_rt_on >= 2) rt_ao();
         }
     }
     dlss_point();
@@ -3114,9 +3346,9 @@ static SDL_Renderer *g_menu_ren;
 static image_t g_menu_img;
 static buffer_t g_menu_stage;
 #define MENU_W 560
-#define MENU_H 378
-#define MENU_ITEMS 10
-enum { MI_UPSCALER, MI_QUALITY, MI_SHARPNESS, MI_VSYNC, MI_FULLSCREEN, MI_FPS, MI_PAD, MI_RT, MI_RT_SHADOW, MI_CLOSE };
+#define MENU_H 404
+#define MENU_ITEMS 11
+enum { MI_UPSCALER, MI_QUALITY, MI_SHARPNESS, MI_VSYNC, MI_FULLSCREEN, MI_FPS, MI_PAD, MI_RT, MI_RT_SHADOW, MI_RT_AO, MI_CLOSE };
 static char g_menu_line[MENU_ITEMS][96];
 
 static void menu_render(void)
@@ -3142,6 +3374,7 @@ static void menu_render(void)
     snprintf(line[6], 96, "Pad czulosc: %d / 10", g_set.pad_sens);
     snprintf(line[MI_RT], 96, "Ray tracing: %s", g_rt_supported ? k_rt[g_set.rt] : "niedostepny");
     snprintf(line[MI_RT_SHADOW], 96, "Sila cieni:  %d / 10", g_set.rt_shadow);
+    snprintf(line[MI_RT_AO], 96, "Sila AO:     %d / 10", g_set.rt_ao);
     snprintf(line[MI_CLOSE], 96, "Zamknij menu");
     for (int i = 0; i < MENU_ITEMS; i++) {
         if (i == g_menu_sel) SDL_SetRenderDrawColor(g_menu_ren, 255, 255, 255, 255);
@@ -3203,6 +3436,7 @@ static void menu_change(int dir) /* dir -1/+1 changes the selected value */
     case 6: g_set.pad_sens += dir; if (g_set.pad_sens < 1) g_set.pad_sens = 1; if (g_set.pad_sens > 10) g_set.pad_sens = 10; break;
     case MI_RT: if (g_rt_supported) g_set.rt = (g_set.rt + RT_MODES + dir) % RT_MODES; break; /* from the next frame */
     case MI_RT_SHADOW: g_set.rt_shadow += dir; if (g_set.rt_shadow < 0) g_set.rt_shadow = 0; if (g_set.rt_shadow > 10) g_set.rt_shadow = 10; break;
+    case MI_RT_AO: g_set.rt_ao += dir; if (g_set.rt_ao < 0) g_set.rt_ao = 0; if (g_set.rt_ao > 10) g_set.rt_ao = 10; break;
     case MI_CLOSE: g_menu_open = 0; break;
     }
     g_menu_dirty = 1;
@@ -3448,6 +3682,7 @@ static void end_frame(uint32_t frame)
     rt_points_write(frame);
     rt_vis_write(frame);
     rt_mask_write(frame);
+    rt_ao_write(frame);
     if (getenv("HTA_VK_DUMPRT")) {
         for (int i = 0; i < nobjs; i++) {
             obj_t *o = &objs[i];

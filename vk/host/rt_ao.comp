@@ -1,0 +1,57 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+// RT stage 7, pass 1: ambient occlusion, one short ray per pixel in a cosine-weighted hemisphere around
+// the depth-derived normal. Noisy on purpose: rt_ao_accum.comp averages it over frames.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 1) uniform sampler2D depth_tex;
+layout(set = 0, binding = 2, std430) readonly buffer View { vec4 v[]; } view_;
+layout(set = 0, binding = 3, std430) readonly buffer Wall { uint slot[]; } wall;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D raw_img;  // r: visibility of this frame's ray
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D gbuf_img; // xyz: normal, w: view depth (0: none)
+layout(push_constant) uniform PC {
+    float p00, p11, p20, p21, p22, p32;
+    float jx, jy;
+    uint w, h, nwall, frame;
+    float radius, foliage;
+} pc;
+
+const float AO_FADE = 100.0, AO_FAR = 150.0; // units (about metres): no occlusion beyond, it is sub-pixel
+#include "rt_common.glsl"
+#include "rt_depth.glsl"
+
+float noise(ivec2 p, float seed) { // interleaved gradient noise, shifted every frame (golden ratio)
+    float n = fract(52.9829189 * fract(dot(vec2(p) + seed, vec2(0.06711056, 0.00583715))));
+    return fract(n + float(pc.frame % 64u) * 0.61803398875);
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.w) || p.y >= int(pc.h)) return;
+    float d = texelFetch(depth_tex, p, 0).r;
+    float z = d < 1.0 ? zview(d) : 0.0;
+    vec3 n = vec3(0.0), dir = ray_dir(p), c = dir * z;
+    float vis = 1.0;
+    if (d < 1.0) n = depth_normal(p, c);
+    if (n != vec3(0.0) && z < AO_FAR) {
+        float u1 = noise(p, 0.0), u2 = noise(p.yx, 17.0);
+        // cosine-weighted direction around n
+        float r = sqrt(u1), phi = 6.28318530718 * u2;
+        vec3 t = normalize(abs(n.x) < 0.9 ? cross(n, vec3(1.0, 0.0, 0.0)) : cross(n, vec3(0.0, 1.0, 0.0)));
+        vec3 b = cross(n, t);
+        vec3 s = normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(1.0 - u1, 0.0)));
+        vec3 o = c + n * (0.001 * z + 0.02);
+        float tmin = 0.001 * z + 0.02, occ = 0.0;
+        float hit = trace(o, s, tmin, pc.radius, MASK_SCENE, true);
+        if (hit >= 0.0) occ = 1.0 - (hit / pc.radius) * (hit / pc.radius); // near occluders count more
+        else occ = pc.foliage * (1.0 - transmittance(o, s, tmin, pc.radius));
+        // only surfaces of the opaque scene: leaves have noise for normals, the sky is a depth-only wall.
+        // Asked only when something was hit.
+        if (occ > 0.0 && trace(vec3(0.0), dir, 0.99 * z, 1.01 * z, MASK_SCENE, false) < 0.0) occ = 0.0;
+        vis = 1.0 - occ * (1.0 - smoothstep(AO_FADE, AO_FAR, z));
+    }
+    imageStore(raw_img, p, vec4(vis, 0.0, 0.0, 0.0));
+    imageStore(gbuf_img, p, vec4(n, z));
+}

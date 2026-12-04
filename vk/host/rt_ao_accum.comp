@@ -1,0 +1,38 @@
+#version 450
+// RT stage 7, pass 2: temporal accumulation. The previous frame's history is fetched where the motion
+// vectors say this surface was; taps at another depth (disocclusion, off screen) are rejected.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D raw_img;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D gbuf_img;
+layout(set = 0, binding = 2) uniform sampler2D motion;  // previous - current position, render pixels
+layout(set = 0, binding = 3) uniform sampler2D history; // r: visibility, g: view depth, b: frames
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D out_img;
+layout(push_constant) uniform PC { uint w, h, reset; float max_frames; } pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.w) || p.y >= int(pc.h)) return;
+    float vis = imageLoad(raw_img, p).r, z = imageLoad(gbuf_img, p).w, len = 1.0;
+    if (pc.reset == 0u && z > 0.0) {
+        vec2 q = vec2(p) + texelFetch(motion, p, 0).xy;
+        vec2 f = fract(q);
+        ivec2 base = ivec2(floor(q));
+        float sw = 0.0, sv = 0.0, sl = 0.0;
+        for (int k = 0; k < 4; k++) {
+            ivec2 t = base + ivec2(k & 1, k >> 1);
+            if (t.x < 0 || t.y < 0 || t.x >= int(pc.w) || t.y >= int(pc.h)) continue;
+            vec4 hs = texelFetch(history, t, 0);
+            // the camera moves between the frames, so the depth may differ a little
+            if (!(hs.b >= 1.0) || !(abs(hs.g - z) < 0.08 * z)) continue;
+            float w = ((k & 1) == 1 ? f.x : 1.0 - f.x) * ((k >> 1) == 1 ? f.y : 1.0 - f.y);
+            sw += w;
+            sv += w * hs.r;
+            sl += w * hs.b;
+        }
+        if (sw > 0.01) {
+            len = min(sl / sw + 1.0, pc.max_frames);
+            vis = mix(sv / sw, vis, 1.0 / len);
+        }
+    }
+    imageStore(out_img, p, vec4(vis, z, z > 0.0 ? len : 0.0, 0.0));
+}

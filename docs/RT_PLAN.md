@@ -463,3 +463,33 @@ rzucają i przyjmują.
   testem z wymuszonym słońcem (25°, `out/rt_etap6b/test_wymuszone_slonce_cien_na_drodze_bezRT_nowa.png`,
   0,85 jasności).
 
+### Etap 7 (4.12.2026) — ambient occlusion (`rt=2`)
+
+**Jednostki świata:** z bufora głębi (klatka 16002) tylna klapa ciężarówki ma 2,16, zderzak
+2,42, tylne koło 1,10 — **1 jednostka ≈ 1 m**. Promień AO: **2,0** (kąty, styki, pod autem).
+
+**Przebiegi** (po cieniach, przed DLSS): 1 promień na piksel (półsfera kosinusowa wokół normalnej
+z głębi; nieprzezroczyste: najbliższe trafienie, waga `1 - (t/L)^2`; wycinanki: `1 - T` × 0,4),
+zanik przy 100–150 jedn.; akumulacja 24 klatek wzdłuż wektorów ruchu (odrzucanie po głębi ±8 %);
+blur 5×5 (krok 2 przy świeżej historii); przyciemnienie `siła × (1 - AO)` wygaszane w ciemnych
+pikselach (jasność 0,08–0,30). Domyślna siła `rt_ao` = 6. Ściana nieba i wycinanki nie są
+przyciemniane.
+
+**Wektory ruchu:** przy `rt=2` liczone też bez DLSS (`mv_finish()` wydzielone z `dlss_point()`);
+przy sile AO 0 obraz `rt=2` jest bajt w bajt równy `rt=1`.
+
+**Migotanie** (średnia |AO(t) − AO(t−1) po reprojekcji|, skala 0–1; w nawiasie piksele
+zasłonięte, AO < 0,9): przelot 0,0002 (0,0045), `drive_stream` 0,0002 (0,0047), przelot z DLSS
+2× q3 0,0009 (0,0175). Kamera w nagraniach porusza się wolno (0,12–0,16 px na klatkę) — szybka
+jazda nie była mierzona.
+
+**Koszt** (RTX 5080, 300 powtórzeń klatki bez zapisu, pełne taktowanie): AO 0,47 ms
+(maks. 0,8) przy 2560×1418, 0,11 ms przy 1280×720; budowa AS + cienie + AO razem 1,54 ms.
+Przy bezczynnej karcie (replay z zapisem klatek, stan P8) te same przebiegi mierzyły się
+nawet 10 razy wolniej (AO ok. 6 ms) — liczy się pomiar przy obciążeniu.
+
+**Ograniczenia:** efekt jest delikatny (gra ma własną ciemność w kątach; w zakamarkach ok.
+0,89 jasności przy sile 5 i 0,82 przy 8); przy poboczu drogi widać ostrą ciemną linię (to samo miejsce, gdzie
+test widoczności pokazuje „promień bliżej” — prawdopodobnie brzeg drogi w BLAS, którego
+rasteryzator nie rysuje; istniało już przy cieniach); nie sprawdzone na żywo.
+

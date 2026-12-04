@@ -22,7 +22,7 @@ hta_vk: hta_vk.c fsr_con.c stream.h ring.h $(DLSS_OBJ) $(DLSS_SO)
 clean:
 	rm -f hta_vk
 
-SPV = ../../out/ffp.vert.spv ../../out/ffp.frag.spv ../../out/flat.spv ../../out/fsr_easu.spv ../../out/fsr_rcas.spv ../../out/dlss_mv.spv ../../out/rt_points.spv ../../out/rt_xform.spv ../../out/rt_vis.spv ../../out/rt_shadow.spv
+SPV = ../../out/ffp.vert.spv ../../out/ffp.frag.spv ../../out/flat.spv ../../out/fsr_easu.spv ../../out/fsr_rcas.spv ../../out/dlss_mv.spv ../../out/rt_points.spv ../../out/rt_xform.spv ../../out/rt_vis.spv ../../out/rt_shadow.spv ../../out/rt_ao.spv ../../out/rt_ao_accum.spv ../../out/rt_ao_apply.spv
 shaders: $(SPV)
 ../../out/%.spv: %
 	glslc --target-env=vulkan1.3 -o $@ $<
@@ -41,5 +41,11 @@ shaders: $(SPV)
 	glslc --target-env=vulkan1.3 -o $@ $<
 ../../out/rt_vis.spv: rt_vis.comp rt_common.glsl
 	glslc --target-env=vulkan1.3 -DRT_MAX_TEXTURES=$(RT_MAX_TEXTURES) -O -o $@ $<
-../../out/rt_shadow.spv: rt_shadow.comp rt_common.glsl
+../../out/rt_shadow.spv: rt_shadow.comp rt_common.glsl rt_depth.glsl
 	glslc --target-env=vulkan1.3 -DRT_MAX_TEXTURES=$(RT_MAX_TEXTURES) -O -o $@ $<
+../../out/rt_ao.spv: rt_ao.comp rt_common.glsl rt_depth.glsl
+	glslc --target-env=vulkan1.3 -DRT_MAX_TEXTURES=$(RT_MAX_TEXTURES) -O -o $@ $<
+../../out/rt_ao_accum.spv: rt_ao_accum.comp
+	glslc --target-env=vulkan1.3 -O -o $@ $<
+../../out/rt_ao_apply.spv: rt_ao_apply.comp
+	glslc --target-env=vulkan1.3 -O -o $@ $<

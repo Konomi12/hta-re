@@ -201,6 +201,16 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
   odwrócone od słońca, niebieskie niebo, żółte trafienie bez przyciemnienia).
 - Szczegóły, liczby i ograniczenia: `docs/RT_PLAN.md`.
 
+### Ray tracing — ambient occlusion (etap 7, `rt=2`)
+
+- Trzy przebiegi po cieniach, przed DLSS: `rt_ao.comp` (1 promień na piksel, półsfera
+  kosinusowa wokół normalnej z głębi, 2 jednostki ≈ 2 m, zanik przy 100–150),
+  `rt_ao_accum.comp` (historia 24 klatek wzdłuż wektorów ruchu, odrzucanie po głębi),
+  `rt_ao_apply.comp` (blur 5×5 po głębi i normalnej, przyciemnienie `color`).
+- Wektory ruchu są liczone także bez DLSS (`mv_finish()` — wydzielone z `dlss_point()`).
+- Siła: menu „Sila AO”, `rt_ao=` w cfg (domyślnie 6), `HTA_VK_RT_AO=0..10`. `HTA_VK_RTDEBUG=5` zapisuje maskę
+  (`rtao_<klatka>.ppm/.pfm`).
+
 ### Ray tracing — wycinanki w cieniach (etap 6)
 
 - Alpha-testowane rysowania (drzewa, wiatrak) idą do drugiego BLAS bez flagi `OPAQUE`
@@ -217,8 +227,9 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
 
 ### Ray tracing — menu, konfiguracja, statystyki (etap 5)
 
-- Menu F1: „Ray tracing: wyl. / cienie” (bez ray query: „niedostepny”) i „Sila cieni: N / 10”.
-  `game/hta_vk.cfg`: `rt=` (domyślnie 0) i `rt_shadow=`. Na sprzęcie bez ray query `rt=1`
+- Menu F1: „Ray tracing: wyl. / cienie / cienie + AO” (bez ray query: „niedostepny”),
+  „Sila cieni: N / 10” i „Sila AO: N / 10”. `game/hta_vk.cfg`: `rt=` (domyślnie 0),
+  `rt_shadow=`, `rt_ao=`. Na sprzęcie bez ray query `rt=1`
   zostaje w pliku, tylko nie działa. Zmiana działa od następnej klatki; bufory i pipeline'y RT
   powstają przy pierwszym włączeniu i zostają.
 - Env (testy) ma pierwszeństwo przed cfg: `HTA_VK_RT`, `HTA_VK_RT_SHADOW`; `HTA_NO_RT=1` udaje

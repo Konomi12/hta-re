@@ -1,0 +1,45 @@
+#version 450
+// RT stage 7, pass 3: a small depth- and normal-aware blur of the accumulated occlusion, then darkening.
+// `img` is a bit copy of the BGRA colour buffer (read as RGBA: .r is blue).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D hist_img;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D gbuf_img;
+layout(set = 0, binding = 2, rgba8) uniform image2D img;
+layout(set = 0, binding = 3) uniform sampler2D motion;
+layout(set = 0, binding = 4, std430) writeonly buffer Dump { vec4 v[]; } dump_; // HTA_VK_RTDEBUG=5
+layout(push_constant) uniform PC { uint w, h, flags; float strength; } pc;
+#ifndef LUMA_DARK
+#define LUMA_DARK 0.08
+#define LUMA_LIT 0.30
+#endif
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.w) || p.y >= int(pc.h)) return;
+    vec4 g = imageLoad(gbuf_img, p), c = imageLoad(hist_img, p);
+    float vis = 1.0;
+    if (g.w > 0.0) {
+        // pixels with little history (disocclusions) take a wider footprint
+        int step_ = c.b < 4.0 ? 2 : 1;
+        float sw = 0.0, sv = 0.0;
+        for (int y = -2; y <= 2; y++)
+            for (int x = -2; x <= 2; x++) {
+                ivec2 t = p + ivec2(x, y) * step_;
+                if (t.x < 0 || t.y < 0 || t.x >= int(pc.w) || t.y >= int(pc.h)) continue;
+                vec4 gt = imageLoad(gbuf_img, t);
+                if (!(gt.w > 0.0)) continue;
+                float w = exp(-float(x * x + y * y) / 4.0) * exp(-abs(gt.w - g.w) / (0.02 * g.w + 0.02)) * pow(max(dot(gt.xyz, g.xyz), 0.0), 8.0);
+                sw += w;
+                sv += w * imageLoad(hist_img, t).r;
+            }
+        vis = sw > 1e-4 ? sv / sw : c.r;
+    }
+    float amount = pc.strength * (1.0 - clamp(vis, 0.0, 1.0));
+    if (amount > 0.002) {
+        vec4 col = imageLoad(img, p);
+        // the game's textures and baked light are already dark in many corners: leave those mostly alone
+        amount *= smoothstep(LUMA_DARK, LUMA_LIT, dot(col.rgb, vec3(0.114, 0.587, 0.299)));
+        imageStore(img, p, vec4(col.rgb * (1.0 - amount), col.a));
+    }
+    if ((pc.flags & 1u) != 0u) dump_.v[uint(p.y) * pc.w + uint(p.x)] = vec4(vis, texelFetch(motion, p, 0).xy, g.w);
+}
