@@ -239,6 +239,19 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
 - Test menu bez gry: `HTA_VK_CFG=1` (replay czyta `<repo_root>/game/hta_vk.cfg` i zapisuje do niego -
   wskaż kopię) i `HTA_VK_MENUTEST="<klatka>:<U|D|L|R|C...>,..."` → `menu_<klatka>.ppm`.
 
+### Mgła i promienie słońca (FX1 z `docs/FX_PLAN.md`)
+
+- `scene_end()`, po cieniach/AO, przed DLSS, na `color`; z DLSS i bez. `fx_fog.comp` (pół szerokości
+  i wysokości) → `fx_fog_accum.comp` (historia po wektorach ruchu, odrzucanie po głębi, do 16 klatek)
+  → `fx_fog_apply.comp` (pełna rozdzielczość, próbkowanie z wagami po głębi). HUD jest rysowany później.
+- Dwa składniki: **mgła** (analityczna, wysokościowa + stała, bez promieni) i **snopy** (osobny marsz
+  16 kroków do 70 jednostek, `rayQuery` do słońca z przepuszczalnością wycinanek z mipa; promienie tylko
+  tam, gdzie faza do słońca jest istotna).
+- TLAS jest budowany także przy `rt=0`, gdy mgła jest włączona. Bez ray query: sama mgła
+  (`fx_fog_nort.spv`).
+- Menu F1 „Mgla/promienie: N / 10”, `fog=` w `game/hta_vk.cfg` (domyślnie 4, w replayu 0),
+  `HTA_VK_FOG=0..10` nadpisuje. 0 = obraz bajt w bajt jak bez efektu.
+
 ### Diagnostyka awarii GPU
 
 - `VK_NV_device_diagnostic_checkpoints` (jeśli jest): znaczniki w buforach komend — początek

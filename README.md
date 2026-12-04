@@ -12,6 +12,8 @@ on Linux without touching the game logic:
   previous frame's constants of the same draw; camera reprojection from depth fills the rest), RCAS
   sharpening, and the game's own full-screen post-processing reads an output-resolution copy;
   post-processing and the whole HUD are drawn after DLSS at output resolution.
+- **Volumetric fog and sun shafts** (F1 menu, strength 0..10, default 4; shafts need ray query, without it
+  only the height fog is drawn).
 - **Ray-traced sun shadows and ambient occlusion** (Vulkan ray query, no vendor SDK; needs a GPU with ray
   query), switched on in the F1 menu ("Ray tracing": off / shadows / shadows + AO, with their strengths;
   off by default). Leaves and other alpha-tested geometry cast soft shadows.

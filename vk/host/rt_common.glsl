@@ -49,6 +49,18 @@ float trace(vec3 o, vec3 dir, float tmin, float tmax, uint mask, bool closest) {
     return rayQueryGetIntersectionTEXT(q, true);
 }
 
+// share of a leaf card that is solid around a hit, from a coarse mip level
+float leaf_coverage(uint geom, uint prim, vec2 bary) {
+    CutInfo c;
+    vec2 uv;
+    if (!cut_uv(geom, prim, bary, c, uv)) return 0.0;
+    ivec2 ts = textureSize(cut_tex[nonuniformEXT(c.tex)], 0);
+    float lod = max(log2(float(max(ts.x, ts.y)) / FOLIAGE_TEXELS), 0.0);
+    float a = textureLod(cut_tex[nonuniformEXT(c.tex)], uv, lod).a;
+    float ref = float(c.alpha & 255u) / 255.0;
+    return smoothstep(ref - 0.25, ref + 0.25, a);
+}
+
 // How much of the light passes the cut-outs between tmin and tmax (1 = nothing in the way). Not a hard
 // alpha test: the alpha of a coarse mip level (about FOLIAGE_TEXELS texels across the texture) is the
 // share of the leaf card that is solid there, and the cards' shares multiply. This gives a smooth,
@@ -61,16 +73,8 @@ float transmittance(vec3 o, vec3 dir, float tmin, float tmax) {
     int n = 0;
     while (rayQueryProceedEXT(q)) { // candidates are never confirmed: the ray visits every card
         if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT) {
-            uint geom = uint(rayQueryGetIntersectionGeometryIndexEXT(q, false)), prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false));
-            CutInfo c;
-            vec2 uv;
-            if (cut_uv(geom, prim, rayQueryGetIntersectionBarycentricsEXT(q, false), c, uv)) {
-                ivec2 ts = textureSize(cut_tex[nonuniformEXT(c.tex)], 0);
-                float lod = max(log2(float(max(ts.x, ts.y)) / FOLIAGE_TEXELS), 0.0);
-                float a = textureLod(cut_tex[nonuniformEXT(c.tex)], uv, lod).a;
-                float ref = float(c.alpha & 255u) / 255.0;
-                T *= 1.0 - smoothstep(ref - 0.25, ref + 0.25, a);
-            }
+            T *= 1.0 - leaf_coverage(uint(rayQueryGetIntersectionGeometryIndexEXT(q, false)),
+                                     uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)), rayQueryGetIntersectionBarycentricsEXT(q, false));
         }
         if (T < 0.02) break;
         if (++n >= MAX_CANDIDATES) { g_limit_hit = true; break; }

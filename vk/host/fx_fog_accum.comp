@@ -1,0 +1,46 @@
+#version 450
+// FX1, pass 2 (half resolution): average the noisy march over frames, along the motion vectors.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba16f) uniform readonly image2D scat_img;
+layout(set = 0, binding = 1, rgba16f) uniform readonly image2D aux_img;
+layout(set = 0, binding = 2) uniform sampler2D motion;   // full resolution, previous - current (pixels)
+layout(set = 0, binding = 3) uniform sampler2D history;  // rgb light, a transmittance
+layout(set = 0, binding = 4) uniform sampler2D history_aux; // r: depth, g: frames, b: lit shaft air, a: all of it
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D out_img;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D out_aux;
+layout(push_constant) uniform PC { uint w, h, reset; float max_frames; } pc; // half resolution
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.w) || p.y >= int(pc.h)) return;
+    vec4 cur = imageLoad(scat_img, p);
+    vec4 za = imageLoad(aux_img, p);
+    float z = za.r, shaft = za.g, full = za.a, len = 1.0;
+    if (pc.reset == 0u && z > 0.0) {
+        vec2 q = vec2(p) + texelFetch(motion, p * 2, 0).xy * 0.5;
+        vec2 f = fract(q);
+        ivec2 base = ivec2(floor(q));
+        vec4 acc = vec4(0.0);
+        float sw = 0.0, sl = 0.0, ss = 0.0, sf = 0.0;
+        for (int k = 0; k < 4; k++) {
+            ivec2 t = base + ivec2(k & 1, k >> 1);
+            if (t.x < 0 || t.y < 0 || t.x >= int(pc.w) || t.y >= int(pc.h)) continue;
+            vec4 a = texelFetch(history_aux, t, 0);
+            if (!(a.g >= 1.0) || !(abs(a.r - z) < 0.1 * z)) continue;
+            float w = ((k & 1) == 1 ? f.x : 1.0 - f.x) * ((k >> 1) == 1 ? f.y : 1.0 - f.y);
+            sw += w;
+            sl += w * a.g;
+            ss += w * a.b;
+            sf += w * a.a;
+            acc += w * texelFetch(history, t, 0);
+        }
+        if (sw > 0.01) {
+            len = min(sl / sw + 1.0, pc.max_frames);
+            cur = mix(acc / sw, cur, 1.0 / len);
+            shaft = mix(ss / sw, shaft, 1.0 / len);
+            full = mix(sf / sw, full, 1.0 / len);
+        }
+    }
+    imageStore(out_img, p, cur);
+    imageStore(out_aux, p, vec4(z, z > 0.0 ? len : 0.0, shaft, full));
+}

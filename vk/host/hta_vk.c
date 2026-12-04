@@ -45,8 +45,10 @@ typedef struct {
     int rt;         /* ray tracing mode: 0 off, 1 shadows, 2 shadows + ambient occlusion */
     int rt_shadow;  /* shadow strength 0..10 */
     int rt_ao;      /* ambient occlusion strength 0..10 */
+    int fog;        /* volumetric fog and sun shafts 0..10 (0 off); on in the live game by default */
 } hta_settings;
-static hta_settings g_set = {1, 0, 2, 0, 0, 0, 5, 0, 5, 6};
+static hta_settings g_set = {1, 0, 2, 0, 0, 0, 5, 0, 5, 6, 0}; /* fog 0 until the settings are loaded: replays stay as before */
+#define FOG_DEFAULT 4
 #define RT_MODES 3
 static const char *k_rt[RT_MODES] = {"wyl.", "cienie", "cienie + AO"};
 static const float k_scale[5] = {1.0f, 0.667f, 0.58f, 0.5f, 0.333f};
@@ -73,6 +75,9 @@ static uint32_t g_rt_scratch_align;
 static uint32_t g_rt_max_geoms, g_rt_max_prims; /* device limits of one bottom-level structure */
 #define RT_MAX_TEXTURES 1024 /* cut-out textures per frame; same value in the Makefile (shaders) */
 static int g_rt_on;             /* RT mode of this frame (0 off) */
+static int g_fog_on;            /* volumetric fog this frame */
+static int g_rt_geo;            /* this frame captures the geometry and builds the TLAS (ray tracing or fog) */
+static float fog_strength(void);
 static void scene_end(void);
 static void rt_begin_frame(void);
 static void rt_observe_draw(void);
@@ -118,12 +123,12 @@ static VkSurfaceKHR g_surface;
    VK_EXT_device_fault adds what the driver knows about the fault. HTA_NO_DIAG=1 turns both off. */
 enum { CK_FRAME = 1, CK_ONCE, CK_DRAW, CK_SCENE_END, CK_MV, CK_CAPTURE, CK_AS_BUILD, CK_TLAS_BUILD, CK_AS_DONE, CK_SHADOWS,
        CK_SHADOWS_DONE, CK_AO, CK_AO_DONE, CK_DLSS_EVAL, CK_DLSS_DONE, CK_RCAS, CK_RCAS_DONE, CK_SCENE_DONE, CK_POST, CK_FSR,
-       CK_PRESENT, CK_FRAME_END, CK_COUNT };
+       CK_PRESENT, CK_FRAME_END, CK_FOG, CK_FOG_DONE, CK_COUNT };
 static const char *const k_ckpt[CK_COUNT] = {
     "?", "frame begin", "one-off upload", "draw", "scene_end", "motion vectors", "RT capture finish", "BLAS build", "TLAS build",
     "acceleration structures done", "RT shadows", "RT shadows done", "RT ambient occlusion", "RT ambient occlusion done",
     "DLSS evaluate (NGX)", "DLSS evaluate done", "RCAS", "RCAS done", "scene_end done", "game post-processing / HUD", "FSR",
-    "present (window blit)", "frame command buffer end"};
+    "present (window blit)", "frame command buffer end", "volumetric fog", "volumetric fog done"};
 static PFN_vkCmdSetCheckpointNV pfn_ckpt;
 static PFN_vkGetQueueCheckpointDataNV pfn_ckpt_data;
 static PFN_vkGetDeviceFaultInfoEXT pfn_fault_info;
@@ -1659,6 +1664,7 @@ static void create_swapchain(void)
 static void settings_path(char *out, size_t n) { snprintf(out, n, "%s/game/hta_vk.cfg", g_root); }
 static void settings_load(void)
 {
+    g_set.fog = FOG_DEFAULT; /* unless the file says otherwise */
     char path[1024];
     settings_path(path, sizeof path);
     FILE *f = fopen(path, "r");
@@ -1677,6 +1683,7 @@ static void settings_load(void)
         else if (sscanf(line, "rt=%d", &v) == 1) g_set.rt = v < 0 ? 0 : v >= RT_MODES ? RT_MODES - 1 : v;
         else if (sscanf(line, "rt_shadow=%d", &v) == 1) g_set.rt_shadow = v < 0 ? 0 : v > 10 ? 10 : v;
         else if (sscanf(line, "rt_ao=%d", &v) == 1) g_set.rt_ao = v < 0 ? 0 : v > 10 ? 10 : v;
+        else if (sscanf(line, "fog=%d", &v) == 1) g_set.fog = v < 0 ? 0 : v > 10 ? 10 : v;
     }
     fclose(f);
     if (g_set.quality < 0 || g_set.quality > 4) g_set.quality = 0;
@@ -1695,7 +1702,7 @@ static void settings_save(void)
     fprintf(f, "# hta-vk settings (F1 menu). quality = render scale, applied when the game starts\n");
     fprintf(f, "upscaler=%d\nquality=%d\nsharpness=%d\nvsync=%d\nfullscreen=%d\nfps_limit=%d\npad_sens=%d\n", g_set.upscaler, g_set.quality,
             g_set.sharpness, g_set.vsync, g_set.fullscreen, g_set.fps_limit, g_set.pad_sens);
-    fprintf(f, "rt=%d\nrt_shadow=%d\nrt_ao=%d\n", g_set.rt, g_set.rt_shadow, g_set.rt_ao);
+    fprintf(f, "rt=%d\nrt_shadow=%d\nrt_ao=%d\nfog=%d\n", g_set.rt, g_set.rt_shadow, g_set.rt_ao, g_set.fog);
     if (ow) fprintf(f, "output_w=%d\noutput_h=%d\nrender_w=%d\nrender_h=%d\n", ow, oh, (int)(ow * k_scale[g_set.quality]) & ~1,
                     (int)(oh * k_scale[g_set.quality]) & ~1);
     fclose(f);
@@ -1916,7 +1923,7 @@ static void mv_frame_begin(void)
     if (!g_mvk[0]) {
         for (int i = 0; i < 2; i++) { g_mvk[i] = calloc(MVK_SLOTS, sizeof(mvk_t)); g_mva[i] = malloc(MVA_SIZE); }
     }
-    if (g_rt_supported && rt_mode() >= 2) g_mv_on = 1; /* ambient occlusion reprojects its history */
+    if ((g_rt_supported && rt_mode() >= 2) || fog_strength() > 0) g_mv_on = 1; /* AO and fog reproject their history */
     if (!g_mv_on) { g_mv_was_on = 0; return; }
     if (!g_mv_was_on) memset(g_mvk[g_mvcur], 0, MVK_SLOTS * sizeof(mvk_t)); /* nothing valid from before */
     g_mv_was_on = 1;
@@ -2136,7 +2143,9 @@ static void dlss_point(void)
 /* ======================= ray tracing (docs/RT_PLAN.md) ======================= */
 /* Stage 1: no rays yet. Checks and logs the camera matrices and the sun the later passes use. */
 #define RT_SUNS 16
-static struct { float dir[3]; int votes; } g_rt_sunv[RT_SUNS]; /* this frame: light 0 of world-space draws */
+static struct { float dir[3], color[3]; int votes; } g_rt_sunv[RT_SUNS]; /* this frame: light 0 of world-space draws */
+static float g_rt_sun_color[3] = {1.0f, 0.85f, 0.6f};
+static struct { int valid; float color[3], start, end; } g_game_fog; /* D3D fog of the scene draws */
 static int g_rt_nsun;
 static int g_rt_vp_draws, g_rt_vp_col, g_rt_vp_row; /* shader draws seen / c0..c3 == View*P (as columns / rows) */
 static float g_rt_vp_err, g_rt_vp_best;             /* max |difference| of matching draws / smallest relative one */
@@ -2242,7 +2251,7 @@ static void rt_capture_draw(int32_t rt[4], uint32_t pt, int indexed, int32_t bas
     rt[0] = rt[3] = -1;
     rt[1] = rt[2] = 0;
     /* opaque scene geometry: back buffer before the end of the scene, depth tested and written, triangles */
-    if (!g_rt_on || g_scene_done || g_post || cur_rt != backbuffer_id || !g_pass_depth || ffp_v == 2 || !rs[7] || !rs[14] || pt < 4 || pt > 6)
+    if (!g_rt_geo || g_scene_done || g_post || cur_rt != backbuffer_id || !g_pass_depth || ffp_v == 2 || !rs[7] || !rs[14] || pt < 4 || pt > 6)
         return;
     /* Depth only (colour mask 0): not visible geometry. The game draws six such quads per frame as a wall
        ~1100-1500 units ahead (the "sky depth"); in the TLAS they would block every ray to the sun. Their
@@ -2482,6 +2491,15 @@ static void rt_points_write(uint32_t frame)
 }
 
 /* the RT mode asked for: the setting, overridden by HTA_VK_RT (tests) */
+/* fog strength 0..1: the setting fog (0..10), overridden by HTA_VK_FOG (tests) */
+static float fog_strength(void)
+{
+    static float env = -2;
+    if (env == -2) env = getenv("HTA_VK_FOG") ? (float)atof(getenv("HTA_VK_FOG")) : -1;
+    float s = env >= 0 ? env : (float)g_set.fog;
+    return (s > 10 ? 10 : s) * 0.1f;
+}
+
 static int rt_mode(void)
 {
     static int env = -2;
@@ -2496,6 +2514,8 @@ static void rt_begin_frame(void)
     static int warned;
     if (mode && !g_rt_supported && !warned) { fprintf(stderr, "rt: requested, but the device has no ray query - off\n"); warned = 1; }
     g_rt_on = g_rt_supported ? mode : 0;
+    g_fog_on = fog_strength() > 0;
+    g_rt_geo = g_rt_supported && (g_rt_on || g_fog_on);
     g_scene_done = 0;
     g_rt_nsun = 0;
     g_rt_vp_draws = g_rt_vp_col = g_rt_vp_row = 0;
@@ -2508,7 +2528,7 @@ static void rt_begin_frame(void)
     g_rt_nwall = 0;
     g_cut_ntex = 0;
     g_cut_written = 0;
-    if (g_rt_on) rt_buffers();
+    if (g_rt_geo) rt_buffers();
 }
 
 /* A depth-tested shader draw of the scene. Terrain and other world-space meshes have c0..c3 = View*P
@@ -2527,6 +2547,14 @@ static void rt_observe_draw(void)
         }
     float d = ec < er ? ec : er;
     g_rt_vp_draws++;
+    if (rs[28]) { /* fog: colour (D3DRS_FOGCOLOR), linear start / end (floats) */
+        g_game_fog.valid = 1;
+        g_game_fog.color[0] = ((rs[34] >> 16) & 0xFF) / 255.0f;
+        g_game_fog.color[1] = ((rs[34] >> 8) & 0xFF) / 255.0f;
+        g_game_fog.color[2] = (rs[34] & 0xFF) / 255.0f;
+        memcpy(&g_game_fog.start, &rs[36], 4);
+        memcpy(&g_game_fog.end, &rs[37], 4);
+    }
     if (d / m < g_rt_vp_best) g_rt_vp_best = d / m;
     if (!(d / m < 1e-5f)) return;
     if (ec <= er) g_rt_vp_col++;
@@ -2540,6 +2568,7 @@ static void rt_observe_draw(void)
     if (k == g_rt_nsun) {
         if (k == RT_SUNS) return;
         memcpy(g_rt_sunv[k].dir, l, sizeof g_rt_sunv[k].dir);
+        memcpy(g_rt_sunv[k].color, df, sizeof g_rt_sunv[k].color);
         g_rt_sunv[k].votes = 0;
         g_rt_nsun++;
     }
@@ -2564,7 +2593,11 @@ static int rt_pick_sun(int *total)
         *total += g_rt_sunv[k].votes;
         if (best < 0 || g_rt_sunv[k].votes > g_rt_sunv[best].votes) best = k;
     }
-    if (best >= 0) { memcpy(g_rt_sun, g_rt_sunv[best].dir, sizeof g_rt_sun); g_rt_sun_valid = 1; }
+    if (best >= 0) {
+        memcpy(g_rt_sun, g_rt_sunv[best].dir, sizeof g_rt_sun);
+        memcpy(g_rt_sun_color, g_rt_sunv[best].color, sizeof g_rt_sun_color);
+        g_rt_sun_valid = 1;
+    }
     return best;
 }
 
@@ -2712,7 +2745,7 @@ static VkDeviceAddress rt_address(VkBuffer b)
 
 static void rt_timestamp(uint32_t slot)
 {
-    if (!g_rt_queries || slot >= 10) return;
+    if (!g_rt_queries || slot >= 12) return;
     vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_rt_queries, slot);
     g_rt_qmask |= 1u << slot;
 }
@@ -2784,7 +2817,7 @@ static void rt_as_init(void)
     VkQueueFamilyProperties qf[16];
     vkGetPhysicalDeviceQueueFamilyProperties(phys, &nq, qf);
     if (qfam < nq && qf[qfam].timestampValidBits) {
-        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 10};
+        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 12};
         CHECK(vkCreateQueryPool(dev, &qi, NULL, &g_rt_queries));
         g_ts_period = p.limits.timestampPeriod;
     }
@@ -2897,7 +2930,7 @@ static void rt_build(void)
     g_rt_as_geoms = ngeo[0];
     g_rt_as_tris = tris[0];
     if (!ngeo[0]) return;
-    if (g_rt_queries) vkCmdResetQueryPool(fcb, g_rt_queries, 0, 10);
+    if (g_rt_queries) vkCmdResetQueryPool(fcb, g_rt_queries, 0, 12);
     g_rt_qmask = 0;
     rt_timestamp(0);
     /* clip -> view */
@@ -3062,12 +3095,12 @@ static void rt_vis_write(uint32_t frame)
 
 /* Timestamps of the last submitted RT work (call after its fence). Returns the written slots, 0 when
    there is nothing or (without `wait`) a result is not ready: the CPU never stalls in live mode. */
-static uint32_t rt_read_times(uint64_t t[10], VkQueryResultFlags wait)
+static uint32_t rt_read_times(uint64_t t[12], VkQueryResultFlags wait)
 {
     uint32_t mask = g_rt_qmask;
     g_rt_qmask = 0;
     if (!g_rt_queries || (mask & 15) != 15) return 0;
-    for (uint32_t i = 0; i < 10; i++) /* only written slots: waiting for the others would never end */
+    for (uint32_t i = 0; i < 12; i++) /* only written slots: waiting for the others would never end */
         if ((mask & (1u << i)) &&
             vkGetQueryPoolResults(dev, g_rt_queries, i, 1, 8, &t[i], 8, VK_QUERY_RESULT_64_BIT | wait) != VK_SUCCESS)
             return 0;
@@ -3079,18 +3112,18 @@ static uint32_t rt_read_times(uint64_t t[10], VkQueryResultFlags wait)
 
 static void rt_live_timing(void)
 {
-    uint64_t t[10] = {0};
+    uint64_t t[12] = {0};
     uint32_t mask = rt_read_times(t, 0);
     if (!mask) return;
     double ticks = (double)(t[3] - t[0]) + ((mask & 0xC0) == 0xC0 ? (double)(t[7] - t[6]) : 0.0) +
-                   ((mask & 0x300) == 0x300 ? (double)(t[9] - t[8]) : 0.0);
+                   ((mask & 0x300) == 0x300 ? (double)(t[9] - t[8]) : 0.0) + ((mask & 0xC00) == 0xC00 ? (double)(t[11] - t[10]) : 0.0);
     g_rt_ms += ticks * g_ts_period * 1e-6;
     g_rt_frames++;
 }
 
 static void rt_timing(uint32_t frame) /* replay: one line per frame */
 {
-    uint64_t t[10] = {0};
+    uint64_t t[12] = {0};
     uint32_t mask = rt_read_times(t, VK_QUERY_RESULT_WAIT_BIT);
     if (!mask) return;
     double ms = g_ts_period * 1e-6;
@@ -3100,6 +3133,7 @@ static void rt_timing(uint32_t frame) /* replay: one line per frame */
         snprintf(vis + strlen(vis), sizeof vis - strlen(vis), ", shadows %.3f ms (candidate limit hit in %u pixels)", (t[7] - t[6]) * ms,
                  *(const uint32_t *)g_rt_stats.map);
     if ((mask & 0x300) == 0x300) snprintf(vis + strlen(vis), sizeof vis - strlen(vis), ", ambient occlusion %.3f ms", (t[9] - t[8]) * ms);
+    if ((mask & 0xC00) == 0xC00) snprintf(vis + strlen(vis), sizeof vis - strlen(vis), ", fog %.3f ms", (t[11] - t[10]) * ms);
     fprintf(stderr, "rt: frame %u: AS %u geometries, %u triangles, %u over the device limits; GPU xform %.3f ms, BLAS %.3f ms, TLAS %.3f ms%s\n",
             frame, g_rt_as_geoms, g_rt_as_tris, g_rt_as_dropped, (t[1] - t[0]) * ms, (t[2] - t[1]) * ms, (t[3] - t[2]) * ms, vis);
 }
@@ -3454,33 +3488,202 @@ static void rt_ao_write(uint32_t frame)
     fprintf(stderr, "rt: frame %u: ambient occlusion: mean visibility %.3f over geometry -> %s\n", frame, geo ? sum / geo : 0, path);
 }
 
+/* ================= volumetric fog and sun shafts (docs/FX_PLAN.md FX1) =================
+   After shadows and AO, before DLSS, on the render-resolution colour: a half-resolution march through a
+   height fog with one sun ray per step, accumulated along the motion vectors, upsampled by depth. Without
+   ray query the same fog without shafts. The game's own distance fog (from 256 units) stays; ours works
+   up to where it starts. */
+static VkPipeline g_fog_pipe[3];
+static VkPipelineLayout g_fog_layout[3];
+static VkDescriptorSet g_fog_set[3];
+static image_t g_fog_scat, g_fog_aux, g_fog_hist[2], g_fog_haux[2];
+static buffer_t g_fx_nobuf; /* stands in for the wall and view buffers without ray tracing */
+static uint32_t g_fog_seq;
+static int g_fog_cur;
+static buffer_t g_fog_stats; /* {mean sunlit share, haze brightness, sums} - see fx_fog_apply.comp */
+static float g_fog_mean = 1.0f, g_fog_haze = 0.8f;
+
+static void fx_fog(void)
+{
+    image_t *di = main_ds ? depth_target(main_ds) : NULL;
+    float strength = fog_strength();
+    int rt = g_rt_supported;
+    if (!(strength > 0) || !g_mv_ready || !g_rt_sun_valid || !di || !color.img || di->w < bb_w || di->h < bb_h) return;
+    if (rt && !g_rt_tlas_ready) return;
+    const VkDescriptorType SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                           TX = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    if (!g_fog_pipe[0]) {
+        VkDescriptorType t0[6] = {TX, SB, SB, SI, SI, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR};
+        VkDescriptorType t1[7] = {SI, SI, TX, TX, TX, SI, SI};
+        VkDescriptorType t2[7] = {TX, SB, SB, SI, SI, SI, SB};
+        rt_compute(rt ? "fx_fog.spv" : "fx_fog_nort.spv", t0, rt ? 6 : 5, 128, &g_fog_pipe[0], &g_fog_layout[0], &g_fog_set[0],
+                   rt ? g_cut_dsl : VK_NULL_HANDLE);
+        rt_compute("fx_fog_accum.spv", t1, 7, 16, &g_fog_pipe[1], &g_fog_layout[1], &g_fog_set[1], VK_NULL_HANDLE);
+        rt_compute("fx_fog_apply.spv", t2, 7, 128, &g_fog_pipe[2], &g_fog_layout[2], &g_fog_set[2], VK_NULL_HANDLE);
+        g_fog_stats = make_buffer(32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1);
+        if (!rt) g_fx_nobuf = make_buffer(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+    }
+    end_pass();
+    uint32_t hw = (bb_w + 1) / 2, hh = (bb_h + 1) / 2;
+    if (!g_fog_scat.img || g_fog_scat.w != hw || g_fog_scat.h != hh) {
+        VkComponentMapping id = SWZ_ID;
+        image_t *all[6] = {&g_fog_scat, &g_fog_aux, &g_fog_hist[0], &g_fog_hist[1], &g_fog_haux[0], &g_fog_haux[1]};
+        for (int i = 0; i < 6; i++) {
+            image_retire(all[i]);
+            *all[i] = make_image(VK_FORMAT_R16G16B16A16_SFLOAT, hw, hh, 1, 0, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                 VK_IMAGE_ASPECT_COLOR_BIT, id);
+        }
+        g_fog_seq = 0;
+    }
+    rt_shadow_image();
+    int reset = !g_fog_seq || g_fog_seq + 1 != g_frame_seq;
+    g_fog_seq = g_frame_seq;
+    g_fog_cur ^= 1;
+    image_t *ho = &g_fog_hist[g_fog_cur], *hi = &g_fog_hist[g_fog_cur ^ 1], *ao = &g_fog_haux[g_fog_cur], *ai = &g_fog_haux[g_fog_cur ^ 1];
+    { /* the previous frame (completed) measured how much of the shaft air was sunlit */
+        uint32_t *st = g_fog_stats.map;
+        float k = reset ? 1.0f : 0.1f; /* smooth over about ten frames */
+        if (st[3]) g_fog_mean += k * ((float)st[2] / (float)st[3] - g_fog_mean);
+        else if (reset) g_fog_mean = 1.0f;
+        if (st[5] > 64) { /* a little brighter than what it covers: a pale haze, not a bright one */
+            float h = 1.08f * (float)st[4] / (float)st[5];
+            h = h < 0.25f ? 0.25f : h > 1.0f ? 1.0f : h;
+            g_fog_haze += k * (h - g_fog_haze);
+        } else if (reset)
+            g_fog_haze = 0.8f;
+        struct { float mean, haze; uint32_t sums[6]; } init = {g_fog_mean, g_fog_haze, {0}};
+        memcpy(st, &init, sizeof init);
+    }
+
+    /* parameters. s = 1 at strength 4 (the default) */
+    float s = strength / 0.4f;
+    float up[3], sun[3], wup[3] = {0, 1, 0};
+    rt_dir_view(wup, up);
+    rt_dir_view(g_rt_sun, sun);
+    /* tuned on the recordings (docs/FX_PLAN.md): base and ground density per unit, scale height of the
+       ground layer and its floor below the camera, ambient and sun light of the haze (x the game's fog and
+       sun colours), phase anisotropy, sky glow. The sun shafts' own constants are in fx_fog.glsl. */
+    const float fp[8] = {0.0006f, 0.0040f, 5.0f, 6.0f, 0.45f, 0.60f, 0.55f, 0.12f};
+    float fogc[3] = {0.76f, 0.75f, 0.65f}; /* the game's usual fog colour */
+    float range = 200.0f;
+    if (g_game_fog.valid) {
+        memcpy(fogc, g_game_fog.color, sizeof fogc);
+        if (g_game_fog.start >= 32.0f && g_game_fog.start <= 600.0f) range = g_game_fog.start;
+    }
+    struct { float p00, p11, p20, p21, p22, p32, jx, jy; uint32_t w, h, nwall, frame; float sun[4], up[4], ambient[4], suncol[4];
+             float range, g, glow, shafts; } pc = {
+        g_cam_proj[0], g_cam_proj[5], g_cam_proj[8], g_cam_proj[9], g_cam_proj[10], g_cam_proj[14],
+        g_dlss_on ? g_jx : 0.0f, g_dlss_on ? g_jy : 0.0f, bb_w, bb_h, rt ? g_rt_nwall : 0, g_frame_seq,
+        {-sun[0], -sun[1], -sun[2], fp[3]}, {up[0], up[1], up[2], fp[2]},
+        {fogc[0] * fp[4], fogc[1] * fp[4], fogc[2] * fp[4], fp[0] * s},
+        {g_rt_sun_color[0] * fp[5], g_rt_sun_color[1] * fp[5], g_rt_sun_color[2] * fp[5], fp[1] * s},
+        range, fp[6], fp[7] * s, s};
+
+    if (rt) memcpy(g_rt_wallbuf.map, g_rt_wall, (size_t)g_rt_nwall * 12);
+    VkBuffer viewb = rt ? g_rt_view.buf : g_fx_nobuf.buf, wallb = rt ? g_rt_wallbuf.buf : g_fx_nobuf.buf;
+    VkImageView dview = rt_depth_view(di);
+    rt_timestamp(10);
+    to_layout(fcb, di, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    to_layout(fcb, &g_mv, VK_IMAGE_LAYOUT_GENERAL);
+    image_t *gen[6] = {&g_fog_scat, &g_fog_aux, ho, hi, ao, ai};
+    for (int i = 0; i < 6; i++) to_layout(fcb, gen[i], VK_IMAGE_LAYOUT_GENERAL);
+    rt_barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+               VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    VkDescriptorImageInfo dii = {rt_sampler(), dview, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet wd = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_fog_set[0], .dstBinding = 0, .descriptorCount = 1,
+                               .descriptorType = TX, .pImageInfo = &dii};
+    vkUpdateDescriptorSets(dev, 1, &wd, 0, NULL);
+    rt_ao_write_set(g_fog_set[0], 1, SB, VK_NULL_HANDLE, viewb);
+    rt_ao_write_set(g_fog_set[0], 2, SB, VK_NULL_HANDLE, wallb);
+    rt_ao_write_set(g_fog_set[0], 3, SI, g_fog_scat.view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_fog_set[0], 4, SI, g_fog_aux.view, VK_NULL_HANDLE);
+    if (rt) {
+        VkWriteDescriptorSetAccelerationStructureKHR wa = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+                                                           .accelerationStructureCount = 1, .pAccelerationStructures = &g_tlas.as};
+        VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .pNext = &wa, .dstSet = g_fog_set[0], .dstBinding = 5, .descriptorCount = 1,
+                                  .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR};
+        vkUpdateDescriptorSets(dev, 1, &w, 0, NULL);
+    }
+    vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_fog_pipe[0]);
+    vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_fog_layout[0], 0, 1, &g_fog_set[0], 0, NULL);
+    if (rt) rt_bind_cutouts(g_fog_layout[0]);
+    vkCmdPushConstants(fcb, g_fog_layout[0], VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vkCmdDispatch(fcb, (hw + 7) / 8, (hh + 7) / 8, 1);
+    rt_ao_compute_barrier();
+    rt_ao_write_set(g_fog_set[1], 0, SI, g_fog_scat.view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_fog_set[1], 1, SI, g_fog_aux.view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_fog_set[1], 2, TX, g_mv.view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_fog_set[1], 3, TX, hi->view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_fog_set[1], 4, TX, ai->view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_fog_set[1], 5, SI, ho->view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_fog_set[1], 6, SI, ao->view, VK_NULL_HANDLE);
+    struct { uint32_t w, h, reset; float max_frames; } ac = {hw, hh, (uint32_t)reset, 16.0f};
+    vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_fog_pipe[1]);
+    vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_fog_layout[1], 0, 1, &g_fog_set[1], 0, NULL);
+    vkCmdPushConstants(fcb, g_fog_layout[1], VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof ac, &ac);
+    vkCmdDispatch(fcb, (hw + 7) / 8, (hh + 7) / 8, 1);
+    VkImageCopy ic = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                      .extent = {bb_w, bb_h, 1}};
+    to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyImage(fcb, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_shadow_img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_GENERAL);
+    rt_ao_compute_barrier();
+    wd.dstSet = g_fog_set[2];
+    vkUpdateDescriptorSets(dev, 1, &wd, 0, NULL);
+    rt_ao_write_set(g_fog_set[2], 1, SB, VK_NULL_HANDLE, viewb);
+    rt_ao_write_set(g_fog_set[2], 2, SB, VK_NULL_HANDLE, wallb);
+    rt_ao_write_set(g_fog_set[2], 3, SI, ho->view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_fog_set[2], 4, SI, ao->view, VK_NULL_HANDLE); /* accumulated depth and shafts */
+    rt_ao_write_set(g_fog_set[2], 5, SI, g_shadow_img.view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_fog_set[2], 6, SB, VK_NULL_HANDLE, g_fog_stats.buf);
+    vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_fog_pipe[2]);
+    vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_fog_layout[2], 0, 1, &g_fog_set[2], 0, NULL);
+    vkCmdPushConstants(fcb, g_fog_layout[2], VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vkCmdDispatch(fcb, (bb_w + 7) / 8, (bb_h + 7) / 8, 1);
+    rt_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT);
+    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyImage(fcb, g_shadow_img.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    rt_timestamp(11);
+}
+
 /* The 3D scene is complete: the HUD is about to be drawn or post-processing is about to read the back
    buffer. RT first (render resolution), then DLSS. Also called at the end of a frame without either. */
 static void scene_end(void)
 {
-    if (g_scene_done || g_post || (!g_mv_on && !g_rt_on)) return;
+    if (g_scene_done || g_post || (!g_mv_on && !g_rt_geo && !g_fog_on)) return;
     g_scene_done = 1;
     g_ck_post = 0;
     ckpt(fcb, CK_SCENE_END, (uint32_t)frame_draws);
-    if (g_rt_on >= 2) mv_finish(); /* ambient occlusion needs the motion vectors before DLSS */
-    if (g_rt_on && g_scene_depth_draws > 0) {
+    if (g_rt_on >= 2 || g_fog_on) mv_finish(); /* AO and fog need the motion vectors before DLSS */
+    if ((g_rt_geo || g_fog_on) && g_scene_depth_draws > 0) {
         if (g_cam_proj[11] == 1.0f && g_cam_proj[0] != 0 && g_cam_proj[5] != 0) { /* perspective camera */
             rt_log(g_last_frame);
             rt_log_geometry(g_last_frame);
-            ckpt(fcb, CK_CAPTURE, 0);
-            rt_capture_finish();
-            rt_build();
-            ckpt(fcb, CK_AS_DONE, 0);
+            if (g_rt_geo) {
+                ckpt(fcb, CK_CAPTURE, 0);
+                rt_capture_finish();
+                rt_build();
+                ckpt(fcb, CK_AS_DONE, 0);
+            }
             if (rt_debug() == 1 && !g_live) rt_debug_depth();
             if (rt_debug() == 2 && !g_live) rt_debug_points();
             if (rt_debug() == 3 && !g_live) rt_debug_vis();
-            ckpt(fcb, CK_SHADOWS, 0);
-            rt_shadows(); /* RT mode 1 and 2 */
-            ckpt(fcb, CK_SHADOWS_DONE, 0);
+            if (g_rt_on) {
+                ckpt(fcb, CK_SHADOWS, 0);
+                rt_shadows(); /* RT mode 1 and 2 */
+                ckpt(fcb, CK_SHADOWS_DONE, 0);
+            }
             if (g_rt_on >= 2) {
                 ckpt(fcb, CK_AO, 0);
                 rt_ao();
                 ckpt(fcb, CK_AO_DONE, 0);
+            }
+            if (g_fog_on) {
+                ckpt(fcb, CK_FOG, 0);
+                fx_fog();
+                ckpt(fcb, CK_FOG_DONE, 0);
             }
         }
     }
@@ -3499,9 +3702,9 @@ static SDL_Renderer *g_menu_ren;
 static image_t g_menu_img;
 static buffer_t g_menu_stage;
 #define MENU_W 560
-#define MENU_H 404
-#define MENU_ITEMS 11
-enum { MI_UPSCALER, MI_QUALITY, MI_SHARPNESS, MI_VSYNC, MI_FULLSCREEN, MI_FPS, MI_PAD, MI_RT, MI_RT_SHADOW, MI_RT_AO, MI_CLOSE };
+#define MENU_H 430
+#define MENU_ITEMS 12
+enum { MI_UPSCALER, MI_QUALITY, MI_SHARPNESS, MI_VSYNC, MI_FULLSCREEN, MI_FPS, MI_PAD, MI_RT, MI_RT_SHADOW, MI_RT_AO, MI_FOG, MI_CLOSE };
 static char g_menu_line[MENU_ITEMS][96];
 
 static void menu_render(void)
@@ -3528,6 +3731,9 @@ static void menu_render(void)
     snprintf(line[MI_RT], 96, "Ray tracing: %s", g_rt_supported ? k_rt[g_set.rt] : "niedostepny");
     snprintf(line[MI_RT_SHADOW], 96, "Sila cieni:  %d / 10", g_set.rt_shadow);
     snprintf(line[MI_RT_AO], 96, "Sila AO:     %d / 10", g_set.rt_ao);
+    /* the shafts need rays even with ray tracing off; without ray query only the height fog is drawn */
+    if (!g_set.fog) snprintf(line[MI_FOG], 96, "Mgla/promienie: wyl.");
+    else snprintf(line[MI_FOG], 96, "Mgla/promienie: %d / 10 (%s)", g_set.fog, g_rt_supported ? "uzywa RT" : "bez snopow");
     snprintf(line[MI_CLOSE], 96, "Zamknij menu");
     for (int i = 0; i < MENU_ITEMS; i++) {
         if (i == g_menu_sel) SDL_SetRenderDrawColor(g_menu_ren, 255, 255, 255, 255);
@@ -3590,6 +3796,7 @@ static void menu_change(int dir) /* dir -1/+1 changes the selected value */
     case MI_RT: if (g_rt_supported) g_set.rt = (g_set.rt + RT_MODES + dir) % RT_MODES; break; /* from the next frame */
     case MI_RT_SHADOW: g_set.rt_shadow += dir; if (g_set.rt_shadow < 0) g_set.rt_shadow = 0; if (g_set.rt_shadow > 10) g_set.rt_shadow = 10; break;
     case MI_RT_AO: g_set.rt_ao += dir; if (g_set.rt_ao < 0) g_set.rt_ao = 0; if (g_set.rt_ao > 10) g_set.rt_ao = 10; break;
+    case MI_FOG: g_set.fog += dir; if (g_set.fog < 0) g_set.fog = 0; if (g_set.fog > 10) g_set.fog = 10; break;
     case MI_CLOSE: g_menu_open = 0; break;
     }
     g_menu_dirty = 1;
@@ -3959,11 +4166,11 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     }
     if (!cur_ps) ps = &ffp_ps;
     if (!vs || !ps) { frame_skipped_ffp++; return; }
-    if ((g_mv_on || g_rt_on) && !g_scene_done && !g_post && cur_rt == backbuffer_id) {
+    if ((g_mv_on || g_rt_geo || g_fog_on) && !g_scene_done && !g_post && cur_rt == backbuffer_id) {
         if (ffp_v == 2 && g_scene_depth_draws > 0) scene_end(); /* HUD/UI starts: the 3D scene is complete */
         else if (rs[7]) {
             g_scene_depth_draws++;
-            if (g_rt_on && !ffp_v) rt_observe_draw();
+            if ((g_rt_geo || g_fog_on) && !ffp_v) rt_observe_draw(); /* camera check, sun, game fog */
         }
     }
     if (!vs->mod || !ps->mod || !decl) { frame_skipped_other++; return; }
@@ -4069,13 +4276,13 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
                                    .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &cbi};
     VkWriteDescriptorSet w11 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 11, .descriptorCount = 1,
                                 .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &pvbi};
-    VkDescriptorBufferInfo rtbi = {g_rt_on ? g_rt_pos.buf : g_rt_dummy.buf, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo rtbi = {g_rt_geo ? g_rt_pos.buf : g_rt_dummy.buf, 0, VK_WHOLE_SIZE};
     VkWriteDescriptorSet w12 = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 12, .descriptorCount = 1,
                                 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &rtbi};
     vkUpdateDescriptorSets(dev, 11, w, 0, NULL);
     vkUpdateDescriptorSets(dev, 1, &w11, 0, NULL);
     vkUpdateDescriptorSets(dev, 1, &w12, 0, NULL);
-    VkDescriptorBufferInfo uvbi = {g_rt_on ? g_rt_uv.buf : g_rt_dummy.buf, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo uvbi = {g_rt_geo ? g_rt_uv.buf : g_rt_dummy.buf, 0, VK_WHOLE_SIZE};
     VkWriteDescriptorSet w13 = w12;
     w13.dstBinding = 13;
     w13.pBufferInfo = &uvbi;

@@ -1,0 +1,92 @@
+#version 460
+#ifndef NO_RT
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_GOOGLE_include_directive : require
+#else
+#extension GL_GOOGLE_include_directive : require
+#endif
+// FX1, pass 1 (half width, half height): march from the camera to the surface through a height fog.
+// At every step: how much of the sun reaches that point (ray query; leaves let part through), scattered
+// toward the camera with a forward-peaked phase function, which gives shafts of light and a glow around
+// the sun. Output: in-scattered light (rgb) and the fraction of the surface that remains visible (a).
+layout(local_size_x = 8, local_size_y = 8) in;
+#ifndef NO_RT
+layout(set = 0, binding = 5) uniform accelerationStructureEXT tlas;
+#endif
+layout(set = 0, binding = 0) uniform sampler2D depth_tex;
+layout(set = 0, binding = 1, std430) readonly buffer View { vec4 v[]; } view_;
+layout(set = 0, binding = 2, std430) readonly buffer Wall { uint slot[]; } wall;
+layout(set = 0, binding = 3, rgba16f) uniform writeonly image2D scat_img;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D aux_img; // r: view depth marched to (-1: sky), g: lit shaft air, a: all of it
+#include "fx_fog.glsl"
+#include "rt_depth.glsl"
+#include "fx_sky.glsl"
+#ifndef NO_RT
+#include "rt_common.glsl"
+
+// light of the sun reaching o: 0 behind opaque geometry, part of it through leaf cards
+float sun_visibility(vec3 o) {
+    float T = 1.0;
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, tlas, gl_RayFlagsTerminateOnFirstHitEXT, MASK_SCENE | MASK_CUTOUT, o, 0.05, pc.sun.xyz, SUN_RANGE);
+    int n = 0;
+    while (rayQueryProceedEXT(q)) {
+        if (rayQueryGetIntersectionTypeEXT(q, false) == gl_RayQueryCandidateIntersectionTriangleEXT)
+            T *= 1.0 - leaf_coverage(uint(rayQueryGetIntersectionGeometryIndexEXT(q, false)),
+                                     uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)), rayQueryGetIntersectionBarycentricsEXT(q, false));
+        if (T < 0.05 || ++n >= 32) break; // bounded
+    }
+    return rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT ? 0.0 : T;
+}
+#endif
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 p = q * 2; // the full-resolution pixel this sample stands for
+    if (p.x >= int(pc.w) || p.y >= int(pc.h)) return;
+    float d = texelFetch(depth_tex, p, 0).r;
+    vec3 dir = ray_dir(p);
+    float z = d < 1.0 ? zview(d) : 1.0e5;
+    if (is_sky(dir, z)) { // the sky gets its glow in the composite pass
+        imageStore(scat_img, q, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(aux_img, q, vec4(-1.0));
+        return;
+    }
+    float len = length(dir), end = min(z * len, pc.range); // distances along the ray
+    vec3 u = dir / len;
+    float ds = end / float(STEPS);
+    float jitter = fract(fract(52.9829189 * fract(dot(vec2(q), vec2(0.06711056, 0.00583715)))) + float(pc.frame % 64u) * 0.61803398875);
+    float c = dot(u, pc.sun.xyz);
+    // 1. atmosphere: thin fog up to where the game's own distance fog starts (no rays)
+    vec3 source = min(pc.ambient.rgb + pc.suncol.rgb * sun_phase(c), pc.ambient.rgb * FOG_CAP);
+    float T = 1.0;
+    for (int i = 0; i < STEPS; i++) T *= exp(-fog_density(u * (ds * (float(i) + 0.5))) * ds);
+    vec3 light = source * (1.0 - T);
+    // 2. sun shafts: lit air only, near the camera; samples are denser close by
+    float shaft = 0.0, full = 0.0; // sunlit air along the ray / all of it
+    float phase = shaft_phase(c);
+    float send = min(z * len, SHAFT_RANGE);
+    if (pc.shafts > 0.0 && phase > 0.2) { // with the sun behind there is next to nothing to add
+        float t0 = 0.0;
+        for (int i = 0; i < STEPS; i++) {
+            float f1 = float(i + 1) / float(STEPS), t1 = send * f1 * sqrt(f1); // t ~ f^1.5
+            vec3 x = u * mix(t0, t1, jitter);
+            float h = pc.sun.w + dot(x, pc.up.xyz);
+            float dens = SHAFT_DENSITY * (SHAFT_BASE + (1.0 - SHAFT_BASE) * exp(-max(h, 0.0) / SHAFT_HEIGHT));
+            float part = dens * (t1 - t0);
+            full += part;
+#ifndef NO_RT
+            shaft += part * sun_visibility(x);
+#else
+            shaft += part;
+#endif
+            t0 = t1;
+        }
+        float gain = phase * pc.shafts * smoothstep(0.2, 0.6, phase);
+        shaft *= gain;
+        full *= gain;
+    }
+    imageStore(scat_img, q, vec4(light, T));
+    imageStore(aux_img, q, vec4(min(z, 1.0e4), shaft, 0.0, full));
+}

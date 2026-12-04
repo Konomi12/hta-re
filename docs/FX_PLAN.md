@@ -144,3 +144,38 @@ Proxy (`proxy/`), format strumienia, mysz/wejście, wektory ruchu i DLSS poza in
   przy wczytaniu i ich hash zmienia się między uruchomieniami. Zrzut z `HTA_VK_TEXDUMP=1` trzeba dopisać do
   `manifest.tsv` (z `atest`), a nowe mapy normalnych / HUD do `exclude.txt` — skrypt ich sam nie rozpoznaje.
   Pokrycie wycinanek w mipach z blitów warto sprawdzić na liściach.
+
+### FX1 — mgła i promienie słońca
+
+- **Mgła gry** w nagraniach: liniowa, kolor #c2c0a5, start 256, end 1433,6; zostaje bez zmian. Słońce:
+  diffuse (0,867, 0,71, 0,447), kierunek w świecie (-0,5, -0,707, -0,5). 1 jednostka ≈ 1 m.
+- **Mgła (daleki składnik)**: gęstość bazowa 0,0006 + przyziemna 0,004 (skala wysokości 5, dno 6
+  poniżej kamery), liczba przy sile 4; zasięg = FOGSTART gry (256; poza 32..600 przyjmowane 200).
+  Światło: 0,45 × kolor mgły + 0,6 × kolor słońca z fazą HG g = 0,55, ograniczone do ok. jasności
+  nieba. Jego jasność dopasowuje się do sceny (0,25..1), bo w ciemnej scenie (menu) stała jasność
+  rozjaśniała obraz o 27 %. Niebo dostaje tylko poświatę wokół słońca (maks. 0,10).
+- **Snopy (bliski składnik)**: zasięg **70 jednostek** (ok. 12 długości ciężarówki), gęstość 0,028 przy
+  ziemi (35 % nie rzednie z wysokością, reszta ze skalą 7), faza 0,65 × HG(0,78) + 0,35 × HG(0,35),
+  miękki limit 0,38, kolor ciepły (między słońcem a mgłą).
+- **Odstępstwo od „tylko dodawaj światło”**: samo dodawanie podnosiło średnią jasność o 17–47 %.
+  Efekt jest więc różnicą względem średniego udziału oświetlonego powietrza w klatce: więcej światła
+  niż średnio rozjaśnia, mniej (cień) lekko przyciemnia.
+- **Domyślna siła 4**: arkusze `out/fx1/arkusz_slonce_z_nagran.png` i
+  `out/fx1/arkusz_TEST_slonce_przed_kamera.png` (wył. / 3 / 5 / 8; drugi z wymuszonym słońcem, tylko
+  test). Przy 3–5 dal i dno doliny są wyraźnie zamglone, paleta zostaje; przy 8 obraz płowieje,
+  zwłaszcza ciemna scena z menu. Zmiana średniej jasności przy 3/5/8: słońce z nagrań +0,1..+3,4 %,
+  wymuszone +0,8..+7,8 %; przy 4 mieści się w ±5 %.
+- **Kontrast snopów** (siła 4, wymuszone słońce, 95. percentyl w cieniach): menu 14, jazda 27,
+  wioska 20 poziomów / 255; niebo ok. +1 poziom.
+- **Kiedy widać snopy**: patrząc w stronę słońca lub w poprzek, przy drzewach i budynkach w zasięgu
+  70 jednostek. We wszystkich obecnych nagraniach słońce jest za kamerą — tam snopy są prawie
+  niewidoczne i zostaje głównie mgła.
+
+- **Koszt** (RTX 5080, mediana / maks.): 2560×1418 0,58 / 0,60 ms ze słońcem z nagrania, 0,92 / 1,22 ms
+  ze słońcem przed kamerą (wtedy idą promienie snopów); 1280×720 0,17–0,18 ms. Do tego budowa AS
+  ok. 0,69 ms, gdy RT jest wyłączony.
+- **Stabilność** na `out/pan_stream` (średnia różnica kolejnych klatek, wył. / 4 / 8): z DLSS
+  0,362 / 0,353 / 0,341; bez DLSS z wymuszonym słońcem 0,130 / 0,140 / 0,144.
+- **Testy**: regresja PASS (0,86–0,89 / 255); `fog=0` bajt w bajt jak przed zmianą (DLSS bez RT wobec
+  `out/dt5/perf_new` 300/300; `rt=1`, `rt=2` i bez DLSS wobec 59b1818); 0 błędów walidacji na lavapipe
+  (w tym `HTA_NO_RT=1`) i RTX; brak nowych Xid. Bez testu na żywo.

@@ -1,0 +1,83 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// FX1, pass 3 (full resolution): depth-aware upsample of the half-resolution fog and composite
+// color = color * T + light. The sky only gets a limited glow around the sun.
+// `img` is a bit copy of the BGRA colour buffer (read as RGBA: .r is blue).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D depth_tex;
+layout(set = 0, binding = 1, std430) readonly buffer View { vec4 v[]; } view_;
+layout(set = 0, binding = 2, std430) readonly buffer Wall { uint slot[]; } wall;
+layout(set = 0, binding = 3, rgba16f) uniform readonly image2D fog_img;
+layout(set = 0, binding = 4, rgba16f) uniform readonly image2D aux_img;
+layout(set = 0, binding = 5, rgba8) uniform image2D img;
+// Written by the host from the previous frame's sums: mean = share of the shaft air that was sunlit on
+// average, haze = brightness of the fog light relative to the sun-and-sky colours (it follows the
+// scene: dark places get a dark haze, so the picture keeps its brightness).
+layout(set = 0, binding = 6, std430) buffer Stats { float mean, haze; uint sum_lit, sum_full, sum_scene, sum_haze; } stats;
+#include "fx_fog.glsl"
+#include "rt_depth.glsl"
+#include "fx_sky.glsl"
+#ifndef SHAFT_MAX
+#define SHAFT_MAX 0.38 // the most a shaft may brighten or darken (of the room to white / black)
+#endif
+#ifndef SHAFT_GAIN
+#define SHAFT_GAIN 5.0
+#endif
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.w) || p.y >= int(pc.h)) return;
+    float d = texelFetch(depth_tex, p, 0).r;
+    vec3 dir = ray_dir(p);
+    float z = d < 1.0 ? zview(d) : 1.0e5;
+    vec4 col = imageLoad(img, p);
+    if (is_sky(dir, z)) {
+        float c = max(dot(normalize(dir), pc.sun.xyz), 0.0);
+        vec3 glow = min(pc.suncol.rgb * pc.glow * pow(c, 24.0), vec3(0.10));
+        imageStore(img, p, vec4(col.rgb + glow.bgr * (1.0 - col.rgb), col.a));
+        return;
+    }
+    ivec2 half_size = imageSize(fog_img);
+    vec2 q = vec2(p) * 0.5;
+    ivec2 base = ivec2(floor(q));
+    vec2 f = q - vec2(base);
+    vec4 acc = vec4(0.0);
+    float sw = 0.0;
+    vec4 nearest = vec4(0.0, 0.0, 0.0, 1.0);
+    float best = 1.0e30, shaft = 0.0, nearest_shaft = 0.0, full = 0.0, nearest_full = 0.0;
+    for (int k = 0; k < 4; k++) {
+        ivec2 t = min(base + ivec2(k & 1, k >> 1), half_size - 1);
+        vec4 a = imageLoad(aux_img, t); // r: depth, b: lit shaft air, a: all of it
+        float tz = a.r;
+        if (tz < 0.0) continue; // sky sample: no fog data
+        float diff = abs(tz - min(z, 1.0e4));
+        vec4 s = imageLoad(fog_img, t);
+        if (diff < best) { best = diff; nearest = s; nearest_shaft = a.b; nearest_full = a.a; }
+        float w = (((k & 1) == 1 ? f.x : 1.0 - f.x) * ((k >> 1) == 1 ? f.y : 1.0 - f.y) + 0.001) * exp(-diff / (0.03 * z + 0.2));
+        sw += w;
+        acc += w * s;
+        shaft += w * a.b;
+        full += w * a.a;
+    }
+    vec4 fog = sw > 1.0e-3 ? acc / sw : nearest;
+    shaft = sw > 1.0e-3 ? shaft / sw : nearest_shaft;
+    vec3 c = col.rgb * fog.a + fog.rgb.bgr * stats.haze;
+    full = sw > 1.0e-3 ? full / sw : nearest_full;
+    const vec3 LUMA = vec3(0.299, 0.587, 0.114);
+    if ((p.x & 7) == 0 && (p.y & 7) == 0) { // statistics for the next frame
+        if (full > 0.0) {
+            atomicAdd(stats.sum_lit, uint(clamp(shaft, 0.0, 16.0) * 256.0));
+            atomicAdd(stats.sum_full, uint(clamp(full, 0.0, 16.0) * 256.0));
+        }
+        // what the fog covers up and what it puts there instead, weighted the same way
+        atomicAdd(stats.sum_scene, uint(clamp(dot(col.bgr, LUMA) * (1.0 - fog.a), 0.0, 1.0) * 1024.0));
+        atomicAdd(stats.sum_haze, uint(clamp(dot(fog.rgb, LUMA), 0.0, 1.0) * 1024.0));
+    }
+    // The shafts are the sunlit air compared with the average: more than that brightens (sun-coloured,
+    // screen-like), less (in the shadow of something) darkens. The picture keeps its mean brightness.
+    float sig = SHAFT_GAIN * (shaft - stats.mean * full);
+    vec3 tint = normalize(pc.suncol.rgb + pc.ambient.rgb) * 1.5; // warm, between the sun and the haze
+    vec3 amount = SHAFT_MAX * (1.0 - exp(-abs(sig) * tint));
+    c = sig >= 0.0 ? c + amount.bgr * (1.0 - c) : c * (1.0 - SHAFT_MAX * (1.0 - exp(sig)));
+    imageStore(img, p, vec4(c, col.a));
+}
