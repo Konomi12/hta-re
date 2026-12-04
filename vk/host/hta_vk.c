@@ -66,6 +66,7 @@ static int g_dlss_on, g_post;
 static uint32_t g_dlss_index; /* counts DLSS frames (jitter phase, per-frame validity) */
 static int g_scene_depth_draws; /* depth-tested draws into the back buffer this frame (before scene_end) */
 static int g_scene_done;        /* scene_end() already ran this frame */
+static int g_ck_post;           /* diagnostics: the first draw after scene_end() has been marked */
 /* ray tracing (docs/RT_PLAN.md) */
 static int g_rt_supported;      /* ray query + acceleration structures are enabled on the device */
 static uint32_t g_rt_scratch_align;
@@ -111,10 +112,37 @@ static double g_win_bytes; static uint32_t g_win_ops[64]; static double g_win_op
 static void in_push(uint32_t type, uint32_t a, uint32_t b);
 static VkSurfaceKHR g_surface;
 
+/* ---- GPU crash diagnostics: where was the GPU when it failed? ----
+   VK_NV_device_diagnostic_checkpoints markers are recorded into the command buffers; after a device loss
+   (or a fence that never signals) the last markers each pipeline stage reached are printed.
+   VK_EXT_device_fault adds what the driver knows about the fault. HTA_NO_DIAG=1 turns both off. */
+enum { CK_FRAME = 1, CK_ONCE, CK_DRAW, CK_SCENE_END, CK_MV, CK_CAPTURE, CK_AS_BUILD, CK_TLAS_BUILD, CK_AS_DONE, CK_SHADOWS,
+       CK_SHADOWS_DONE, CK_AO, CK_AO_DONE, CK_DLSS_EVAL, CK_DLSS_DONE, CK_RCAS, CK_RCAS_DONE, CK_SCENE_DONE, CK_POST, CK_FSR,
+       CK_PRESENT, CK_FRAME_END, CK_COUNT };
+static const char *const k_ckpt[CK_COUNT] = {
+    "?", "frame begin", "one-off upload", "draw", "scene_end", "motion vectors", "RT capture finish", "BLAS build", "TLAS build",
+    "acceleration structures done", "RT shadows", "RT shadows done", "RT ambient occlusion", "RT ambient occlusion done",
+    "DLSS evaluate (NGX)", "DLSS evaluate done", "RCAS", "RCAS done", "scene_end done", "game post-processing / HUD", "FSR",
+    "present (window blit)", "frame command buffer end"};
+static PFN_vkCmdSetCheckpointNV pfn_ckpt;
+static PFN_vkGetQueueCheckpointDataNV pfn_ckpt_data;
+static PFN_vkGetDeviceFaultInfoEXT pfn_fault_info;
+static uint32_t g_ckpt_frame; /* stream frame number, stored in every marker */
+static void ckpt(VkCommandBuffer cb, int id, uint32_t detail)
+{
+    /* the marker is a value, not a pointer to memory: frame << 32 | detail << 8 | id */
+    if (pfn_ckpt && cb)
+        pfn_ckpt(cb, (const void *)(uintptr_t)(((uint64_t)g_ckpt_frame << 32) | ((uint64_t)(detail & 0xFFFFFF) << 8) | (uint64_t)id));
+}
+static void gpu_report(const char *where, VkResult r);
+
 #define CHECK(x)                                                                              \
     do {                                                                                      \
         VkResult _r = (x);                                                                    \
-        if (_r != VK_SUCCESS) die("%s:%d: %s = %d", __FILE__, __LINE__, #x, _r);              \
+        if (_r != VK_SUCCESS) {                                                               \
+            if (_r == VK_ERROR_DEVICE_LOST) gpu_report(#x, _r);                               \
+            die("%s:%d: %s = %d", __FILE__, __LINE__, #x, _r);                                \
+        }                                                                                     \
     } while (0)
 
 static void die(const char *fmt, ...)
@@ -138,6 +166,70 @@ static VkQueue queue;
 static uint32_t qfam;
 static VkCommandPool cpool;
 static VkPhysicalDeviceMemoryProperties memprops;
+
+static const char *vk_failure(VkResult r)
+{
+    return r == VK_TIMEOUT ? "VK_TIMEOUT (the work did not finish in time)" : r == VK_ERROR_DEVICE_LOST ? "VK_ERROR_DEVICE_LOST" : "error";
+}
+
+static void gpu_report(const char *where, VkResult r)
+{
+    static int done;
+    if (done++) return;
+    fprintf(stderr, "hta-vk: GPU FAILURE at %s, frame %u: %s (%d)\n", where, g_ckpt_frame, vk_failure(r), r);
+    fflush(stderr);
+    if (pfn_ckpt_data && queue) {
+        uint32_t n = 0;
+        pfn_ckpt_data(queue, &n, NULL);
+        VkCheckpointDataNV d[32];
+        if (n > 32) n = 32;
+        for (uint32_t i = 0; i < n; i++) d[i] = (VkCheckpointDataNV){VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV};
+        if (n) pfn_ckpt_data(queue, &n, d);
+        fprintf(stderr, "hta-vk: %u checkpoint(s) (last marker each pipeline stage reached):\n", n);
+        for (uint32_t i = 0; i < n; i++) {
+            uint64_t v = (uint64_t)(uintptr_t)d[i].pCheckpointMarker;
+            uint32_t id = (uint32_t)(v & 0xFF);
+            fprintf(stderr, "hta-vk:   stage 0x%08x: %s (frame %u, detail %u)\n", (unsigned)d[i].stage, id < CK_COUNT ? k_ckpt[id] : "?",
+                    (uint32_t)(v >> 32), (uint32_t)((v >> 8) & 0xFFFFFF));
+        }
+    } else
+        fprintf(stderr, "hta-vk: no checkpoint data (VK_NV_device_diagnostic_checkpoints not enabled)\n");
+    if (pfn_fault_info && r == VK_ERROR_DEVICE_LOST) {
+        VkDeviceFaultCountsEXT c = {VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+        if (pfn_fault_info(dev, &c, NULL) >= 0) {
+            VkDeviceFaultAddressInfoEXT addr[16];
+            VkDeviceFaultVendorInfoEXT ven[16];
+            if (c.addressInfoCount > 16) c.addressInfoCount = 16;
+            if (c.vendorInfoCount > 16) c.vendorInfoCount = 16;
+            c.vendorBinarySize = 0;
+            VkDeviceFaultInfoEXT info = {VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT, .pAddressInfos = addr, .pVendorInfos = ven};
+            if (pfn_fault_info(dev, &c, &info) >= 0) {
+                fprintf(stderr, "hta-vk: device fault: %s\n", info.description);
+                for (uint32_t i = 0; i < c.addressInfoCount; i++)
+                    fprintf(stderr, "hta-vk:   address type %d at 0x%llx (precision 0x%llx)\n", (int)addr[i].addressType,
+                            (unsigned long long)addr[i].reportedAddress, (unsigned long long)addr[i].addressPrecision);
+                for (uint32_t i = 0; i < c.vendorInfoCount; i++)
+                    fprintf(stderr, "hta-vk:   vendor: %s (code 0x%llx, data 0x%llx)\n", ven[i].description,
+                            (unsigned long long)ven[i].vendorFaultCode, (unsigned long long)ven[i].vendorFaultData);
+            }
+        }
+    }
+    fflush(stderr);
+}
+
+/* wait for a submitted frame; on failure print the diagnostics and stop submitting */
+static void wait_frame_fence(VkFence f, const char *where)
+{
+    /* 2 s is far more than any frame needs */
+    VkResult r = vkWaitForFences(dev, 1, &f, VK_TRUE, 2000000000ull);
+    if (r == VK_SUCCESS) return;
+    if (r == VK_TIMEOUT) { /* nothing more is submitted; give the driver time to declare the device lost */
+        VkResult r2 = vkWaitForFences(dev, 1, &f, VK_TRUE, 3000000000ull);
+        if (r2 == VK_ERROR_DEVICE_LOST) r = r2;
+    }
+    gpu_report(where, r);
+    die("GPU work did not finish: %s (%d) at %s - aborting to protect the system", vk_failure(r), r, where);
+}
 
 static uint32_t mem_type(uint32_t bits, VkMemoryPropertyFlags want)
 {
@@ -241,6 +333,7 @@ static VkCommandBuffer begin_once(void)
     CHECK(vkAllocateCommandBuffers(dev, &ai, &cb));
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     CHECK(vkBeginCommandBuffer(cb, &bi));
+    ckpt(cb, CK_ONCE, 0);
     return cb;
 }
 
@@ -251,9 +344,7 @@ static void submit_wait(VkCommandBuffer cb)
     CHECK(vkCreateFence(dev, &fi, NULL, &f));
     VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cb};
     CHECK(vkQueueSubmit(queue, 1, &si, f));
-    /* 2 s is far more than any replayed frame needs; on timeout stop submitting at once */
-    VkResult r = vkWaitForFences(dev, 1, &f, VK_TRUE, 2000000000ull);
-    if (r != VK_SUCCESS) die("GPU work did not finish (%d) - aborting replay to protect the system", r);
+    wait_frame_fence(f, "submit_wait");
     vkDestroyFence(dev, f, NULL);
 }
 
@@ -421,6 +512,37 @@ static void init_vulkan(void)
                 if (!dup) dext[n_dext++] = rtx[i];
             }
     }
+    /* crash diagnostics (optional) and robust image access (out-of-range image accesses become harmless) */
+    int diag_ckpt = 0, diag_fault = 0;
+    VkPhysicalDeviceFaultFeaturesEXT ffault = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    {
+        VkPhysicalDeviceVulkan13Features s13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        VkPhysicalDeviceFeatures2 s2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &s13};
+        vkGetPhysicalDeviceFeatures2(phys, &s2);
+        f13.robustImageAccess = s13.robustImageAccess;
+        uint32_t na = 0;
+        vkEnumerateDeviceExtensionProperties(phys, NULL, &na, NULL);
+        VkExtensionProperties *av = calloc(na, sizeof *av);
+        vkEnumerateDeviceExtensionProperties(phys, NULL, &na, av);
+        for (uint32_t k = 0; k < na && !getenv("HTA_NO_DIAG"); k++) {
+            if (!strcmp(av[k].extensionName, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME)) diag_ckpt = 1;
+            if (!strcmp(av[k].extensionName, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) diag_fault = 1;
+        }
+        free(av);
+        if (diag_fault) {
+            s2.pNext = &ffault;
+            vkGetPhysicalDeviceFeatures2(phys, &s2);
+            diag_fault = ffault.deviceFault;
+        }
+        const char *add[2] = {diag_ckpt ? VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME : NULL,
+                              diag_fault ? VK_EXT_DEVICE_FAULT_EXTENSION_NAME : NULL};
+        for (int i = 0; i < 2; i++) {
+            int dup = 0;
+            for (uint32_t k = 0; add[i] && k < n_dext; k++) if (!strcmp(dext[k], add[i])) dup = 1;
+            if (add[i] && !dup && n_dext < 64) dext[n_dext++] = add[i];
+        }
+        ffault = (VkPhysicalDeviceFaultFeaturesEXT){VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT, .deviceFault = VK_TRUE};
+    }
     /* enable exactly what is used (the query above filled in every supported feature) */
     frq = (VkPhysicalDeviceRayQueryFeaturesKHR){VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, .rayQuery = VK_TRUE};
     fas = (VkPhysicalDeviceAccelerationStructureFeaturesKHR){VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, .pNext = &frq,
@@ -430,10 +552,21 @@ static void init_vulkan(void)
                                             .shaderSampledImageArrayNonUniformIndexing = g_rt_supported ? VK_TRUE : VK_FALSE,
                                             .pNext = g_rt_supported ? &fas : NULL};
     f13.pNext = &f12;
+    if (diag_fault) {
+        ffault.pNext = f12.pNext;
+        f12.pNext = &ffault;
+    }
     VkDeviceCreateInfo dci = {VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
                               .enabledExtensionCount = n_dext, .ppEnabledExtensionNames = dext};
     CHECK(vkCreateDevice(phys, &dci, NULL, &dev));
     vkGetDeviceQueue(dev, qfam, 0, &queue);
+    if (diag_ckpt) {
+        pfn_ckpt = (PFN_vkCmdSetCheckpointNV)vkGetDeviceProcAddr(dev, "vkCmdSetCheckpointNV");
+        pfn_ckpt_data = (PFN_vkGetQueueCheckpointDataNV)vkGetDeviceProcAddr(dev, "vkGetQueueCheckpointDataNV");
+    }
+    if (diag_fault) pfn_fault_info = (PFN_vkGetDeviceFaultInfoEXT)vkGetDeviceProcAddr(dev, "vkGetDeviceFaultInfoEXT");
+    fprintf(stderr, "hta-vk: diagnostics: checkpoints %s, device fault %s, robust image access %s\n", pfn_ckpt ? "on" : "off",
+            pfn_fault_info ? "on" : "off", f13.robustImageAccess ? "on" : "off");
     if (g_rt_supported) {
         VkPhysicalDeviceAccelerationStructurePropertiesKHR asp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
         VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &asp};
@@ -1375,6 +1508,8 @@ static void begin_frame(void)
     CHECK(vkAllocateCommandBuffers(dev, &ai, &fcb));
     VkCommandBufferBeginInfo bi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
     CHECK(vkBeginCommandBuffer(fcb, &bi));
+    g_ckpt_frame = g_last_frame;
+    ckpt(fcb, CK_FRAME, 0);
     ubo_off = 0;
     g_stage_off = 0;
     g_frame_seq++;
@@ -1895,6 +2030,7 @@ static buffer_t g_mvdump;  /* HTA_VK_MVTEST: copy of the motion vectors of this 
 static void mv_finish(void)
 {
     if (!g_mv_on || g_post) return;
+    ckpt(fcb, CK_MV, 0);
     g_mv_on = 0; /* motion vectors of this frame are complete */
     image_t *di = main_ds ? depth_target(main_ds) : NULL;
     if (!di || !color.img || !g_mv_cleared) { g_dlss_on = 0; return; }
@@ -1966,9 +2102,11 @@ static void dlss_point(void)
     int q = g_set.quality; /* 0 native = DLAA */
     float js = getenv("HTA_DLSS_JSIGN") ? -1.0f : 1.0f;
     if (g_ring_hdr) g_ring_hdr->host_heartbeat++; /* feature creation can take seconds: tell the game we live */
+    ckpt(fcb, CK_DLSS_EVAL, (uint32_t)g_dlss_reset);
     int ok = hta_dlss_create(fcb, bb_w, bb_h, g_out_w, g_out_h, q) &&
              hta_dlss_eval(fcb, color.img, color.view, color.fmt, di->img, g_depth_view, di->fmt, g_mv.img, g_mv.view, g_mv.fmt,
                            g_dlss_raw.img, g_dlss_raw.view, g_dlss_raw.fmt, js * g_jx, js * g_jy, g_dlss_reset, 0.0f);
+    ckpt(fcb, CK_DLSS_DONE, (uint32_t)ok);
     vkCmdPipelineBarrier2(fcb, &dep);
     if (ok) { /* DLSS 3+ does not sharpen: RCAS with the menu's sharpness, raw -> g_final */
         VkDescriptorImageInfo in = {g_fsr_sampler, g_dlss_raw.view, VK_IMAGE_LAYOUT_GENERAL};
@@ -1981,11 +2119,13 @@ static void dlss_point(void)
         static int sh_env = -2;
         if (sh_env == -2) sh_env = getenv("HTA_DLSS_SHARP") ? atoi(getenv("HTA_DLSS_SHARP")) : -1; /* test: 0..10 like the menu field */
         hta_fsr_rcas_con(rc, (sh_env >= 0 ? sh_env : g_set.sharpness) * 0.2f);
+        ckpt(fcb, CK_RCAS, 0);
         vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_fsr_rcas);
         vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_fsr_layout, 0, 1, &g_fsr_set[2], 0, NULL);
         vkCmdPushConstants(fcb, g_fsr_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 64, rc);
         vkCmdDispatch(fcb, (g_out_w + 7) / 8, (g_out_h + 7) / 8, 1);
         vkCmdPipelineBarrier2(fcb, &dep);
+        ckpt(fcb, CK_RCAS_DONE, 0);
     }
     g_dlss_reset = 0;
     if (!ok) { g_dlss_on = 0; return; }
@@ -2775,6 +2915,7 @@ static void rt_build(void)
     rt_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT);
     rt_timestamp(1);
+    ckpt(fcb, CK_AS_BUILD, g_rt_as_tris);
     /* BLAS(es) and TLAS: sizes first, so every buffer is in place before anything is recorded */
     VkAccelerationStructureBuildGeometryInfoKHR info[3];
     VkAccelerationStructureBuildSizesInfoKHR size[3];
@@ -2819,6 +2960,7 @@ static void rt_build(void)
                    VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
     }
     rt_timestamp(2);
+    ckpt(fcb, CK_TLAS_BUILD, ninst);
     info[2].dstAccelerationStructure = g_tlas.as;
     info[2].scratchData.deviceAddress = sa;
     VkAccelerationStructureBuildRangeInfoKHR tr = {.primitiveCount = ninst};
@@ -3318,21 +3460,32 @@ static void scene_end(void)
 {
     if (g_scene_done || g_post || (!g_mv_on && !g_rt_on)) return;
     g_scene_done = 1;
+    g_ck_post = 0;
+    ckpt(fcb, CK_SCENE_END, (uint32_t)frame_draws);
     if (g_rt_on >= 2) mv_finish(); /* ambient occlusion needs the motion vectors before DLSS */
     if (g_rt_on && g_scene_depth_draws > 0) {
         if (g_cam_proj[11] == 1.0f && g_cam_proj[0] != 0 && g_cam_proj[5] != 0) { /* perspective camera */
             rt_log(g_last_frame);
             rt_log_geometry(g_last_frame);
+            ckpt(fcb, CK_CAPTURE, 0);
             rt_capture_finish();
             rt_build();
+            ckpt(fcb, CK_AS_DONE, 0);
             if (rt_debug() == 1 && !g_live) rt_debug_depth();
             if (rt_debug() == 2 && !g_live) rt_debug_points();
             if (rt_debug() == 3 && !g_live) rt_debug_vis();
+            ckpt(fcb, CK_SHADOWS, 0);
             rt_shadows(); /* RT mode 1 and 2 */
-            if (g_rt_on >= 2) rt_ao();
+            ckpt(fcb, CK_SHADOWS_DONE, 0);
+            if (g_rt_on >= 2) {
+                ckpt(fcb, CK_AO, 0);
+                rt_ao();
+                ckpt(fcb, CK_AO_DONE, 0);
+            }
         }
     }
     dlss_point();
+    ckpt(fcb, CK_SCENE_DONE, 0);
 }
 
 static int dlss_trace(void) { static int on = -1; if (on < 0) on = getenv("HTA_DLSS_TRACE") != NULL; return on && g_post && (!g_live || (g_dlss_index % 4000) == 0); }
@@ -3497,7 +3650,11 @@ static void present_frame(void)
     uint32_t idx = 0;
     VkResult r = g_swap ? vkAcquireNextImageKHR(dev, g_swap, 2000000000ull, g_acquire_sem, VK_NULL_HANDLE, &idx) : VK_ERROR_OUT_OF_DATE_KHR;
     int have = r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
-    if (r == VK_TIMEOUT) die("swapchain acquire timed out - aborting to protect the system");
+    ckpt(fcb, CK_PRESENT, (uint32_t)have);
+    if (r == VK_TIMEOUT || r == VK_ERROR_DEVICE_LOST) {
+        gpu_report("vkAcquireNextImageKHR", r);
+        die("swapchain acquire failed: %s - aborting to protect the system", vk_failure(r));
+    }
     if (have) {
         VkImage si = g_swap_img[idx];
         VkImageMemoryBarrier2 b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -3519,6 +3676,7 @@ static void present_frame(void)
             vkCmdBlitImage(fcb, g_final.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, si, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_LINEAR);
         } else if (g_set.upscaler == 1 && dw > (int32_t)bb_w && dh > 0) { /* FSR only when upscaling */
             /* FSR 1: EASU + RCAS straight to the output size, then a 1:1 copy into the window */
+            ckpt(fcb, CK_FSR, 0);
             fsr_run((uint32_t)dw, (uint32_t)dh);
             bl.srcOffsets[1] = (VkOffset3D){dw, dh, 1};
             vkCmdBlitImage(fcb, g_fsr_out.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, si, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl, VK_FILTER_NEAREST);
@@ -3534,6 +3692,7 @@ static void present_frame(void)
         b.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
         vkCmdPipelineBarrier2(fcb, &di);
     }
+    ckpt(fcb, CK_FRAME_END, 0);
     CHECK(vkEndCommandBuffer(fcb));
     VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     VkFence f;
@@ -3544,7 +3703,7 @@ static void present_frame(void)
                         .signalSemaphoreCount = have ? 1 : 0, .pSignalSemaphores = &g_render_sem[idx]};
     CHECK(vkQueueSubmit(queue, 1, &sub, f));
     double tw = now_s();
-    if (vkWaitForFences(dev, 1, &f, VK_TRUE, 2000000000ull) != VK_SUCCESS) die("GPU work did not finish - aborting to protect the system");
+    wait_frame_fence(f, "present_frame");
     g_t_gpu += now_s() - tw;
     g_f_gpu += now_s() - tw;
     vkDestroyFence(dev, f, NULL);
@@ -3552,6 +3711,10 @@ static void present_frame(void)
         VkPresentInfoKHR pi = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &g_render_sem[idx],
                                .swapchainCount = 1, .pSwapchains = &g_swap, .pImageIndices = &idx};
         VkResult pr = vkQueuePresentKHR(queue, &pi);
+        if (pr == VK_ERROR_DEVICE_LOST) {
+            gpu_report("vkQueuePresentKHR", pr);
+            die("present failed: %s", vk_failure(pr));
+        }
         if (pr == VK_ERROR_OUT_OF_DATE_KHR || pr == VK_SUBOPTIMAL_KHR) create_swapchain();
     } else {
         create_swapchain();
@@ -3674,6 +3837,7 @@ static void end_frame(uint32_t frame)
     buffer_t rb = make_buffer((VkDeviceSize)bb_w * bb_h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1);
     VkBufferImageCopy c = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {bb_w, bb_h, 1}};
     vkCmdCopyImageToBuffer(fcb, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb.buf, 1, &c);
+    ckpt(fcb, CK_FRAME_END, 0);
     CHECK(vkEndCommandBuffer(fcb));
     submit_wait(fcb);
     vkFreeCommandBuffers(dev, cpool, 1, &fcb);
@@ -4002,6 +4166,8 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     float bc[4] = {((rs[193] >> 16) & 0xFF) / 255.0f, ((rs[193] >> 8) & 0xFF) / 255.0f, (rs[193] & 0xFF) / 255.0f, ((rs[193] >> 24) & 0xFF) / 255.0f};
     vkCmdSetBlendConstants(fcb, bc);
 
+    if (frame_draws % 100 == 0) ckpt(fcb, CK_DRAW, (uint32_t)frame_draws);
+    if (g_scene_done && !g_ck_post) { ckpt(fcb, CK_POST, (uint32_t)frame_draws); g_ck_post = 1; }
     uint32_t nverts = prim_vertices(pt, count);
     int32_t rtpc[4];
     if (indexed) {

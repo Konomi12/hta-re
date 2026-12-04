@@ -239,6 +239,16 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
 - Test menu bez gry: `HTA_VK_CFG=1` (replay czyta `<repo_root>/game/hta_vk.cfg` i zapisuje do niego -
   wskaż kopię) i `HTA_VK_MENUTEST="<klatka>:<U|D|L|R|C...>,..."` → `menu_<klatka>.ppm`.
 
+### Diagnostyka awarii GPU
+
+- `VK_NV_device_diagnostic_checkpoints` (jeśli jest): znaczniki w buforach komend — początek
+  klatki, co 100 rysowań, kroki `scene_end` (wektory ruchu, RT: BLAS/TLAS/cienie/AO, DLSS, RCAS),
+  post-processing, FSR, prezentacja. Znacznik niesie numer klatki i szczegół.
+- Gdy fence nie kończy się w 2 s (+3 s) albo przyjdzie `VK_ERROR_DEVICE_LOST`, host wypisuje
+  `hta-vk: GPU FAILURE ...`, ostatnie znaczniki każdego etapu potoku i (`VK_EXT_device_fault`)
+  opis błędu od sterownika, po czym kończy proces. `HTA_NO_DIAG=1` wyłącza oba rozszerzenia.
+- `robustImageAccess` włączone: dostęp do obrazu poza zakresem jest nieszkodliwy.
+
 Diagnostyka hosta: `HTA_VK_FLAT=1` (geometria jednolitym kolorem), `HTA_VK_NOCULL=1`.
 
 ## Narzędzia
