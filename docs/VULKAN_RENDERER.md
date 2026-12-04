@@ -289,14 +289,27 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
   razem z ziemią — bez zmian.
 - **Dal**: cienie od słońca zanikają między 120 a 220 jednostkami, a przejście przy kątach stycznych
   poszerza się z odległością (0,15 → 0,45). Wcześniej duże trójkąty gór wpadały w cień całymi płatami.
-- Wszystkie BLAS budowane są jednym `vkCmdBuildAccelerationStructuresKHR` (każdy z własnym fragmentem
-  scratcha): budowa ok. 0,4–0,5 ms zamiast 0,7–0,8.
+- BLAS budowane są po kolei z barierami (jednoczesna budowa z 9c35d01 cofnięta z ostrożności po
+  awarii Xid 69, patrz niżej).
 - `tools/load_save.sh <slot> <sekundy> [klatki]` wczytuje zapis bez udziału człowieka.
+
+### Awaria Xid 69 na pierwszej klatce z RT (9c35d01, na żywo)
+
+- Jeden raz: `VK_ERROR_DEVICE_LOST` w klatce 1365, punkty kontrolne tylko „frame begin”, Class ce97,
+  offset 0fe8 — ta sama sygnatura co dwie awarie sprzed 9c35d01. **Przyczyny nie ustalono**: nie
+  odtworzyła się; walidacja (rdzeń, synchronizacja, GPU-assisted) na lavapipe, w replayu na RTX i na
+  żywo nie pokazała błędu w RT.
+- Walidacja na żywo znalazła dwie brakujące bariery spoza RT (czyszczenie → blit obrazu okna;
+  kolejne `StretchRect` do tego samego celu) — poprawione. Czy któraś wywołała Xid, nie wiadomo.
+- Do tego: powrót do budowy BLAS po kolei i gęstsze punkty kontrolne. Po zmianach 4/4 przebiegi na
+  żywo bez Xid.
+- Test: `tools/vk_rt_check.sh` (przejście menu → scena i rozgrywka z RT pod walidacją na lavapipe;
+  nie obejmuje DLSS ani okna).
 
 ### Diagnostyka awarii GPU
 
 - `VK_NV_device_diagnostic_checkpoints` (jeśli jest): znaczniki w buforach komend — początek
-  klatki, co 100 rysowań, kroki `scene_end` (wektory ruchu, RT: BLAS/TLAS/cienie/AO, DLSS, RCAS),
+  klatki, co 10 rysowań, wgrywanie tekstur HD, StretchRect, kroki `scene_end` (wektory ruchu, RT: BLAS/TLAS/cienie/AO, DLSS, RCAS),
   post-processing, FSR, prezentacja. Znacznik niesie numer klatki i szczegół.
 - Gdy fence nie kończy się w 2 s (+3 s) albo przyjdzie `VK_ERROR_DEVICE_LOST`, host wypisuje
   `hta-vk: GPU FAILURE ...`, ostatnie znaczniki każdego etapu potoku i (`VK_EXT_device_fault`)

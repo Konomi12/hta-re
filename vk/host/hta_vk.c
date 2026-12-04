@@ -135,12 +135,12 @@ static VkSurfaceKHR g_surface;
    VK_EXT_device_fault adds what the driver knows about the fault. HTA_NO_DIAG=1 turns both off. */
 enum { CK_FRAME = 1, CK_ONCE, CK_DRAW, CK_SCENE_END, CK_MV, CK_CAPTURE, CK_AS_BUILD, CK_TLAS_BUILD, CK_AS_DONE, CK_SHADOWS,
        CK_SHADOWS_DONE, CK_AO, CK_AO_DONE, CK_DLSS_EVAL, CK_DLSS_DONE, CK_RCAS, CK_RCAS_DONE, CK_SCENE_DONE, CK_POST, CK_FSR,
-       CK_PRESENT, CK_FRAME_END, CK_FOG, CK_FOG_DONE, CK_GRADE, CK_GRADE_DONE, CK_COUNT };
+       CK_PRESENT, CK_FRAME_END, CK_FOG, CK_FOG_DONE, CK_GRADE, CK_GRADE_DONE, CK_HD, CK_STRETCH, CK_COUNT };
 static const char *const k_ckpt[CK_COUNT] = {
     "?", "frame begin", "one-off upload", "draw", "scene_end", "motion vectors", "RT capture finish", "BLAS build", "TLAS build",
     "acceleration structures done", "RT shadows", "RT shadows done", "RT ambient occlusion", "RT ambient occlusion done",
     "DLSS evaluate (NGX)", "DLSS evaluate done", "RCAS", "RCAS done", "scene_end done", "game post-processing / HUD", "FSR",
-    "present (window blit)", "frame command buffer end", "volumetric fog", "volumetric fog done", "colour grading", "colour grading done"};
+    "present (window blit)", "frame command buffer end", "volumetric fog", "volumetric fog done", "colour grading", "colour grading done", "HD textures uploaded", "StretchRect"};
 static PFN_vkCmdSetCheckpointNV pfn_ckpt;
 static PFN_vkGetQueueCheckpointDataNV pfn_ckpt_data;
 static PFN_vkGetDeviceFaultInfoEXT pfn_fault_info;
@@ -237,8 +237,11 @@ static void gpu_report(const char *where, VkResult r)
 /* wait for a submitted frame; on failure print the diagnostics and stop submitting */
 static void wait_frame_fence(VkFence f, const char *where)
 {
-    /* 2 s is far more than any frame needs */
-    VkResult r = vkWaitForFences(dev, 1, &f, VK_TRUE, 2000000000ull);
+    /* 2 s is far more than any frame needs; HTA_VK_FENCE_S raises it for replays under GPU-assisted
+       validation, where a frame on the CPU device takes much longer */
+    static uint64_t first;
+    if (!first) first = (getenv("HTA_VK_FENCE_S") ? (uint64_t)atoi(getenv("HTA_VK_FENCE_S")) : 2) * 1000000000ull;
+    VkResult r = vkWaitForFences(dev, 1, &f, VK_TRUE, first);
     if (r == VK_SUCCESS) return;
     if (r == VK_TIMEOUT) { /* nothing more is submitted; give the driver time to declare the device lost */
         VkResult r2 = vkWaitForFences(dev, 1, &f, VK_TRUE, 3000000000ull);
@@ -1652,10 +1655,12 @@ static void begin_frame(void)
     dlss_begin_frame();
     rt_begin_frame();
     hd_frame();
+    ckpt(fcb, CK_HD, g_hd_applied);
     CHECK(vkResetDescriptorPool(dev, dpool, 0));
     frame_draws = frame_skipped_ffp = frame_skipped_rt = frame_skipped_other = 0;
 }
 
+static void rt_barrier(VkPipelineStageFlags2 ss, VkAccessFlags2 sa, VkPipelineStageFlags2 ds, VkAccessFlags2 da);
 static void stretch(const uint32_t *p)
 {
     if (!fcb) return;
@@ -1666,6 +1671,7 @@ static void stretch(const uint32_t *p)
     image_t *src = color_target(p[0], &v1), *dst = color_target(p[1], &v2);
     if (!src || !dst) return;
     end_pass();
+    ckpt(fcb, CK_STRETCH, (uint32_t)frame_draws);
     obj_t *ss_ = get_obj(p[0], 7, 0), *ds_ = get_obj(p[1], 7, 0);
     uint32_t sw = ss_ && ss_->sf_tex ? ss_->sf_w : src->w, sh = ss_ && ss_->sf_tex ? ss_->sf_h : src->h;
     uint32_t dw = ds_ && ds_->sf_tex ? ds_->sf_w : dst->w, dh = ds_ && ds_->sf_tex ? ds_->sf_h : dst->h;
@@ -1687,6 +1693,9 @@ static void stretch(const uint32_t *p)
     if (src == dst) return;
     to_layout(fcb, src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     to_layout(fcb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    /* the same pair may be copied again with both layouts already right: still one after the other */
+    rt_barrier(VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+               VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
     vkCmdBlitImage(fcb, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst->img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b,
                    p[12] == 1 ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
     /* After DLSS the game copies the whole back buffer into a texture of about its (render) size and draws it
@@ -3096,7 +3105,7 @@ static void rt_build(void)
     /* BLAS(es) and TLAS: sizes first, so every buffer is in place before anything is recorded */
     VkAccelerationStructureBuildGeometryInfoKHR info[RT_BLAS + 1]; /* the last one: the TLAS */
     VkAccelerationStructureBuildSizesInfoKHR size[RT_BLAS + 1];
-    VkDeviceSize scratch = 0, blas_scratch = 0, at[RT_BLAS];
+    VkDeviceSize scratch = 0;
     for (int b = 0; b < RT_BLAS; b++) {
         if (!ngeo[b]) continue;
         info[b] = (VkAccelerationStructureBuildGeometryInfoKHR){
@@ -3106,10 +3115,7 @@ static void rt_build(void)
         size[b] = (VkAccelerationStructureBuildSizesInfoKHR){VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
         pfn_as_sizes(dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info[b], g_as_prims[b], &size[b]);
         rt_as_reserve(&g_blas[b], VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, size[b].accelerationStructureSize);
-        at[b] = blas_scratch; /* each BLAS its own part of the scratch buffer: they are built together */
-        VkDeviceSize al = g_rt_scratch_align > 256 ? g_rt_scratch_align : 256;
-        blas_scratch += (size[b].buildScratchSize + al - 1) / al * al;
-        scratch = blas_scratch;
+        if (size[b].buildScratchSize > scratch) scratch = size[b].buildScratchSize;
     }
     VkAccelerationStructureGeometryKHR tg = {
         VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR, .geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR,
@@ -3133,19 +3139,15 @@ static void rt_build(void)
                                                        .flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR,
                                                        .accelerationStructureReference = g_blas[b].addr};
         info[b].dstAccelerationStructure = g_blas[b].as;
-        info[b].scratchData.deviceAddress = sa + at[b];
+        info[b].scratchData.deviceAddress = sa;
+        const VkAccelerationStructureBuildRangeInfoKHR *pr = g_as_range[b];
+        ckpt(fcb, CK_AS_BUILD, (uint32_t)b);
+        pfn_as_build(fcb, 1, &info[b], &pr);
+        /* the scratch buffer is shared by the builds, and the TLAS reads the BLASes */
+        rt_barrier(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+                   VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                   VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
     }
-    /* one command for all BLASes: the GPU builds them side by side */
-    VkAccelerationStructureBuildGeometryInfoKHR binfo[RT_BLAS];
-    const VkAccelerationStructureBuildRangeInfoKHR *brange[RT_BLAS];
-    uint32_t nbuild = 0;
-    for (int b = 0; b < RT_BLAS; b++)
-        if (ngeo[b]) { binfo[nbuild] = info[b]; brange[nbuild++] = g_as_range[b]; }
-    pfn_as_build(fcb, nbuild, binfo, brange);
-    /* the TLAS reads the BLASes and reuses the scratch buffer */
-    rt_barrier(VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
-               VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-               VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
     rt_timestamp(2);
     ckpt(fcb, CK_TLAS_BUILD, ninst);
     info[RT_BLAS].dstAccelerationStructure = g_tlas.as;
@@ -4319,6 +4321,9 @@ static void present_frame(void)
         VkClearColorValue black = {{0, 0, 0, 1}};
         VkImageSubresourceRange rr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(fcb, si, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &rr);
+        /* the blit and the menu write the same pixels: after the clear, not alongside it */
+        rt_barrier(VK_PIPELINE_STAGE_2_CLEAR_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                   VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
         float sx = (float)g_swap_w / bb_w, sy = (float)g_swap_h / bb_h, sc = sx < sy ? sx : sy;
         int32_t dw = (int32_t)(bb_w * sc), dh = (int32_t)(bb_h * sc), ox = ((int32_t)g_swap_w - dw) / 2, oy = ((int32_t)g_swap_h - dh) / 2;
         VkImageBlit bl = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}};
@@ -4819,7 +4824,7 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     float bc[4] = {((rs[193] >> 16) & 0xFF) / 255.0f, ((rs[193] >> 8) & 0xFF) / 255.0f, (rs[193] & 0xFF) / 255.0f, ((rs[193] >> 24) & 0xFF) / 255.0f};
     vkCmdSetBlendConstants(fcb, bc);
 
-    if (frame_draws % 100 == 0) ckpt(fcb, CK_DRAW, (uint32_t)frame_draws);
+    if (frame_draws % 10 == 0) ckpt(fcb, CK_DRAW, (uint32_t)frame_draws);
     if (g_scene_done && !g_ck_post) { ckpt(fcb, CK_POST, (uint32_t)frame_draws); g_ck_post = 1; }
     uint32_t nverts = prim_vertices(pt, count);
     int32_t rtpc[4];
