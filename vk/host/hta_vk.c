@@ -2735,6 +2735,23 @@ static void rt_dir_view(const float *w, float *v)
     if (len > 0) for (int c = 0; c < 3; c++) v[c] /= len;
 }
 
+#define SUN_HOLD 8  /* frames */
+#define SUN_FADE 60 /* frames from no sun to full sun */
+static float g_day = -1; /* 0..1, -1 until the first sun */
+
+/* How much of a daytime sun a light direction is: 1 by day, 0 at dusk and night. The game then puts its
+   sun light on the horizon (r1m1 in the evening: world direction (-0.71, 0, -0.71)); sharp shadows and
+   shafts from there stripe the whole scene. Fades between 17 and 3 degrees of elevation. */
+static float rt_day_of(const float *s)
+{
+    float len = sqrtf(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]);
+    float t = len > 0 ? (-s[1] / len - 0.05f) / 0.25f : 0.0f;
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    return t * t * (3 - 2 * t);
+}
+
+static float rt_day(void) { return g_day < 0 ? 0.0f : g_day; }
+
 /* this frame's sun: the direction with the most votes (a frame without any keeps the previous one);
    returns its index, -1 without votes, and the number of votes cast */
 static int rt_pick_sun(int *total)
@@ -2746,9 +2763,27 @@ static int rt_pick_sun(int *total)
         if (best < 0 || g_rt_sunv[k].votes > g_rt_sunv[best].votes) best = k;
     }
     if (best >= 0) {
-        memcpy(g_rt_sun, g_rt_sunv[best].dir, sizeof g_rt_sun);
-        memcpy(g_rt_sun_color, g_rt_sunv[best].color, sizeof g_rt_sun_color);
-        g_rt_sun_valid = 1;
+        /* A new direction has to win SUN_HOLD frames in a row: a single frame in which another light gets
+           the most draws must not turn the shadows and shafts around and back. */
+        static float seen[3];
+        static int held;
+        const float *d = g_rt_sunv[best].dir;
+        float moved = fabsf(d[0] - g_rt_sun[0]) + fabsf(d[1] - g_rt_sun[1]) + fabsf(d[2] - g_rt_sun[2]);
+        if (fabsf(d[0] - seen[0]) + fabsf(d[1] - seen[1]) + fabsf(d[2] - seen[2]) > 0.02f) held = 0;
+        memcpy(seen, d, sizeof seen);
+        held++;
+        /* A small change (the sun moving with the time of day) is followed at once. A turn is made in the
+           dark: the effects fade out with the old direction, then fade in with the new one. */
+        int turn = g_rt_sun_valid && moved >= 0.02f && held >= SUN_HOLD;
+        if (!g_rt_sun_valid || moved < 0.02f || (turn && !(g_day > 0))) {
+            memcpy(g_rt_sun, d, sizeof g_rt_sun);
+            memcpy(g_rt_sun_color, g_rt_sunv[best].color, sizeof g_rt_sun_color);
+            g_rt_sun_valid = 1;
+            turn = 0;
+        }
+        /* how much of a daytime sun this is, changing over about a second */
+        float target = turn ? 0.0f : rt_day_of(g_rt_sun), step = 1.0f / SUN_FADE;
+        g_day = g_day < 0 ? target : target > g_day + step ? g_day + step : target < g_day - step ? g_day - step : target;
     }
     return best;
 }
@@ -3349,7 +3384,7 @@ static void rt_shadow_image(void)
 static void rt_shadows(void)
 {
     image_t *di = main_ds ? depth_target(main_ds) : NULL;
-    float strength = rt_shadow_strength();
+    float strength = rt_shadow_strength() * rt_day();
     if (!g_rt_tlas_ready || !g_rt_sun_valid || !(strength > 0) || !di || !color.img || di->w < bb_w || di->h < bb_h) return;
     float sun[3];
     rt_dir_view(g_rt_sun, sun); /* the direction the light travels, in this frame's view space */
@@ -3729,14 +3764,19 @@ static void fx_fog(void)
         memcpy(fogc, g_game_fog.color, sizeof fogc);
         if (g_game_fog.start >= 32.0f && g_game_fog.start <= 600.0f) range = g_game_fog.start;
     }
+    /* shafts also fade in after a break (load, menu, scene change): the statistics they are measured
+       against have to settle first, and nothing may appear from one frame to the next */
+    static float ramp;
+    ramp = reset ? 0.0f : ramp + 1.0f / SUN_FADE > 1.0f ? 1.0f : ramp + 1.0f / SUN_FADE;
+    const float day = rt_day();
     struct { float p00, p11, p20, p21, p22, p32, jx, jy; uint32_t w, h, nwall, frame; float sun[4], up[4], ambient[4], suncol[4];
              float range, g, glow, shafts; } pc = {
         g_cam_proj[0], g_cam_proj[5], g_cam_proj[8], g_cam_proj[9], g_cam_proj[10], g_cam_proj[14],
         g_dlss_on ? g_jx : 0.0f, g_dlss_on ? g_jy : 0.0f, bb_w, bb_h, rt ? g_rt_nwall : 0, g_frame_seq,
         {-sun[0], -sun[1], -sun[2], fp[3]}, {up[0], up[1], up[2], fp[2]},
         {fogc[0] * fp[4], fogc[1] * fp[4], fogc[2] * fp[4], fp[0] * s},
-        {g_rt_sun_color[0] * fp[5], g_rt_sun_color[1] * fp[5], g_rt_sun_color[2] * fp[5], fp[1] * s},
-        range, fp[6], fp[7] * s, s};
+        {g_rt_sun_color[0] * fp[5] * day, g_rt_sun_color[1] * fp[5] * day, g_rt_sun_color[2] * fp[5] * day, fp[1] * s},
+        range, fp[6], fp[7] * s * day, s * day * ramp}; /* at dusk: haze only, no sun light, glow or shafts */
 
     if (rt) memcpy(g_rt_wallbuf.map, g_rt_wall, (size_t)g_rt_nwall * 12);
     VkBuffer viewb = rt ? g_rt_view.buf : g_fx_nobuf.buf, wallb = rt ? g_rt_wallbuf.buf : g_fx_nobuf.buf;
@@ -4033,6 +4073,10 @@ static void fx_grade(void)
 {
     int style = grade_style();
     float strength = grade_strength();
+    /* The styles are made for daylight: their contrast curve darkens an evening scene well beyond a few
+       percent, so they fade to 30 % with the sun (in steps: each strength is a new table). No sun seen
+       yet (menus): as by day. */
+    if (g_day >= 0) strength *= roundf((0.3f + 0.7f * g_day) * 20.0f) / 20.0f;
     if (style == GRADE_OFF || !(strength > 0) || !color.img) return;
     if (!g_grade_pipe) {
         VkDescriptorType t[2] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
@@ -4124,6 +4168,8 @@ static void scene_end(void)
         }
     }
     if (g_grade_on && g_scene_depth_draws > 0) { /* after the fog, before DLSS and the HUD */
+        int votes;
+        if (!g_rt_geo && !g_fog_on) rt_pick_sun(&votes); /* otherwise picked above: the grading follows the sun */
         ckpt(fcb, CK_GRADE, 0);
         fx_grade();
         ckpt(fcb, CK_GRADE_DONE, 0);
@@ -4621,7 +4667,7 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
         if (ffp_v == 2 && g_scene_depth_draws > 0) scene_end(); /* HUD/UI starts: the 3D scene is complete */
         else if (rs[7]) {
             g_scene_depth_draws++;
-            if ((g_rt_geo || g_fog_on) && !ffp_v) rt_observe_draw(); /* camera check, sun, game fog */
+            if ((g_rt_geo || g_fog_on || g_grade_on) && !ffp_v) rt_observe_draw(); /* camera check, sun, game fog */
         }
     }
     if (!vs->mod || !ps->mod || !decl) { frame_skipped_other++; return; }

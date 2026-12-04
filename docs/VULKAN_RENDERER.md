@@ -293,6 +293,17 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
   awarii Xid 69, patrz niżej).
 - `tools/load_save.sh <slot> <sekundy> [klatki]` wczytuje zapis bez udziału człowieka.
 
+### Zmierzch i noc („porblem ze swiatlem”, zapis r1m1)
+
+- O zmierzchu gra ustawia swoje słońce na horyzoncie (kierunek (-0,71, 0, -0,71)). Snopy z mgły rysowały
+  wtedy jasne kliny na budynkach, wyblakłe pojazdy i ciemne postrzępione plamy, narastające przez ok.
+  sekundę po wczytaniu lub obrocie kamery („wybuch światła”). Winna była tylko mgła ze snopami.
+- `rt_day_of()`: wysokość słońca 3°..17° → 0..1. Skaluje cienie RT od słońca, światło słońca w mgle,
+  poświatę i snopy; siłę stylów kolorów do 30 % (w krokach 0,05), bo krzywa kontrastu przyciemniała
+  zmierzch o 8,6 %. AO i sama mgła zostają.
+- Zmiana kierunku słońca musi utrzymać się 8 klatek; potem efekty wygasają ze starym kierunkiem i
+  pojawiają się z nowym (po 60 klatek). Snopy po przerwie (wczytanie, menu) też narastają przez 60 klatek.
+
 ### Awaria Xid 69 na pierwszej klatce z RT (9c35d01, na żywo)
 
 - Jeden raz: `VK_ERROR_DEVICE_LOST` w klatce 1365, punkty kontrolne tylko „frame begin”, Class ce97,

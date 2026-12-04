@@ -256,3 +256,7 @@ Proxy (`proxy/`), format strumienia, mysz/wejście, wektory ruchu i DLSS poza in
 - **Testy**: regresja PASS; DLSS bez RT wobec `out/dt5/perf_new` 300/300; bez RT i mgły bajt w bajt
   jak w 85c2a8b; 0 błędów walidacji (lavapipe i RTX); migotanie z DLSS bez zmian (0,374 → 0,371);
   brak nowych Xid; ustawienia i profile gry przywrócone.
+- **Zmierzch** (zapis 00000004): `out/swiatlo/przed_po.png`, nagranie `out/save_swiatlo_stream/`.
+  Jasność wobec obrazu gry na całym nagraniu 0,93–0,96 (przed poprawką 0,74–0,98), największy skok
+  między klatkami 0,7 % (2,9 %). Dzień bez mgły bajt w bajt jak wcześniej; z mgłą różnica ≤ 0,02 / 255.
+
