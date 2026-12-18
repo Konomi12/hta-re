@@ -24,6 +24,7 @@
 #include "stream.h"
 #include "ring.h"
 #include "hdtex.h"
+#include "look_params.h"
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <time.h>
@@ -51,12 +52,15 @@ typedef struct {
     int grade;      /* colour grading style: GRADE_*, 0 the original colours */
     int grade_str;  /* its strength 0..10 */
     int hdtex;      /* HD textures (read at startup) */
+    int nrm;        /* L1: relief from normal maps 0..10 (0 off, 5 = the maps as made); the maps are read at startup */
 } hta_settings;
-static hta_settings g_set = {1, 0, 2, 0, 0, 0, 5, 0, 5, 6, 0, 0, 5, 0}; /* fog, grading and HD textures off until the settings are loaded: replays stay as before */
+static hta_settings g_set = {1, 0, 2, 0, 0, 0, 5, 0, 5, 6, 0, 0, 5, 0, 0}; /* fog, grading and HD textures off until the settings are loaded: replays stay as before */
 #define FOG_DEFAULT 4
 enum { GRADE_OFF, GRADE_NATURAL, GRADE_WARM, GRADE_COOL, GRADE_FILE, GRADE_COUNT };
 #define GRADE_DEFAULT GRADE_NATURAL
 #define HDTEX_DEFAULT 1
+#define NRM_DEFAULT 5
+static int look_nrm_level(void);
 #define RT_MODES 3
 static const char *k_rt[RT_MODES] = {"wyl.", "cienie", "cienie + AO"};
 static const float k_scale[5] = {1.0f, 0.667f, 0.58f, 0.5f, 0.333f};
@@ -637,7 +641,11 @@ typedef struct {
     int tex_solid; /* texture: level 0 has (practically) no texel the game's alpha test would remove */
     image_t rep;      /* HD replacement (RGBA8), sampled instead of img when present */
     uint32_t rep_gen; /* the level 0 upload a pending replacement has to answer (0 none) */
-    size_t rep_bytes;
+    size_t rep_bytes; /* rep and nrm together */
+    image_t nrm;      /* L1: normal map of the replacement (tangent space, RGBA8), 0 = none */
+    VkShaderModule mod_n[8]; /* PS: variants with relief, by texcoord set (VK_NULL_HANDLE: not made, mod_n_fail: cannot) */
+    uint8_t mod_n_fail[8];
+    char sbase[48];   /* shader cache base name */
     /* surface (kind 7) */
     uint32_t sf_tex, sf_face, sf_level, sf_w, sf_h, sf_fmt, sf_usage;
     image_t own;          /* standalone render target / depth surface */
@@ -932,7 +940,7 @@ static image_t solid_image(uint32_t rgba, int cube)
    hdtex.c reads the replacement on its own thread; here, on the Vulkan thread, the image is made and
    filled in the frame's command buffer before the first draw (a descriptor never changes under a draw),
    a few per frame. Until then, and for textures without a replacement, the original is used. */
-#define HD_FRAME_BYTES (24u << 20) /* uploaded per frame (one 2048^2 chain is 22.4 MB) */
+#define HD_FRAME_BYTES (26u << 20) /* uploaded per frame (one 2048^2 chain is 22.4 MB) */
 static int g_hd_on, g_hd_sync;
 static uint32_t g_hd_gen;
 static size_t g_hd_limit, g_hd_used;
@@ -947,6 +955,7 @@ static void hd_drop(obj_t *o)
     g_hd_used -= o->rep_bytes;
     g_hd_live--;
     image_retire(&o->rep);
+    if (o->nrm.img) image_retire(&o->nrm);
 }
 
 static void hd_init(void)
@@ -960,6 +969,7 @@ static void hd_init(void)
     g_hd_limit = (size_t)(getenv("HTA_VK_HDTEX_MB") ? atoi(getenv("HTA_VK_HDTEX_MB")) : 3072) << 20;
     if (e && !atoi(e)) g_hd_limit = 0; /* dump only */
     else if (!e && !g_set.hdtex) g_hd_limit = 0;
+    hd_normals(look_nrm_level() > 0);
     hd_start(g_root, dump);
 }
 
@@ -996,6 +1006,23 @@ static void hd_apply(VkCommandBuffer cb, const hd_result *r, VkDeviceSize off)
     }
     vkCmdCopyBufferToImage(cb, g_hd_stage.buf, o->rep.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, r->levels, c);
     to_layout(cb, &o->rep, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (o->nrm.img) image_retire(&o->nrm);
+    if (r->nlevels && look_nrm_level() > 0) {
+        o->nrm = make_image(VK_FORMAT_R8G8B8A8_UNORM, r->nw, r->nh, r->nlevels, 0, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                            VK_IMAGE_ASPECT_COLOR_BIT, id);
+        to_layout(cb, &o->nrm, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        at = off + r->noff;
+        w = r->nw;
+        h = r->nh;
+        for (uint32_t l = 0; l < r->nlevels && l < 16; l++) {
+            c[l] = (VkBufferImageCopy){.bufferOffset = at, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, 1}, .imageExtent = {w, h, 1}};
+            at += (VkDeviceSize)w * h * 4;
+            w = w > 1 ? w / 2 : 1;
+            h = h > 1 ? h / 2 : 1;
+        }
+        vkCmdCopyBufferToImage(cb, g_hd_stage.buf, o->nrm.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, r->nlevels, c);
+        to_layout(cb, &o->nrm, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
     g_hd_used += r->bytes;
     g_hd_live++;
     g_hd_applied++;
@@ -1218,6 +1245,7 @@ static void def_shader(uint32_t id, int ps, const void *code, uint32_t n)
     mkdir(dir, 0755);
     snprintf(base, sizeof base, "%s_%08x_r2", ps ? "ps" : "vs", fnv(code, n)); /* _r2: generator with motion vectors, RT capture (positions, UV), atex/atc/tout */
     snprintf(path, sizeof path, "%s/%s.spv", dir, base);
+    snprintf(o->sbase, sizeof o->sbase, "%s", base);
     if (access(path, R_OK) != 0) {
         double t0 = now_s();
         g_n_shader++;
@@ -1303,6 +1331,7 @@ typedef struct {
     uint8_t src, dst, op, srca, dsta, opa, wmask;
     uint32_t cfmt, has_depth;
     uint8_t mv, mvw; /* motion-vector attachment present / written */
+    uint8_t nv;      /* relief variant of the pixel shader: texcoord set + 1, 0 = the original */
 } pkey;
 typedef struct {
     pkey k;
@@ -1360,7 +1389,7 @@ static int topo_class(uint32_t pt) { return pt == 1 ? 0 : (pt <= 3 ? 1 : 2); }
 static VkFormat g_pass_cfmt;
 static int g_pass_depth;
 
-static VkPipeline get_pipeline(obj_t *vs, obj_t *ps, obj_t *decl, uint32_t primtype)
+static VkPipeline get_pipeline(obj_t *vs, obj_t *ps, obj_t *decl, uint32_t primtype, int nv)
 {
     pkey k;
     memset(&k, 0, sizeof k);
@@ -1382,6 +1411,7 @@ static VkPipeline get_pipeline(obj_t *vs, obj_t *ps, obj_t *decl, uint32_t primt
     k.has_depth = g_pass_depth;
     k.mv = g_pass_mv;
     k.mvw = g_pass_mv && (rs[14] || !rs[27]); /* translucent draws without depth writes keep the motion behind them */
+    k.nv = (uint8_t)nv;
     for (int i = 0; i < npipes; i++)
         if (!memcmp(&pipes[i].k, &k, sizeof k)) return pipes[i].p;
 
@@ -1434,7 +1464,7 @@ static VkPipeline get_pipeline(obj_t *vs, obj_t *ps, obj_t *decl, uint32_t primt
     VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = sizeof dyn / sizeof *dyn, .pDynamicStates = dyn};
     VkPipelineShaderStageCreateInfo st[2] = {
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs->mod, .pName = "main"},
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = g_flat ? g_flat : ps->mod, .pName = "main"}};
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT,   .module = g_flat ? g_flat : nv ? ps->mod_n[nv - 1] : ps->mod, .pName = "main"}};
     VkFormat cfmt[2] = {g_pass_cfmt, VK_FORMAT_R16G16_SFLOAT};
     VkPipelineRenderingCreateInfo pr = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = k.mv ? 2 : 1,
                                         .pColorAttachmentFormats = cfmt,
@@ -1500,7 +1530,7 @@ static int frame_draws, frame_skipped_ffp, frame_skipped_rt, frame_skipped_other
 
 static void init_pipeline_layout(void)
 {
-    VkDescriptorSetLayoutBinding b[14];
+    VkDescriptorSetLayoutBinding b[16];
     b[0] = (VkDescriptorSetLayoutBinding){0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT};
     b[1] = (VkDescriptorSetLayoutBinding){1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT};
     for (int i = 0; i < 8; i++)
@@ -1509,13 +1539,15 @@ static void init_pipeline_layout(void)
     b[11] = (VkDescriptorSetLayoutBinding){11, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT}; /* previous frame's VS constants */
     b[12] = (VkDescriptorSetLayoutBinding){12, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT}; /* RT positions */
     b[13] = (VkDescriptorSetLayoutBinding){13, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT}; /* RT cut-out UVs */
-    VkDescriptorSetLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 14, .pBindings = b};
+    b[14] = (VkDescriptorSetLayoutBinding){14, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT}; /* L1: normal map */
+    b[15] = (VkDescriptorSetLayoutBinding){15, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT};         /* look_params */
+    VkDescriptorSetLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 16, .pBindings = b};
     CHECK(vkCreateDescriptorSetLayout(dev, &lci, NULL, &dsl));
     VkPushConstantRange pc[2] = {{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 80}, {VK_SHADER_STAGE_VERTEX_BIT, 80, 32}};
     VkPipelineLayoutCreateInfo pci = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &dsl,
                                       .pushConstantRangeCount = 2, .pPushConstantRanges = pc};
     CHECK(vkCreatePipelineLayout(dev, &pci, NULL, &playout));
-    VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4 * 8192}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8 * 8192},
+    VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 5 * 8192}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 9 * 8192},
                                   {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * 8192}};
     VkDescriptorPoolCreateInfo dci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 8192, .poolSizeCount = 3, .pPoolSizes = ps};
     CHECK(vkCreateDescriptorPool(dev, &dci, NULL, &dpool));
@@ -1696,6 +1728,40 @@ static void ensure_color(void)
                        VK_IMAGE_ASPECT_COLOR_BIT, id);
 }
 
+/* HTA_VK_LOOKTIME=1: GPU time from the start of the frame to the end of the scene (every scene draw), averaged over the replay */
+static VkQueryPool g_lt_q;
+static int g_lt_armed, g_lt_on = -1;
+static double g_lt_sum, g_lt_period;
+static unsigned g_lt_n;
+static void look_time_begin(void)
+{
+    if (g_lt_on < 0) g_lt_on = getenv("HTA_VK_LOOKTIME") != NULL;
+    if (!g_lt_on) return;
+    if (!g_lt_q) {
+        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2};
+        CHECK(vkCreateQueryPool(dev, &qi, NULL, &g_lt_q));
+        VkPhysicalDeviceProperties pp;
+        vkGetPhysicalDeviceProperties(phys, &pp);
+        g_lt_period = pp.limits.timestampPeriod;
+    }
+    if (g_lt_armed) { /* the previous frame has completed */
+        uint64_t t[2];
+        if (vkGetQueryPoolResults(dev, g_lt_q, 0, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && g_last_frame > 3) {
+            g_lt_sum += (t[1] - t[0]) * g_lt_period * 1e-6;
+            g_lt_n++;
+        }
+    }
+    g_lt_armed = 0;
+    vkCmdResetQueryPool(fcb, g_lt_q, 0, 2);
+    vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_lt_q, 0);
+}
+static void look_time_end(void)
+{
+    if (!g_lt_on || !g_lt_q) return;
+    vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_lt_q, 1);
+    g_lt_armed = 1;
+}
+
 static void begin_frame(void)
 {
     VkCommandBufferAllocateInfo ai = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
@@ -1713,6 +1779,7 @@ static void begin_frame(void)
     rt_begin_frame();
     hd_frame();
     ckpt(fcb, CK_HD, g_hd_applied);
+    look_time_begin();
     CHECK(vkResetDescriptorPool(dev, dpool, 0));
     frame_draws = frame_skipped_ffp = frame_skipped_rt = frame_skipped_other = 0;
 }
@@ -1863,6 +1930,7 @@ static void settings_load(void)
     g_set.fog = FOG_DEFAULT; /* unless the file says otherwise */
     g_set.grade = GRADE_DEFAULT;
     g_set.hdtex = HDTEX_DEFAULT;
+    g_set.nrm = NRM_DEFAULT;
     char path[1024];
     settings_path(path, sizeof path);
     FILE *f = fopen(path, "r");
@@ -1884,6 +1952,7 @@ static void settings_load(void)
         else if (sscanf(line, "fog=%d", &v) == 1) g_set.fog = v < 0 ? 0 : v > 10 ? 10 : v;
         else if (sscanf(line, "grade=%d", &v) == 1) g_set.grade = v < 0 || v >= GRADE_COUNT ? GRADE_OFF : v;
         else if (sscanf(line, "hdtex=%d", &v) == 1) g_set.hdtex = v != 0;
+        else if (sscanf(line, "nrm=%d", &v) == 1) g_set.nrm = v < 0 ? 0 : v > 10 ? 10 : v;
         else if (sscanf(line, "grade_str=%d", &v) == 1) g_set.grade_str = v < 0 ? 0 : v > 10 ? 10 : v;
     }
     fclose(f);
@@ -1904,7 +1973,7 @@ static void settings_save(void)
     fprintf(f, "upscaler=%d\nquality=%d\nsharpness=%d\nvsync=%d\nfullscreen=%d\nfps_limit=%d\npad_sens=%d\n", g_set.upscaler, g_set.quality,
             g_set.sharpness, g_set.vsync, g_set.fullscreen, g_set.fps_limit, g_set.pad_sens);
     fprintf(f, "rt=%d\nrt_shadow=%d\nrt_ao=%d\nfog=%d\n", g_set.rt, g_set.rt_shadow, g_set.rt_ao, g_set.fog);
-    fprintf(f, "grade=%d\ngrade_str=%d\nhdtex=%d\n", g_set.grade, g_set.grade_str, g_set.hdtex);
+    fprintf(f, "grade=%d\ngrade_str=%d\nhdtex=%d\nnrm=%d\n", g_set.grade, g_set.grade_str, g_set.hdtex, g_set.nrm);
     if (ow) fprintf(f, "output_w=%d\noutput_h=%d\nrender_w=%d\nrender_h=%d\n", ow, oh, (int)(ow * k_scale[g_set.quality]) & ~1,
                     (int)(oh * k_scale[g_set.quality]) & ~1);
     fclose(f);
@@ -4188,8 +4257,9 @@ static void fx_grade(void)
    buffer. RT first (render resolution), then DLSS. Also called at the end of a frame without either. */
 static void scene_end(void)
 {
-    if (g_scene_done || g_post || (!g_mv_on && !g_rt_geo && !g_fog_on && !g_grade_on)) return;
+    if (g_scene_done || g_post || (!g_mv_on && !g_rt_geo && !g_fog_on && !g_grade_on && !look_nrm_level())) return;
     g_scene_done = 1;
+    look_time_end();
     g_ck_post = 0;
     ckpt(fcb, CK_SCENE_END, (uint32_t)frame_draws);
     if (g_rt_on >= 2 || g_fog_on) mv_finish(); /* AO and fog need the motion vectors before DLSS */
@@ -4223,6 +4293,7 @@ static void scene_end(void)
             }
         }
     }
+    if (look_nrm_level() && !g_rt_geo && !g_fog_on && !g_grade_on && g_scene_depth_draws > 0) { int votes; rt_pick_sun(&votes); } /* the look effects follow the sun too */
     if (g_grade_on && g_scene_depth_draws > 0) { /* after the fog, before DLSS and the HUD */
         int votes;
         if (!g_rt_geo && !g_fog_on) rt_pick_sun(&votes); /* otherwise picked above: the grading follows the sun */
@@ -4245,9 +4316,9 @@ static SDL_Renderer *g_menu_ren;
 static image_t g_menu_img;
 static buffer_t g_menu_stage;
 #define MENU_W 560
-#define MENU_H 469
-#define MENU_ITEMS 15
-enum { MI_UPSCALER, MI_QUALITY, MI_SHARPNESS, MI_VSYNC, MI_FULLSCREEN, MI_FPS, MI_PAD, MI_RT, MI_RT_SHADOW, MI_RT_AO, MI_FOG, MI_GRADE, MI_GRADE_STR, MI_HDTEX, MI_CLOSE };
+#define MENU_H 482
+#define MENU_ITEMS 16
+enum { MI_UPSCALER, MI_QUALITY, MI_SHARPNESS, MI_VSYNC, MI_FULLSCREEN, MI_FPS, MI_PAD, MI_RT, MI_RT_SHADOW, MI_RT_AO, MI_FOG, MI_GRADE, MI_GRADE_STR, MI_HDTEX, MI_NRM, MI_CLOSE };
 static char g_menu_line[MENU_ITEMS][96];
 
 static void menu_render(void)
@@ -4281,6 +4352,8 @@ static void menu_render(void)
     snprintf(line[MI_GRADE], 96, "Kolory:      %s", k_grade[g_set.grade]);
     snprintf(line[MI_GRADE_STR], 96, "Sila kolorow: %d / 10", g_set.grade_str);
     snprintf(line[MI_HDTEX], 96, "Tekstury HD: %s *", g_set.hdtex ? "wl." : "wyl.");
+    if (g_set.nrm) snprintf(line[MI_NRM], 96, "Relief (normalne): %d / 10 *", g_set.nrm);
+    else snprintf(line[MI_NRM], 96, "Relief (normalne): wyl. *");
     snprintf(line[MI_CLOSE], 96, "Zamknij menu");
     for (int i = 0; i < MENU_ITEMS; i++) {
         if (i == g_menu_sel) SDL_SetRenderDrawColor(g_menu_ren, 255, 255, 255, 255);
@@ -4347,6 +4420,7 @@ static void menu_change(int dir) /* dir -1/+1 changes the selected value */
     case MI_GRADE: { int n = grade_file_available() ? GRADE_COUNT : GRADE_FILE; g_set.grade = (g_set.grade % n + n + dir) % n; } break;
     case MI_GRADE_STR: g_set.grade_str += dir; if (g_set.grade_str < 0) g_set.grade_str = 0; if (g_set.grade_str > 10) g_set.grade_str = 10; break;
     case MI_HDTEX: g_set.hdtex = !g_set.hdtex; break; /* from the next start */
+    case MI_NRM: g_set.nrm += dir; if (g_set.nrm < 0) g_set.nrm = 0; if (g_set.nrm > 10) g_set.nrm = 10; break; /* 0 -> on needs the maps: next start */
     case MI_CLOSE: g_menu_open = 0; break;
     }
     g_menu_dirty = 1;
@@ -4670,6 +4744,83 @@ static void end_frame(uint32_t frame)
             frame_skipped_ffp, frame_skipped_rt, frame_skipped_other, path);
 }
 
+/* ---------- look effects (docs/LOOK_PLAN.md): L1 relief from normal maps ---------- */
+/* relief 0..10: the setting, overridden by HTA_VK_NRM (tests); 0 = off (the original shaders and pipelines are used) */
+static int look_nrm_level(void)
+{
+    static int env = -2;
+    if (env == -2) env = getenv("HTA_VK_NRM") ? atoi(getenv("HTA_VK_NRM")) : -1;
+    int v = env >= 0 ? env : g_set.nrm;
+    return v < 0 ? 0 : v > 10 ? 10 : v;
+}
+
+static buffer_t g_look_ubo;
+static look_params g_look;
+static uint32_t g_look_seq;
+static unsigned g_look_draws, g_look_variants;
+
+/* the pixel shader with relief for texcoord set tc: patched translated GLSL, compiled once and kept next to the others */
+static VkShaderModule ps_relief_variant(obj_t *ps, int tc)
+{
+    if (ps->mod_n[tc]) return ps->mod_n[tc];
+    if (ps->mod_n_fail[tc] || !ps->sbase[0]) return VK_NULL_HANDLE;
+    char dir[1024], spv[1300], frag[1300], cmd[4096], dep[1100];
+    snprintf(dir, sizeof dir, "%s/out/shadercache", g_root);
+    snprintf(spv, sizeof spv, "%s/%s_n%d.spv", dir, ps->sbase, tc);
+    snprintf(frag, sizeof frag, "%s/%s_n%d.frag", dir, ps->sbase, tc);
+    struct stat a, b;
+    int fresh = stat(spv, &a) == 0;
+    const char *deps[2] = {"vk/host/look_relief.glsl", "tools/look_variant.py"};
+    for (int i = 0; i < 2 && fresh; i++) {
+        snprintf(dep, sizeof dep, "%s/%s", g_root, deps[i]);
+        if (stat(dep, &b) == 0 && b.st_mtime > a.st_mtime) fresh = 0;
+    }
+    if (!fresh) {
+        double t0 = now_s();
+        snprintf(cmd, sizeof cmd, "python3 %s/tools/look_variant.py %s/%s.frag %d %s && glslc --target-env=vulkan1.3 -O -I %s/vk/host -o %s %s",
+                 g_root, dir, ps->sbase, tc, frag, g_root, spv, frag);
+        if (system(cmd) != 0) { fprintf(stderr, "relief variant %s/%d failed\n", ps->sbase, tc); ps->mod_n_fail[tc] = 1; return VK_NULL_HANDLE; }
+        g_t_shader += now_s() - t0;
+    }
+    size_t sn;
+    uint32_t *code = read_file(spv, &sn);
+    if (!code) { ps->mod_n_fail[tc] = 1; return VK_NULL_HANDLE; }
+    VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = sn, .pCode = code};
+    CHECK(vkCreateShaderModule(dev, &ci, NULL, &ps->mod_n[tc]));
+    free(code);
+    g_look_variants++;
+    return ps->mod_n[tc];
+}
+
+/* fill the parameter block for this frame, once; the camera is the game's own */
+static int look_update(void)
+{
+    if (g_look_seq == g_frame_seq + 1) return 1;
+    if (g_cam_proj[0] == 0 || g_cam_proj[5] == 0 || !pass_w || !pass_h) return 0;
+    if (!g_look_ubo.buf) g_look_ubo = make_buffer(sizeof(look_params), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, 1);
+    look_params *p = &g_look;
+    memset(p, 0, sizeof *p);
+    p->proj0[0] = g_cam_proj[0]; p->proj0[1] = g_cam_proj[5]; p->proj0[2] = g_cam_proj[8]; p->proj0[3] = g_cam_proj[9];
+    p->proj1[0] = g_cam_proj[10]; p->proj1[1] = g_cam_proj[14]; p->proj1[2] = (float)pass_w; p->proj1[3] = (float)pass_h;
+    float to_sun[3] = {0, 1, 0}, v[3];
+    if (g_rt_sun_valid) { for (int i = 0; i < 3; i++) to_sun[i] = -g_rt_sun[i]; }
+    rt_dir_view(to_sun, v);
+    memcpy(p->sun, v, sizeof v);
+    p->sun[3] = rt_day();
+    float up[3] = {0, 1, 0};
+    rt_dir_view(up, v);
+    memcpy(p->up, v, sizeof v);
+    p->up[3] = LOOK_FADE_RANGE;
+    static float hand = 2;
+    if (hand == 2) hand = getenv("HTA_VK_NRM_FLIP") ? -1.0f : 1.0f;
+    p->nrm[0] = look_nrm_level() / 5.0f * LOOK_NRM_GAIN;
+    p->nrm[1] = LOOK_NRM_AMBIENT; p->nrm[2] = LOOK_NRM_SUN; p->nrm[3] = LOOK_NRM_SKY;
+    p->nrm2[0] = LOOK_NRM_MIN; p->nrm2[1] = LOOK_NRM_MAX; p->nrm2[2] = hand;
+    memcpy(g_look_ubo.map, p, sizeof *p);
+    g_look_seq = g_frame_seq + 1;
+    return 1;
+}
+
 static VkDeviceSize push_ubo(const void *data, VkDeviceSize n)
 {
     VkDeviceSize off = (ubo_off + ubo_align - 1) & ~(ubo_align - 1);
@@ -4719,11 +4870,11 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     }
     if (!cur_ps) ps = &ffp_ps;
     if (!vs || !ps) { frame_skipped_ffp++; return; }
-    if ((g_mv_on || g_rt_geo || g_fog_on || g_grade_on) && !g_scene_done && !g_post && cur_rt == backbuffer_id) {
+    if ((g_mv_on || g_rt_geo || g_fog_on || g_grade_on || look_nrm_level()) && !g_scene_done && !g_post && cur_rt == backbuffer_id) {
         if (ffp_v == 2 && g_scene_depth_draws > 0) scene_end(); /* HUD/UI starts: the 3D scene is complete */
         else if (rs[7]) {
             g_scene_depth_draws++;
-            if ((g_rt_geo || g_fog_on || g_grade_on) && !ffp_v) rt_observe_draw(); /* camera check, sun, game fog */
+            if ((g_rt_geo || g_fog_on || g_grade_on || look_nrm_level()) && !ffp_v) rt_observe_draw(); /* camera check, sun, game fog */
         }
     }
     if (!vs->mod || !ps->mod || !decl) { frame_skipped_other++; return; }
@@ -4736,7 +4887,21 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
         }
     }
     if (!ensure_pass()) { frame_skipped_rt++; return; }
-    VkPipeline p = get_pipeline(vs, ps, decl, pt);
+    /* L1: opaque and cut-out scene draws whose texture has a normal map get the relief variant of their pixel shader */
+    int nv = 0;
+    obj_t *nrm_t = NULL;
+    int nrm_stage = 0;
+    if (look_nrm_level() && !ffp_v && cur_ps && !g_post && !g_scene_done && cur_rt == backbuffer_id && g_pass_depth && rs[7] && !rs[27] &&
+        !g_flat && look_update()) {
+        for (int s = 0; s < 8 && !nrm_t; s++) {
+            if (ps->atc[s] < 0 || ps->atc[s] > 7) continue;
+            obj_t *t = get_obj(cur_tex[s], 3, 0);
+            if (t && t->has_img && t->nrm.img && t->rep.img) { nrm_t = t; nrm_stage = s; }
+        }
+        if (nrm_t && ps_relief_variant(ps, ps->atc[nrm_stage])) nv = ps->atc[nrm_stage] + 1;
+        else nrm_t = NULL;
+    }
+    VkPipeline p = get_pipeline(vs, ps, decl, pt, nv);
     vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
 
     /* descriptors */
@@ -4840,6 +5005,17 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     w13.dstBinding = 13;
     w13.pBufferInfo = &uvbi;
     vkUpdateDescriptorSets(dev, 1, &w13, 0, NULL);
+    if (nv) {
+        VkDescriptorImageInfo nii = {get_sampler(nrm_stage), nrm_t->nrm.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorBufferInfo lbi = {g_look_ubo.buf, 0, sizeof(look_params)};
+        VkWriteDescriptorSet wl[2] = {
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 14, .descriptorCount = 1,
+             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &nii},
+            {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 15, .descriptorCount = 1,
+             .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &lbi}};
+        vkUpdateDescriptorSets(dev, 2, wl, 0, NULL);
+        g_look_draws++;
+    }
     vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_GRAPHICS, playout, 0, 1, &set, 0, NULL);
 
     /* push constants: alpha test + fog */
@@ -5635,6 +5811,8 @@ int main(int argc, char **argv)
         while (hd_poll(&r, (size_t)-1, 1)) free(r.px);
     }
     hd_report("end");
+    if (g_lt_n) fprintf(stderr, "looktime: scene GPU %.3f ms/frame over %u frames\n", g_lt_sum / g_lt_n, g_lt_n);
+    if (look_nrm_level()) fprintf(stderr, "look: relief %d/10: %u draws, %u shader variants, last sun day %.2f\n", look_nrm_level(), g_look_draws, g_look_variants, rt_day());
     vkDeviceWaitIdle(dev);
     return 0;
 }

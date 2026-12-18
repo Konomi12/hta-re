@@ -121,4 +121,52 @@ krokiem w L1.
 
 ## Ustalenia
 
-(uzupełniać w trakcie)
+(uzupełniane w trakcie; najnowsze etapy na dole)
+
+### L1 — mapy normalnych i oświetlenie per piksel (zrobione)
+
+**Podejście (odstępstwa od planu w nawiasach).**
+- Wariant A': dla każdego shadera pikseli, którego tekstura ma mapę normalnych, host kompiluje *osobny wariant*
+  (`tools/look_variant.py` wstawia po linii `vec4 col = …;` mnożnik `look_relief(in_tN.xy)` z `vk/host/look_relief.glsl`;
+  cache `out/shadercache/<ps>_n<tc>.spv`, odświeżany gdy zmieni się `look_relief.glsl`/`look_variant.py`). Przy wyłączonym efekcie
+  używane są ORYGINALNE moduły i pipeline'y (klucz pipeline'u ma pole `nv`), więc obraz jest bajt w bajt taki sam.
+- Powierzchnia: bez zmian w VS. Pozycja w przestrzeni widoku jest odtwarzana w PS z `gl_FragCoord` + głębi i projekcji
+  kamery (`g_cam_proj`); normalna geometryczna z `cross(dFdx(P), dFdy(P))`; ramka stycznych z pochodnych P i UV
+  (cotangent frame). Krawędzie głębi (skok `dFdx(P)`) są pomijane.
+- Światło: wynik to **stosunek** `(a + k·max(N_detal·L,0)) / (a + k·max(N_geom·L,0))` dla słońca (z `rt_day()`,
+  słońce z poprzedniej klatki), razy stosunek światła nieba `(1 + w·N·up)` – ten drugi człon zostaje po zmierzchu i w
+  cieniu, więc relief nie znika przy `day → 0`, tylko słabnie. Wynik obcięty do [0.60, 1.45], zanika z dystansem
+  (pełny do 0.55·140, zero od 140) i mnoży kolor, który policzyła gra (kolory wierzchołków zostają bazą).
+- (Cień RT: relief jest nakładany w PS przed cieniami RT, więc w cieniu RT zostaje relief słońca – przybliżenie.)
+- Które rysowania: shader PS (nie ffp), scena na back bufferze (przed `scene_end`), z głębią i testem głębi, bez blendingu,
+  lowest sampler z mapą normalnych i znanym zestawem UV (`atc`). Nieba, HUD, dekale, przezroczyste – nie.
+- Mapy: `tools/texnormal.py` (numpy+PIL, bez scipy): wysokość = luminancja minus rozmycie gaussowskie (FFT, zawijane),
+  Sobel, siła wg klasy (kafle terenu / tekstury modeli 1.0, obiekty 0.9, pojazdy 0.8, broń 0.6), max 512 px. Pominięte:
+  `exclude.txt`, interfejs/efekty/maski/logo (po nazwach z manifestu), wycinanki (atest), blendowane, płaskie, gotowe mapy
+  normalnych. Z 1233 tekstur HD: 890 map, 343 pominięte (100 wycinanek, 203 interfejs/efekty, 21 blend, 19 płaskich).
+  (`out/texrep/hd/<hash>_n.png`, ~+0.36 GB na dysku.)
+- `hdtex.c` czyta `<hash>_n.png` na swoim wątku i dokleja mipy mapy za łańcuchem koloru w tym samym buforze; `hd_apply`
+  tworzy drugi obraz (`obj_t.nrm`). Pamięć liczona razem w limicie; `HD_FRAME_BYTES` 26 MB. Mapy są czytane tylko gdy przy
+  starcie `nrm > 0` (zmiana z 0 na wł. w F1 – po restarcie; zmiana siły i wył. – od razu).
+- `vk/host/look_params.h`: struktura `look_params` (kamera, słońce, siła i stałe L1; miejsce na L2–L4), kopiowana raz na
+  klatkę do jednego UBO std140 (binding 15 zestawu; 14 = mapa normalnych). Stałe fog/shaft/rt/grade NIE zostały tu
+  przeniesione (ryzyko dla identyczności bajtów) – zostają do osobnej, mechanicznej zmiany.
+- Konfiguracja: `nrm=0..10` w `hta_vk.cfg` (domyślnie 5 na żywo, 0 w replayach), `HTA_VK_NRM`, pozycja „Relief
+  (normalne)” w F1; 5 = mapy ×1.8 (`LOOK_NRM_GAIN`), 10 = ×3.6. `HTA_VK_NRM_FLIP=1` odwraca znak stycznych (test).
+- Zmiany w `scene_end`/`draw`: gdy relief jest włączony, scena jest obserwowana (kamera, słońce) tak jak przy RT/mgle.
+
+**Wyniki (RTX 5080, replaye; arkusz `out/look/l1/sheet_l1.png`, kadry `out/look/l1/crop_*.png`).**
+- Efekty wyłączone: DLSS `pan_stream` 150/150 klatek identycznych z `out/dt5/perf_new`; `tools/vk_regress.sh` PASS (0.89/0.86/0.89),
+  `tools/vk_rt_check.sh` PASS; lavapipe z walidacją na zapisie „porblem ze swiatlem” z reliefem: 0 błędów walidacji.
+- Jasność (średnia, DLSS pan_stream, HD włączone): relief 5 vs wył. 98.72 vs 98.72 (+0.002 %, limit ±5 %).
+- Migotanie (średnia |różnica| kolejnych klatek DLSS): 0.3523 vs 0.3527 – bez zmian.
+- Koszt GPU sceny (znaczniki czasu, DLSS 720p→1440p, HTA_VK_LOOKTIME=1): 4.659 → 4.802 ms (+0.14 ms; budżet 0.8).
+- Na żywo (2 przebiegi): 0 Xid, brak nowych `hitch:`; wczytanie map nie wydłuża ładowania poza oknem HD (wątek tła),
+  pamięć HD z mapami ~1.1 GB z 3 GB limitu w przebiegu 70 s.
+- Widać: grunt/droga dostają wyraźny relief (dzień), cegła i kamień na budynkach – subtelny; po zmierzchu relief jest
+  słabszy (tylko światło nieba) – zgodnie z planem. Klimat i paleta bez zmian.
+
+**Znane ograniczenia / do L2+.** Draw ffp nie dostaje reliefu. Teren w grze ma własną mapę dot3 (te tekstury pominięte).
+Liczba wariantów PS jest mała (3–8 na scenę). `rt_pick_sun` jest wołane z `scene_end` również przy samym reliefie.
+Dysk: do testów usunięto stare katalogi `out/dt3` (12 GB, wyniki starych przebiegów DLSS); `out/dt5` (wzorzec) zostaje.
+

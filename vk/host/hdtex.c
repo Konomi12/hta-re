@@ -37,6 +37,7 @@ static res_t *g_res, **g_res_end = &g_res;
 static size_t g_res_bytes;
 static int g_working, g_started, g_dump;
 static hd_counts g_c;
+static int g_normals = 1;
 static char g_root[1024];
 static char g_dirs[64][1400];
 static int g_ndirs;
@@ -376,6 +377,26 @@ static res_t *run_job(const job_t *j)
         px = NULL;
     }
     if (px) px = make_mips(px, w, h, &levels, &bytes);
+    uint32_t nw = 0, nh = 0, nlev = 0;
+    size_t noff = 0;
+    if (px && g_normals) { /* <hash>_n.png next to the colour image (tools/texnormal.py) */
+        char np[1500];
+        size_t pl = strlen(path);
+        snprintf(np, sizeof np, "%.*s_n.png", (int)(pl > 4 ? pl - 4 : pl), path);
+        struct stat st;
+        if (stat(np, &st) == 0) {
+            uint8_t *npx = read_png(np, &nw, &nh);
+            size_t nb = 0;
+            if (npx && nw <= 1024 && nh <= 1024) npx = make_mips(npx, nw, nh, &nlev, &nb);
+            else { free(npx); npx = NULL; }
+            if (npx) {
+                uint8_t *both = realloc(px, bytes + nb);
+                if (both) { px = both; memcpy(px + bytes, npx, nb); noff = bytes; bytes += nb; }
+                else { nw = nh = nlev = 0; }
+                free(npx);
+            } else nw = nh = nlev = 0;
+        }
+    }
     res_t *r = px ? calloc(1, sizeof *r) : NULL;
     pthread_mutex_lock(&g_mx);
     if (r) {
@@ -388,7 +409,7 @@ static res_t *run_job(const job_t *j)
         free(px);
         return NULL;
     }
-    r->r = (hd_result){j->id, j->gen, w, h, levels, hash, px, bytes};
+    r->r = (hd_result){j->id, j->gen, w, h, levels, hash, px, bytes, nw, nh, nlev, noff};
     return r;
 }
 
@@ -417,6 +438,8 @@ static void *worker(void *arg)
     }
     return NULL;
 }
+
+void hd_normals(int on) { g_normals = on; }
 
 void hd_start(const char *root, int dump)
 {

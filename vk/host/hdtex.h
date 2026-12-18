@@ -10,7 +10,9 @@ typedef struct {
     uint32_t w, h, levels; /* RGBA8, all mip levels, tightly packed one after another */
     uint64_t hash;
     uint8_t *px;           /* the caller frees it */
-    size_t bytes;
+    size_t bytes;          /* everything in px, normal map included */
+    uint32_t nw, nh, nlevels; /* normal map (<hash>_n.png, tangent space, RGBA8 with mips) stored in px after the colour chain; 0: none */
+    size_t noff;           /* its offset in px */
 } hd_result;
 
 typedef struct {
@@ -18,6 +20,7 @@ typedef struct {
     double decode_ms; /* background thread: PNG reading and mip levels */
 } hd_counts;
 
+void hd_normals(int on); /* read <hash>_n.png next to the replacements (default on); before hd_start */
 void hd_start(const char *root, int dump);
 /* level 0 of a 2D texture as the game uploaded it (copied) */
 void hd_submit(uint32_t id, uint32_t gen, uint32_t fmt, uint32_t w, uint32_t h, uint32_t pitch, const uint8_t *data, uint32_t n);
