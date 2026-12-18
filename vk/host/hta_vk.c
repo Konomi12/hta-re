@@ -55,6 +55,7 @@ typedef struct {
     int nrm;        /* L1: relief from normal maps 0..10 (0 off, 5 = the maps as made); the maps are read at startup */
     int head;       /* L2: headlights 0..10 (0 off); lit when the sun is low */
     int sky;        /* L3: better sky 0..10 (0 off) */
+    int grass;      /* L4: dense grass 0..10 (0 off) */
 } hta_settings;
 static hta_settings g_set = {1, 0, 2, 0, 0, 0, 5, 0, 5, 6, 0, 0, 5, 0, 0, 0}; /* fog, grading and HD textures off until the settings are loaded: replays stay as before */
 #define FOG_DEFAULT 4
@@ -64,6 +65,8 @@ enum { GRADE_OFF, GRADE_NATURAL, GRADE_WARM, GRADE_COOL, GRADE_FILE, GRADE_COUNT
 #define NRM_DEFAULT 5
 #define HEAD_DEFAULT 5
 #define SKY_DEFAULT 5
+#define GRASS_DEFAULT 5
+static int look_grass_level(void);
 static int look_sky_level(void);
 static int look_nrm_level(void);
 static void relief_prebuild(const char *sbase);
@@ -98,6 +101,7 @@ static uint32_t g_rt_max_geoms, g_rt_max_prims; /* device limits of one bottom-l
 #define RT_MAX_TEXTURES 1024 /* cut-out textures per frame; same value in the Makefile (shaders) */
 static int g_rt_on;             /* RT mode of this frame (0 off) */
 static int g_fog_on;            /* volumetric fog this frame */
+static int g_rt_build;          /* this frame builds the TLAS (ray tracing or fog; grass only captures) */
 static int g_rt_geo;            /* this frame captures the geometry and builds the TLAS (ray tracing or fog) */
 static float fog_strength(void);
 static int grade_style(void);
@@ -1951,6 +1955,7 @@ static void settings_load(void)
     g_set.nrm = NRM_DEFAULT;
     g_set.head = HEAD_DEFAULT;
     g_set.sky = SKY_DEFAULT;
+    g_set.grass = GRASS_DEFAULT;
     char path[1024];
     settings_path(path, sizeof path);
     FILE *f = fopen(path, "r");
@@ -1975,6 +1980,7 @@ static void settings_load(void)
         else if (sscanf(line, "nrm=%d", &v) == 1) g_set.nrm = v < 0 ? 0 : v > 10 ? 10 : v;
         else if (sscanf(line, "head=%d", &v) == 1) g_set.head = v < 0 ? 0 : v > 10 ? 10 : v;
         else if (sscanf(line, "sky=%d", &v) == 1) g_set.sky = v < 0 ? 0 : v > 10 ? 10 : v;
+        else if (sscanf(line, "grass=%d", &v) == 1) g_set.grass = v < 0 ? 0 : v > 10 ? 10 : v;
         else if (sscanf(line, "grade_str=%d", &v) == 1) g_set.grade_str = v < 0 ? 0 : v > 10 ? 10 : v;
     }
     fclose(f);
@@ -1995,7 +2001,7 @@ static void settings_save(void)
     fprintf(f, "upscaler=%d\nquality=%d\nsharpness=%d\nvsync=%d\nfullscreen=%d\nfps_limit=%d\npad_sens=%d\n", g_set.upscaler, g_set.quality,
             g_set.sharpness, g_set.vsync, g_set.fullscreen, g_set.fps_limit, g_set.pad_sens);
     fprintf(f, "rt=%d\nrt_shadow=%d\nrt_ao=%d\nfog=%d\n", g_set.rt, g_set.rt_shadow, g_set.rt_ao, g_set.fog);
-    fprintf(f, "grade=%d\ngrade_str=%d\nhdtex=%d\nnrm=%d\nhead=%d\nsky=%d\n", g_set.grade, g_set.grade_str, g_set.hdtex, g_set.nrm, g_set.head, g_set.sky);
+    fprintf(f, "grade=%d\ngrade_str=%d\nhdtex=%d\nnrm=%d\nhead=%d\nsky=%d\ngrass=%d\n", g_set.grade, g_set.grade_str, g_set.hdtex, g_set.nrm, g_set.head, g_set.sky, g_set.grass);
     if (ow) fprintf(f, "output_w=%d\noutput_h=%d\nrender_w=%d\nrender_h=%d\n", ow, oh, (int)(ow * k_scale[g_set.quality]) & ~1,
                     (int)(oh * k_scale[g_set.quality]) & ~1);
     fclose(f);
@@ -2459,9 +2465,10 @@ static int g_rtdbg_pending;
 #define RT_KIND_CUTOUT 2 /* alpha-tested: a second BLAS whose hits are confirmed by the shader */
 #define RT_KIND_RECV 3   /* alpha-blended with depth write (road strips, patches lying on the terrain): its own
                             BLAS, not an occluder - rays only use it to recognise the surface of a pixel */
+#define RT_KIND_GRASS 4  /* L4: terrain layers / roads without a depth write: captured for the grass only, never in a BLAS */
 #define RT_BLAS 3        /* scene, cut-outs, receivers */
 #define RT_MAX_WALL 64u  /* wall triangles kept for the shaders */
-typedef struct { uint32_t first_slot, nverts, first_index, nindices, kind, tex, alpha; } rt_geom; /* tex/alpha: cut-outs */
+typedef struct { uint32_t first_slot, nverts, first_index, nindices, kind, tex, alpha, gcls; } rt_geom; /* gcls: 1 grass terrain tile, 2 road strip (L4) */ /* tex/alpha: cut-outs */
 /* textures of this frame's cut-outs (index = rt_geom.tex); the views stay alive until the frame is done */
 static VkImageView g_cut_view[RT_MAX_TEXTURES];
 static VkSampler g_cut_samp[RT_MAX_TEXTURES];
@@ -2546,15 +2553,29 @@ static void rt_capture_draw(int32_t rt[4], uint32_t pt, int indexed, int32_t bas
 {
     rt[0] = rt[3] = -1;
     rt[1] = rt[2] = 0;
+    /* L4: which terrain layer / road strip this is (texture classes from hdtex.c) */
+    uint32_t gcls = 0;
+    if (look_grass_level() && !ffp_v)
+        for (int sg = 0; sg < 4; sg++) {
+            int cl = cur_tex[sg] ? hd_tex_class(cur_tex[sg]) : 0;
+            if (cl == 2) gcls |= 1;
+            else if (cl == 5) gcls |= 2;
+        }
     /* opaque scene geometry: back buffer before the end of the scene, depth tested and written, triangles */
-    if (!g_rt_geo || g_scene_done || g_post || cur_rt != backbuffer_id || !g_pass_depth || ffp_v == 2 || !rs[7] || !rs[14] || pt < 4 || pt > 6)
+    if (!g_rt_geo || g_scene_done || g_post || cur_rt != backbuffer_id || !g_pass_depth || ffp_v == 2 || !rs[7] || pt < 4 || pt > 6)
         return;
+    int grass_only = 0;
+    if (!rs[14]) { /* a layer drawn without a depth write: only the grass wants it */
+        if (!gcls) return;
+        grass_only = 1;
+    }
     /* Depth only (colour mask 0): not visible geometry. The game draws six such quads per frame as a wall
        ~1100-1500 units ahead (the "sky depth"); in the TLAS they would block every ray to the sun. Their
        vertices are still captured so that the wall's pixels can be recognised. */
     uint32_t kind = RT_KIND_SCENE, alpha = 0;
     int texcoord = -1, stage = 0;
-    if (!(rs[168] & 0xF)) { g_rt_skip.depth_only++; kind = RT_KIND_WALL; }
+    if (grass_only) kind = RT_KIND_GRASS;
+    else if (!(rs[168] & 0xF)) { g_rt_skip.depth_only++; kind = RT_KIND_WALL; }
     else if (rt_cutout(ps)) { /* leaves, fences: alpha tested by the rays */
         texcoord = rt_cutout_source(vs, ps, ffp_v, &stage);
         if (texcoord < 0) { g_rt_skip.alpha++; return; }
@@ -2607,7 +2628,8 @@ static void rt_capture_draw(int32_t rt[4], uint32_t pt, int indexed, int32_t bas
         g_rt_skip.cut++;
         rt[3] = texcoord;
     }
-    g_rt_geoms[g_rt_ngeom++] = (rt_geom){g_rt_nverts, nv, g_rt_nidx, n, kind, (uint32_t)tex, alpha};
+    if (kind == RT_KIND_WALL) gcls = 0;
+    g_rt_geoms[g_rt_ngeom++] = (rt_geom){g_rt_nverts, nv, g_rt_nidx, n, kind, (uint32_t)tex, alpha, gcls};
     rt[0] = (int32_t)g_rt_nverts;
     rt[1] = indexed ? (int32_t)((uint32_t)base + min_index) : (int32_t)start;
     rt[2] = (int32_t)nv;
@@ -2814,7 +2836,8 @@ static void rt_begin_frame(void)
     if (mode && !g_rt_supported && !warned) { fprintf(stderr, "rt: requested, but the device has no ray query - off\n"); warned = 1; }
     g_rt_on = g_rt_supported ? mode : 0;
     g_fog_on = fog_strength() > 0;
-    g_rt_geo = g_rt_supported && (g_rt_on || g_fog_on);
+    g_rt_build = g_rt_supported && (g_rt_on || g_fog_on);
+    g_rt_geo = g_rt_supported && (g_rt_on || g_fog_on || look_grass_level());
     g_grade_on = grade_style() != GRADE_OFF && grade_strength() > 0;
     g_scene_done = 0;
     g_rt_nsun = 0;
@@ -4295,7 +4318,7 @@ static void fx_sky(void)
 {
     image_t *di = main_ds ? depth_target(main_ds) : NULL;
     if (!look_sky_level() || !color.img || !di || di->w < bb_w || di->h < bb_h || !(g_day >= 0) || !look_update()) return;
-    int rt = g_rt_supported && g_rt_geo && g_rt_nwall > 0;
+    int rt = g_rt_supported && g_rt_tlas_ready && g_rt_nwall > 0;
     const VkDescriptorType SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, TX = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                            UB = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     if (!g_sky_pipe[rt]) {
@@ -4408,6 +4431,198 @@ static void fx_headlight(void)
     if (g_lt_head) vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_lt_q, 3);
 }
 
+/* ---- L4: dense grass on the terrain (docs/LOOK_PLAN.md, fx_grass_gen.comp, grass.vert / .frag) ----
+   1. road strips (captured draws whose texture is a road) go into a mask holding their view depth,
+   2. a compute pass seeds blade cards on the captured terrain triangles of grass tiles and writes the instances,
+   3. one indirect draw puts them into the scene colour and depth (before the motion vectors are made, so DLSS gets
+      the camera motion of the grass from its depth like the rest of the static scene). */
+#define GR_MAXI 262144u
+#define GR_MAXGEOM 4096u
+static VkPipeline g_gr_gen_pipe, g_gr_mask_pipe, g_gr_blade_pipe;
+static VkPipelineLayout g_gr_gen_layout, g_gr_mask_layout, g_gr_blade_layout;
+static VkDescriptorSet g_gr_gen_set, g_gr_mask_set, g_gr_blade_set;
+static buffer_t g_gr_geoms, g_gr_inst, g_gr_args;
+static image_t g_gr_mask, g_gr_mdepth;
+static uint32_t g_gr_stat_tris, g_gr_stat_inst; /* of the last frame (HTA_VK_GRASSLOG) */
+
+static void gr_graphics(const char *vs_spv, const char *fs_spv, const VkDescriptorType *types, uint32_t n, uint32_t push, VkFormat cfmt,
+                        int depth_stencil, VkCompareOp cmp, VkPipeline *pipe, VkPipelineLayout *layout, VkDescriptorSet *set)
+{
+    VkDescriptorSetLayoutBinding b[4];
+    VkDescriptorPoolSize ps[4];
+    for (uint32_t i = 0; i < n; i++) {
+        b[i] = (VkDescriptorSetLayoutBinding){i, types[i], 1, VK_SHADER_STAGE_VERTEX_BIT};
+        ps[i] = (VkDescriptorPoolSize){types[i], 1};
+    }
+    VkDescriptorSetLayoutCreateInfo lci = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = n, .pBindings = b};
+    VkDescriptorSetLayout l;
+    CHECK(vkCreateDescriptorSetLayout(dev, &lci, NULL, &l));
+    VkPushConstantRange pr = {VK_SHADER_STAGE_VERTEX_BIT, 0, push};
+    VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &l,
+                                      .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
+    CHECK(vkCreatePipelineLayout(dev, &pli, NULL, layout));
+    VkShaderModule vm = load_spv(vs_spv), fm = load_spv(fs_spv);
+    VkPipelineShaderStageCreateInfo st[2] = {
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vm, .pName = "main"},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fm, .pName = "main"}};
+    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    VkPipelineViewportStateCreateInfo vps = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .scissorCount = 1};
+    VkPipelineRasterizationStateCreateInfo rsci = {VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .polygonMode = VK_POLYGON_MODE_FILL,
+                                                   .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1.0f};
+    VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+    VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthTestEnable = VK_TRUE,
+                                                .depthWriteEnable = VK_TRUE, .depthCompareOp = cmp};
+    VkPipelineColorBlendAttachmentState cba = {.colorWriteMask = 0xF};
+    VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &cba};
+    VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dyn};
+    VkFormat dfmt = depth_stencil ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT;
+    VkPipelineRenderingCreateInfo pri = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = 1, .pColorAttachmentFormats = &cfmt,
+                                         .depthAttachmentFormat = dfmt, .stencilAttachmentFormat = depth_stencil ? dfmt : VK_FORMAT_UNDEFINED};
+    VkGraphicsPipelineCreateInfo gci = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &pri, .stageCount = 2, .pStages = st,
+                                        .pVertexInputState = &vi, .pInputAssemblyState = &ia, .pViewportState = &vps, .pRasterizationState = &rsci,
+                                        .pMultisampleState = &ms, .pDepthStencilState = &ds, .pColorBlendState = &cb, .pDynamicState = &dy, .layout = *layout};
+    CHECK(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gci, NULL, pipe));
+    vkDestroyShaderModule(dev, vm, NULL);
+    vkDestroyShaderModule(dev, fm, NULL);
+    VkDescriptorPoolCreateInfo dci = {VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1, .poolSizeCount = n, .pPoolSizes = ps};
+    VkDescriptorPool pool;
+    CHECK(vkCreateDescriptorPool(dev, &dci, NULL, &pool));
+    VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &l};
+    CHECK(vkAllocateDescriptorSets(dev, &ai, set));
+}
+
+static void gr_begin(VkImageView cv, VkImageView dv, int clear, uint32_t w, uint32_t h, int stencil)
+{
+    VkClearValue cc = {.color = {{0, 0, 0, 0}}}, dc = {.depthStencil = {1.0f, 0}};
+    VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = cv, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                                    .loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue = cc};
+    VkRenderingAttachmentInfo da = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dv, .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                                    .loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue = dc};
+    VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {w, h}}, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca,
+                          .pDepthAttachment = &da, .pStencilAttachment = stencil ? &da : NULL};
+    vkCmdBeginRendering(fcb, &ri);
+    VkViewport v = {0, (float)h, (float)w, -(float)h, 0.0f, 1.0f};
+    vkCmdSetViewport(fcb, 0, 1, &v);
+    VkRect2D sc = {{0, 0}, {w, h}};
+    vkCmdSetScissor(fcb, 0, 1, &sc);
+}
+
+static void fx_grass(void)
+{
+    image_t *di = main_ds ? depth_target(main_ds) : NULL;
+    if (!look_grass_level() || !color.img || !di || di->w < bb_w || di->h < bb_h || !g_rt_geo || !g_rt_ngeom || !look_update()) return;
+    /* the lists: grass terrain (triangles) and road strips (draws) */
+    uint32_t ng = 0, ntri = 0, nroad = 0;
+    uint32_t *gl = NULL;
+    if (!g_gr_geoms.buf) g_gr_geoms = make_buffer(GR_MAXGEOM * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1);
+    gl = (uint32_t *)g_gr_geoms.map;
+    for (uint32_t i = 0; i < g_rt_ngeom; i++) {
+        const rt_geom *g = &g_rt_geoms[i];
+        if ((g->gcls & 1) && g->kind != RT_KIND_CUTOUT && ng < GR_MAXGEOM) {
+            gl[4 * ng] = g->first_slot; gl[4 * ng + 1] = g->first_index; gl[4 * ng + 2] = ntri; gl[4 * ng + 3] = g->nindices / 3;
+            ntri += g->nindices / 3;
+            ng++;
+        }
+        if (g->gcls & 2) nroad++;
+    }
+    g_gr_stat_tris = ntri;
+    if (g_gr_args.map) g_gr_stat_inst = ((uint32_t *)g_gr_args.map)[1];
+    if (getenv("HTA_VK_GRASSLOG") && g_gr_args.map && g_last_frame % 20 == 0) fprintf(stderr, "grass: frame %u geoms %u grass draws %u triangles %u road draws %u, blade cards last frame %u\n", g_last_frame, g_rt_ngeom, ng, ntri, nroad, g_gr_stat_inst);
+    if (!ng || !ntri) return;
+    const VkDescriptorType SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, UB = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    if (!g_gr_gen_pipe) {
+        VkDescriptorType tg[8] = {SB, SB, SB, SB, SB, SI, SI, UB};
+        rt_compute("fx_grass_gen.spv", tg, 8, 40, &g_gr_gen_pipe, &g_gr_gen_layout, &g_gr_gen_set, VK_NULL_HANDLE);
+        VkDescriptorType tm[2] = {SB, SB};
+        gr_graphics("grass_mask.vert.spv", "grass_mask.frag.spv", tm, 2, 12, VK_FORMAT_R32_SFLOAT, 0, VK_COMPARE_OP_LESS, &g_gr_mask_pipe, &g_gr_mask_layout, &g_gr_mask_set);
+        VkDescriptorType tb[2] = {SB, UB};
+        gr_graphics("grass.vert.spv", "grass.frag.spv", tb, 2, 36, VK_FORMAT_B8G8R8A8_UNORM, 1, VK_COMPARE_OP_LESS_OR_EQUAL, &g_gr_blade_pipe, &g_gr_blade_layout, &g_gr_blade_set);
+        g_gr_inst = make_buffer((VkDeviceSize)GR_MAXI * 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
+        g_gr_args = make_buffer(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1);
+    }
+    if (!g_gr_mask.img || g_gr_mask.w != bb_w || g_gr_mask.h != bb_h) {
+        image_retire(&g_gr_mask);
+        image_retire(&g_gr_mdepth);
+        VkComponentMapping id = SWZ_ID;
+        g_gr_mask = make_image(VK_FORMAT_R32_SFLOAT, bb_w, bb_h, 1, 0, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+                               VK_IMAGE_ASPECT_COLOR_BIT, id);
+        g_gr_mdepth = make_image(VK_FORMAT_D32_SFLOAT, bb_w, bb_h, 1, 0, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, id);
+    }
+    end_pass();
+    int timed = g_lt_on > 0 && g_lt_q && !look_head_level() && !look_sky_level(); /* timed as the headlight pass when that is off */
+    if (timed) { vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_lt_q, 2); g_lt_head = 1; }
+    if (!g_rt_ready) rt_capture_finish(); /* normally done by scene_end already (it copies the indices) */
+    rt_shadow_image();
+    float hx = 1.0f / bb_w, hy = -1.0f / bb_h;
+    if (g_dlss_on) { hx += 2.0f * g_jx / bb_w; hy -= 2.0f * g_jy / bb_h; }
+    /* what the vertex shaders wrote, and the indices, are read by vertex and compute shaders */
+    rt_barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+               VK_ACCESS_2_SHADER_READ_BIT);
+    /* 1. the road mask */
+    to_layout(fcb, &g_gr_mask, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    to_layout(fcb, &g_gr_mdepth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    rt_ao_write_set(g_gr_mask_set, 0, SB, VK_NULL_HANDLE, g_rt_pos.buf);
+    rt_ao_write_set(g_gr_mask_set, 1, SB, VK_NULL_HANDLE, g_rt_idx.buf);
+    gr_begin(g_gr_mask.view, g_gr_mdepth.view, 1, bb_w, bb_h, 0);
+    if (nroad) {
+        vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_gr_mask_pipe);
+        vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_gr_mask_layout, 0, 1, &g_gr_mask_set, 0, NULL);
+        for (uint32_t i = 0; i < g_rt_ngeom; i++) {
+            const rt_geom *g = &g_rt_geoms[i];
+            if (!(g->gcls & 2)) continue;
+            struct { uint32_t slot; float hx, hy; } pm = {g->first_slot, hx, hy};
+            vkCmdPushConstants(fcb, g_gr_mask_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pm, &pm);
+            vkCmdDraw(fcb, g->nindices, 1, g->first_index, 0);
+        }
+    }
+    vkCmdEndRendering(fcb);
+    to_layout(fcb, &g_gr_mask, VK_IMAGE_LAYOUT_GENERAL);
+    /* 2. the ground colour and the instances */
+    VkImageCopy ic = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {bb_w, bb_h, 1}};
+    to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyImage(fcb, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_shadow_img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_GENERAL);
+    uint32_t args0[12] = {12, 0, 0, 0};
+    vkCmdUpdateBuffer(fcb, g_gr_args.buf, 0, sizeof args0, args0);
+    rt_barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+               VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    rt_ao_write_set(g_gr_gen_set, 0, SB, VK_NULL_HANDLE, g_rt_pos.buf);
+    rt_ao_write_set(g_gr_gen_set, 1, SB, VK_NULL_HANDLE, g_rt_idx.buf);
+    rt_ao_write_set(g_gr_gen_set, 2, SB, VK_NULL_HANDLE, g_gr_geoms.buf);
+    rt_ao_write_set(g_gr_gen_set, 3, SB, VK_NULL_HANDLE, g_gr_inst.buf);
+    rt_ao_write_set(g_gr_gen_set, 4, SB, VK_NULL_HANDLE, g_gr_args.buf);
+    rt_ao_write_set(g_gr_gen_set, 5, SI, g_shadow_img.view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_gr_gen_set, 6, SI, g_gr_mask.view, VK_NULL_HANDLE);
+    VkDescriptorBufferInfo lbi = {g_look_ubo.buf, 0, sizeof(look_params)};
+    VkWriteDescriptorSet wu = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_gr_gen_set, .dstBinding = 7, .descriptorCount = 1, .descriptorType = UB, .pBufferInfo = &lbi};
+    vkUpdateDescriptorSets(dev, 1, &wu, 0, NULL);
+    struct { uint32_t ngeom, ntri, maxi, frame; float p00, p11, p20, p21; uint32_t w, h; } pg = {
+        ng, ntri, GR_MAXI, (uint32_t)g_frame_seq, g_cam_proj[0], g_cam_proj[5], g_cam_proj[8], g_cam_proj[9], bb_w, bb_h};
+    vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_gr_gen_pipe);
+    vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_gr_gen_layout, 0, 1, &g_gr_gen_set, 0, NULL);
+    vkCmdPushConstants(fcb, g_gr_gen_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pg, &pg);
+    vkCmdDispatch(fcb, (ntri * 4 + 63) / 64, 1, 1);
+    rt_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+               VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+    /* 3. the blades into the scene */
+    to_layout(fcb, &color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    to_layout(fcb, di, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    rt_ao_write_set(g_gr_blade_set, 0, SB, VK_NULL_HANDLE, g_gr_inst.buf);
+    VkWriteDescriptorSet wb = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_gr_blade_set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = UB, .pBufferInfo = &lbi};
+    vkUpdateDescriptorSets(dev, 1, &wb, 0, NULL);
+    gr_begin(color.view, di->view, 0, bb_w, bb_h, 1);
+    vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_gr_blade_pipe);
+    vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_gr_blade_layout, 0, 1, &g_gr_blade_set, 0, NULL);
+    struct { float p00, p11, p20, p21, p22, p32, hx, hy; uint32_t maxi; } pb = {g_cam_proj[0], g_cam_proj[5], g_cam_proj[8], g_cam_proj[9], g_cam_proj[10], g_cam_proj[14], hx, hy, GR_MAXI};
+    vkCmdPushConstants(fcb, g_gr_blade_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pb, &pb);
+    vkCmdDrawIndirect(fcb, g_gr_args.buf, 0, 1, 16);
+    vkCmdEndRendering(fcb);
+    if (timed) vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_lt_q, 3);
+}
+
 /* The 3D scene is complete: the HUD is about to be drawn or post-processing is about to read the back
    buffer. RT first (render resolution), then DLSS. Also called at the end of a frame without either. */
 static void scene_end(void)
@@ -4417,7 +4632,9 @@ static void scene_end(void)
     look_time_end();
     g_ck_post = 0;
     ckpt(fcb, CK_SCENE_END, (uint32_t)frame_draws);
-    if (g_rt_on >= 2 || g_fog_on) mv_finish(); /* AO and fog need the motion vectors before DLSS */
+    /* L4: the grass goes in after the sun shadows (the blades take the colour of the shadowed ground) and before the motion vectors */
+    int grass_run = look_grass_level() && g_rt_geo && g_scene_depth_draws > 0 && g_cam_proj[11] == 1.0f && g_cam_proj[0] != 0 && g_cam_proj[5] != 0;
+    if ((g_rt_on >= 2 || g_fog_on) && !grass_run) mv_finish(); /* AO and fog need the motion vectors before DLSS */
     int head_done = 0, sky_done = 0;
     if ((g_rt_geo || g_fog_on) && g_scene_depth_draws > 0) {
         if (g_cam_proj[11] == 1.0f && g_cam_proj[0] != 0 && g_cam_proj[5] != 0) { /* perspective camera */
@@ -4426,7 +4643,7 @@ static void scene_end(void)
             if (g_rt_geo) {
                 ckpt(fcb, CK_CAPTURE, 0);
                 rt_capture_finish();
-                rt_build();
+                if (g_rt_build) rt_build();
                 ckpt(fcb, CK_AS_DONE, 0);
             }
             if (rt_debug() == 1 && !g_live) rt_debug_depth();
@@ -4437,6 +4654,8 @@ static void scene_end(void)
                 rt_shadows(); /* RT mode 1 and 2 */
                 ckpt(fcb, CK_SHADOWS_DONE, 0);
             }
+            if (grass_run) fx_grass();
+            if (grass_run && (g_rt_on >= 2 || g_fog_on)) mv_finish();
             if (g_rt_on >= 2) {
                 ckpt(fcb, CK_AO, 0);
                 rt_ao();
@@ -4476,9 +4695,9 @@ static SDL_Renderer *g_menu_ren;
 static image_t g_menu_img;
 static buffer_t g_menu_stage;
 #define MENU_W 560
-#define MENU_H 508
-#define MENU_ITEMS 18
-enum { MI_UPSCALER, MI_QUALITY, MI_SHARPNESS, MI_VSYNC, MI_FULLSCREEN, MI_FPS, MI_PAD, MI_RT, MI_RT_SHADOW, MI_RT_AO, MI_FOG, MI_GRADE, MI_GRADE_STR, MI_HDTEX, MI_NRM, MI_HEAD, MI_SKY, MI_CLOSE };
+#define MENU_H 521
+#define MENU_ITEMS 19
+enum { MI_UPSCALER, MI_QUALITY, MI_SHARPNESS, MI_VSYNC, MI_FULLSCREEN, MI_FPS, MI_PAD, MI_RT, MI_RT_SHADOW, MI_RT_AO, MI_FOG, MI_GRADE, MI_GRADE_STR, MI_HDTEX, MI_NRM, MI_HEAD, MI_SKY, MI_GRASS, MI_CLOSE };
 static char g_menu_line[MENU_ITEMS][96];
 
 static void menu_render(void)
@@ -4518,6 +4737,8 @@ static void menu_render(void)
     else snprintf(line[MI_HEAD], 96, "Reflektory: wyl.");
     if (g_set.sky) snprintf(line[MI_SKY], 96, "Niebo: %d / 10", g_set.sky);
     else snprintf(line[MI_SKY], 96, "Niebo: wyl.");
+    if (g_set.grass) snprintf(line[MI_GRASS], 96, "Trawa: %d / 10", g_set.grass);
+    else snprintf(line[MI_GRASS], 96, "Trawa: wyl.");
     snprintf(line[MI_CLOSE], 96, "Zamknij menu");
     for (int i = 0; i < MENU_ITEMS; i++) {
         if (i == g_menu_sel) SDL_SetRenderDrawColor(g_menu_ren, 255, 255, 255, 255);
@@ -4585,6 +4806,7 @@ static void menu_change(int dir) /* dir -1/+1 changes the selected value */
     case MI_GRADE_STR: g_set.grade_str += dir; if (g_set.grade_str < 0) g_set.grade_str = 0; if (g_set.grade_str > 10) g_set.grade_str = 10; break;
     case MI_HDTEX: g_set.hdtex = !g_set.hdtex; break; /* from the next start */
     case MI_NRM: g_set.nrm += dir; if (g_set.nrm < 0) g_set.nrm = 0; if (g_set.nrm > 10) g_set.nrm = 10; break; /* 0 -> on needs the maps: next start */
+    case MI_GRASS: g_set.grass += dir; if (g_set.grass < 0) g_set.grass = 0; if (g_set.grass > 10) g_set.grass = 10; break;
     case MI_SKY: g_set.sky += dir; if (g_set.sky < 0) g_set.sky = 0; if (g_set.sky > 10) g_set.sky = 10; break;
     case MI_HEAD: g_set.head += dir; if (g_set.head < 0) g_set.head = 0; if (g_set.head > 10) g_set.head = 10; break;
     case MI_CLOSE: g_menu_open = 0; break;
@@ -4936,7 +5158,15 @@ static int look_sky_level(void)
     int v = env >= 0 ? env : g_set.sky;
     return v < 0 ? 0 : v > 10 ? 10 : v;
 }
-static int look_any(void) { return look_nrm_level() || look_head_level() || look_sky_level(); }
+/* grass 0..10: the setting, overridden by HTA_VK_GRASS (tests) */
+static int look_grass_level(void)
+{
+    static int env = -2;
+    if (env == -2) env = getenv("HTA_VK_GRASS") ? atoi(getenv("HTA_VK_GRASS")) : -1;
+    int v = env >= 0 ? env : g_set.grass;
+    return v < 0 ? 0 : v > 10 ? 10 : v;
+}
+static int look_any(void) { return look_nrm_level() || look_head_level() || look_sky_level() || look_grass_level(); }
 
 static float g_look_head_on; /* 0..1: how much the headlights are lit (fades with the sun) */
 static float smoothstep_f(float a, float b, float x) { float t = (x - a) / (b - a); t = t < 0 ? 0 : t > 1 ? 1 : t; return t * t * (3 - 2 * t); }
@@ -5239,6 +5469,11 @@ static int look_update(void)
         for (int c = 0; c < 3; c++) p->sun[c] = sv_[c] / l_;
         p->sun[3] = 1.0f;
     }
+    p->grass[0] = look_grass_level() / 5.0f;
+    p->grass[1] = LOOK_GRASS_SIZE;
+    p->grass[2] = (float)(g_frame_seq % 400000) / 60.0f;
+    p->grass[3] = getenv("HTA_VK_GRASSFAR") ? (float)atof(getenv("HTA_VK_GRASSFAR")) : LOOK_GRASS_FAR;
+    for (int c = 0; c < 3; c++) p->cam[c] = g_cam_view[12 + c];
     p->sky[0] = look_sky_level() / 5.0f;
     p->sky[1] = LOOK_SKY_COVER;
     p->sky[2] = (float)(g_frame_seq % 400000) / 60.0f;
@@ -5412,8 +5647,8 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
         }
     }
     if (!ensure_pass()) { frame_skipped_rt++; return; }
-    if (look_head_level() && !ffp_v && cur_ps && !g_post && !g_scene_done && cur_rt == backbuffer_id && g_pass_depth && rs[7] && rs[14] && !rs[27] &&
-        hd_tex_class(cur_tex[0]))
+    if ((look_head_level() || look_grass_level()) && !ffp_v && cur_ps && !g_post && !g_scene_done && cur_rt == backbuffer_id && g_pass_depth && rs[7] && rs[14] && !rs[27] &&
+        hd_tex_class(cur_tex[0]) == 1)
         veh_observe(count, vs, decl, indexed, base, start, min_index, num_vertices);
     /* L1: opaque and cut-out scene draws whose texture has a normal map get the relief variant of their pixel shader */
     int nv = 0;

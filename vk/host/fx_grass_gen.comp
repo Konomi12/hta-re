@@ -1,0 +1,95 @@
+#version 460
+// L4: dense grass on the terrain (docs/LOOK_PLAN.md). One thread per triangle of the terrain draws whose
+// tile is a grass tile (captured clip-space vertices). Blades are seeded from the triangle's place in the
+// WORLD (not from the draw order or the camera), so nothing pops or shimmers when the view changes; thinning
+// with distance drops blades one by one and a blade grows from nothing before it appears. Skipped: steep
+// triangles, roots on a road strip (mask pass), roots inside the player's vehicle, roots off screen.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Pos { vec4 p[]; } pos;
+layout(set = 0, binding = 1, std430) readonly buffer Idx { uint i[]; } idx;
+layout(set = 0, binding = 2, std430) readonly buffer Geoms { uvec4 g[]; } geoms; // first slot, first index, first triangle, triangles
+layout(set = 0, binding = 3, std430) writeonly buffer Inst { vec4 v[]; } inst;   // 2 vec4 per blade card
+layout(set = 0, binding = 4, std430) buffer Args { uint vcount, icount, first, finst; uint pad[8]; } args;
+layout(set = 0, binding = 5, rgba8) uniform readonly image2D ground; // the scene colour (BGRA bytes read as RGBA)
+layout(set = 0, binding = 6, r32f) uniform readonly image2D roadz;   // view depth of the nearest road strip, 0 = none
+layout(set = 0, binding = 7, std140) uniform LookBlk {
+    vec4 proj0, proj1, sun, up, nrm, nrm2;
+    vec4 head, head_col, hpos[2], hdir[2], hcos, vcen, vax[3];
+    vec4 sky;
+    vec4 wrot[3];
+    vec4 grass;  // density scale (level / 5), blade size, time, fade distance
+    vec4 cam;    // camera position part of the view matrix (row 3)
+} lk;
+layout(push_constant) uniform PC { uint ngeom, ntri, maxinst, frame; float p00, p11, p20, p21; uint w, h; } pc;
+
+uint pcg(uint v) { uint s = v * 747796405u + 2891336453u; uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u; return (w >> 22u) ^ w; }
+float rnd(uint v) { return float(pcg(v)) * (1.0 / 4294967296.0); }
+
+void main() {
+    uint tt = gl_GlobalInvocationID.x;
+    uint lane = tt & 3u; // four threads share a triangle
+    uint t = tt >> 2u;
+    if (t >= pc.ntri) return;
+    uint lo = 0u, hi = pc.ngeom - 1u; // last geometry whose first triangle is <= t
+    while (lo < hi) { uint mid = (lo + hi + 1u) >> 1u; if (geoms.g[mid].z <= t) lo = mid; else hi = mid - 1u; }
+    uvec4 g = geoms.g[lo];
+    uint tri = t - g.z;
+    vec3 v[3];
+    for (int k = 0; k < 3; k++) {
+        vec4 c = pos.p[g.x + idx.i[g.y + 3u * tri + uint(k)]];
+        v[k] = vec3((c.x - pc.p20 * c.w) / pc.p00, (c.y - pc.p21 * c.w) / pc.p11, c.w);
+    }
+    if (v[0].z < 0.5 || v[1].z < 0.5 || v[2].z < 0.5) return;
+    vec3 cen = (v[0] + v[1] + v[2]) * (1.0 / 3.0);
+    float dist = length(cen);
+    float fade_far = lk.grass.w * (1.0 + 0.3 * max(lk.grass.x - 1.0, 0.0)); // level 10 sees farther
+    if (dist > fade_far + 6.0) return;
+    vec3 cr = cross(v[1] - v[0], v[2] - v[0]);
+    float area2 = length(cr);
+    if (!(area2 > 1e-4) || area2 > 2000.0) return;
+    vec3 n = cr / area2;
+    float nu = dot(n, lk.up.xyz);
+    if (abs(nu) < 0.80) return; // slopes and cliffs
+    // the triangle's place in the world: stable seed
+    vec3 rel = cen - lk.cam.xyz;
+    vec3 wc = vec3(dot(rel, lk.wrot[0].xyz), dot(rel, lk.wrot[1].xyz), dot(rel, lk.wrot[2].xyz));
+    ivec3 q = ivec3(floor(wc * 40.0 + 0.5));
+    uint seed = pcg(uint(q.x) * 73856093u ^ uint(q.z) * 19349663u ^ uint(q.y) * 83492791u);
+    float area = 0.5 * area2;
+    float perm2 = 24.0 * lk.grass.x; // blade cards per square unit at full density
+    uint kmax = min(uint(ceil(area * perm2)), uint(192.0 * max(lk.grass.x, 1.0)));
+    bool box = lk.vax[0].w > 0.0;
+    for (uint k = lane; k < kmax; k += 4u) {
+        uint s = pcg(seed + k * 2654435761u);
+        float a = rnd(s), b = rnd(s ^ 0x9e3779b9u);
+        if (a + b > 1.0) { a = 1.0 - a; b = 1.0 - b; }
+        vec3 P = v[0] + a * (v[1] - v[0]) + b * (v[2] - v[0]);
+        float d = length(P);
+        float keep = 1.0 - smoothstep(0.55 * fade_far, fade_far, d); // share of the blades that stay at this distance
+        float r = rnd(s ^ 0x85ebca6bu);
+        float grow = clamp((keep - r) * 5.0, 0.0, 1.0); // a blade grows from nothing before it appears
+        if (grow <= 0.0) continue;
+        // on screen (with a margin)
+        float ix = (P.x * pc.p00 + P.z * pc.p20) / P.z, iy = (P.y * pc.p11 + P.z * pc.p21) / P.z;
+        if (abs(ix) > 1.08 || abs(iy) > 1.12) continue;
+        if (box) { // never grass inside the player's vehicle (a little larger than its box)
+            vec3 rr = P - lk.vcen.xyz;
+            float m = max(max(abs(dot(rr, lk.vax[0].xyz)) / lk.vax[0].w, abs(dot(rr, lk.vax[1].xyz)) / lk.vax[1].w), abs(dot(rr, lk.vax[2].xyz)) / lk.vax[2].w);
+            if (m < 1.25) continue;
+        }
+        ivec2 pix = ivec2(int((ix * 0.5 + 0.5) * float(pc.w)), int((0.5 - iy * 0.5) * float(pc.h)));
+        pix = clamp(pix, ivec2(0), ivec2(int(pc.w) - 1, int(pc.h) - 1));
+        bool road = false;
+        for (int j = 0; j < 5 && !road; j++) { // the root and four taps around it: nothing on or at the edge of a road
+            ivec2 o = j == 0 ? ivec2(0) : ivec2(((j & 1) == 1 ? 1 : -1) * 4, (j > 2 ? 1 : -1) * 4);
+            float zr = imageLoad(roadz, clamp(pix + o, ivec2(0), ivec2(int(pc.w) - 1, int(pc.h) - 1))).r;
+            if (zr > 0.0 && abs(zr - P.z) < 0.6 + 0.03 * P.z) road = true;
+        }
+        if (road) continue;
+        vec3 gc = imageLoad(ground, pix).bgr;
+        uint slot = atomicAdd(args.icount, 1u);
+        if (slot >= pc.maxinst) return;
+        inst.v[2u * slot] = vec4(P, rnd(s ^ 0xc2b2ae35u) * 6.2831853);
+        inst.v[2u * slot + 1u] = vec4(gc, grow * (0.75 + 0.5 * rnd(s ^ 0x27d4eb2fu)));
+    }
+}

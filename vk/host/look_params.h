@@ -25,7 +25,9 @@ typedef struct {
     /* L3: sky (fx_sky.comp) */
     float sky[4];     /* intensity (level / 5), cloud cover, time (s), cloud opacity */
     float wrot[3][4]; /* rows: view-space direction -> world direction */
-    /* L4 (grass / ground detail): added with its stage */
+    /* L4: grass (fx_grass_gen.comp, grass.vert) */
+    float grass[4];   /* density scale (level / 5), blade card size, time (s), distance where the grass is gone */
+    float cam[4];     /* xyz: camera position part of the view matrix (row 3), to get world positions */
 } look_params;
 
 #define LOOK_NRM_AMBIENT 0.45f   /* light that does not depend on the surface direction, in the ratio */
@@ -36,6 +38,8 @@ typedef struct {
 #define LOOK_NRM_MAX 1.45f
 #define LOOK_FADE_RANGE 140.0f   /* view-space distance where the relief has faded out */
 
+#define LOOK_GRASS_SIZE 0.55f    /* blade card size in game units (a truck is about 6) */
+#define LOOK_GRASS_FAR 50.0f     /* blades are gone at this distance */
 #define LOOK_SKY_COVER 0.52f     /* share of the sky under cloud */
 #define LOOK_SKY_CLOUD 0.75f     /* opacity of the clouds at level 5 */
 

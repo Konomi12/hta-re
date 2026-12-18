@@ -22,7 +22,7 @@ hta_vk: hta_vk.c fsr_con.c hdtex.c hdtex.h stream.h ring.h $(DLSS_OBJ) $(DLSS_SO
 clean:
 	rm -f hta_vk
 
-SPV = ../../out/ffp.vert.spv ../../out/ffp.frag.spv ../../out/flat.spv ../../out/fsr_easu.spv ../../out/fsr_rcas.spv ../../out/dlss_mv.spv ../../out/rt_points.spv ../../out/rt_xform.spv ../../out/rt_vis.spv ../../out/rt_shadow.spv ../../out/rt_ao.spv ../../out/rt_ao_accum.spv ../../out/rt_ao_apply.spv ../../out/fx_fog.spv ../../out/fx_fog_nort.spv ../../out/fx_fog_accum.spv ../../out/fx_fog_apply.spv ../../out/fx_grade.spv ../../out/fx_headlight.spv ../../out/fx_headlight_nort.spv ../../out/fx_sky.spv ../../out/fx_sky_nort.spv
+SPV = ../../out/ffp.vert.spv ../../out/ffp.frag.spv ../../out/flat.spv ../../out/fsr_easu.spv ../../out/fsr_rcas.spv ../../out/dlss_mv.spv ../../out/rt_points.spv ../../out/rt_xform.spv ../../out/rt_vis.spv ../../out/rt_shadow.spv ../../out/rt_ao.spv ../../out/rt_ao_accum.spv ../../out/rt_ao_apply.spv ../../out/fx_fog.spv ../../out/fx_fog_nort.spv ../../out/fx_fog_accum.spv ../../out/fx_fog_apply.spv ../../out/fx_grade.spv ../../out/fx_headlight.spv ../../out/fx_headlight_nort.spv ../../out/fx_sky.spv ../../out/fx_sky_nort.spv ../../out/fx_grass_gen.spv ../../out/grass.vert.spv ../../out/grass.frag.spv ../../out/grass_mask.vert.spv ../../out/grass_mask.frag.spv
 shaders: $(SPV)
 ../../out/%.spv: %
 	glslc --target-env=vulkan1.3 -o $@ $<
@@ -67,3 +67,13 @@ shaders: $(SPV)
 	glslc --target-env=vulkan1.3 -O -o $@ $<
 ../../out/fx_sky_nort.spv: fx_sky.comp rt_depth.glsl
 	glslc --target-env=vulkan1.3 -DNO_RT -O -o $@ $<
+../../out/fx_grass_gen.spv: fx_grass_gen.comp
+	glslc --target-env=vulkan1.3 -O -o $@ $<
+../../out/grass.vert.spv: grass.vert
+	glslc --target-env=vulkan1.3 -O -o $@ $<
+../../out/grass.frag.spv: grass.frag
+	glslc --target-env=vulkan1.3 -O -o $@ $<
+../../out/grass_mask.vert.spv: grass_mask.vert
+	glslc --target-env=vulkan1.3 -O -o $@ $<
+../../out/grass_mask.frag.spv: grass_mask.frag
+	glslc --target-env=vulkan1.3 -O -o $@ $<
