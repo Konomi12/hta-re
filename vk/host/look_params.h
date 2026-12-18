@@ -22,7 +22,10 @@ typedef struct {
     float hcos[4];    /* x = cos of the inner angle, y = number of lamps lit (0 = vehicle unknown or heading unsure) */
     float vcen[4];    /* the player's vehicle: centre of its box (view space) */
     float vax[3][4];  /* box axes (unit), w = half extent: the vehicle itself is never lit */
-    /* L3 (sky), L4 (grass / ground detail): added with their stages */
+    /* L3: sky (fx_sky.comp) */
+    float sky[4];     /* intensity (level / 5), cloud cover, time (s), cloud opacity */
+    float wrot[3][4]; /* rows: view-space direction -> world direction */
+    /* L4 (grass / ground detail): added with its stage */
 } look_params;
 
 #define LOOK_NRM_AMBIENT 0.45f   /* light that does not depend on the surface direction, in the ratio */
@@ -32,6 +35,9 @@ typedef struct {
 #define LOOK_NRM_MIN 0.60f
 #define LOOK_NRM_MAX 1.45f
 #define LOOK_FADE_RANGE 140.0f   /* view-space distance where the relief has faded out */
+
+#define LOOK_SKY_COVER 0.52f     /* share of the sky under cloud */
+#define LOOK_SKY_CLOUD 0.75f     /* opacity of the clouds at level 5 */
 
 /* L2: the game has no light data for the headlights (docs/LOOK_PLAN.md, Ustalenia): two cones are put on the player's vehicle,
    found from its draws (veh_observe in hta_vk.c) */

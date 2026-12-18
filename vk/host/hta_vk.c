@@ -54,6 +54,7 @@ typedef struct {
     int hdtex;      /* HD textures (read at startup) */
     int nrm;        /* L1: relief from normal maps 0..10 (0 off, 5 = the maps as made); the maps are read at startup */
     int head;       /* L2: headlights 0..10 (0 off); lit when the sun is low */
+    int sky;        /* L3: better sky 0..10 (0 off) */
 } hta_settings;
 static hta_settings g_set = {1, 0, 2, 0, 0, 0, 5, 0, 5, 6, 0, 0, 5, 0, 0, 0}; /* fog, grading and HD textures off until the settings are loaded: replays stay as before */
 #define FOG_DEFAULT 4
@@ -62,6 +63,8 @@ enum { GRADE_OFF, GRADE_NATURAL, GRADE_WARM, GRADE_COOL, GRADE_FILE, GRADE_COUNT
 #define HDTEX_DEFAULT 1
 #define NRM_DEFAULT 5
 #define HEAD_DEFAULT 5
+#define SKY_DEFAULT 5
+static int look_sky_level(void);
 static int look_nrm_level(void);
 static void relief_prebuild(const char *sbase);
 static void relief_prebuild_all(void);
@@ -1947,6 +1950,7 @@ static void settings_load(void)
     g_set.hdtex = HDTEX_DEFAULT;
     g_set.nrm = NRM_DEFAULT;
     g_set.head = HEAD_DEFAULT;
+    g_set.sky = SKY_DEFAULT;
     char path[1024];
     settings_path(path, sizeof path);
     FILE *f = fopen(path, "r");
@@ -1970,6 +1974,7 @@ static void settings_load(void)
         else if (sscanf(line, "hdtex=%d", &v) == 1) g_set.hdtex = v != 0;
         else if (sscanf(line, "nrm=%d", &v) == 1) g_set.nrm = v < 0 ? 0 : v > 10 ? 10 : v;
         else if (sscanf(line, "head=%d", &v) == 1) g_set.head = v < 0 ? 0 : v > 10 ? 10 : v;
+        else if (sscanf(line, "sky=%d", &v) == 1) g_set.sky = v < 0 ? 0 : v > 10 ? 10 : v;
         else if (sscanf(line, "grade_str=%d", &v) == 1) g_set.grade_str = v < 0 ? 0 : v > 10 ? 10 : v;
     }
     fclose(f);
@@ -1990,7 +1995,7 @@ static void settings_save(void)
     fprintf(f, "upscaler=%d\nquality=%d\nsharpness=%d\nvsync=%d\nfullscreen=%d\nfps_limit=%d\npad_sens=%d\n", g_set.upscaler, g_set.quality,
             g_set.sharpness, g_set.vsync, g_set.fullscreen, g_set.fps_limit, g_set.pad_sens);
     fprintf(f, "rt=%d\nrt_shadow=%d\nrt_ao=%d\nfog=%d\n", g_set.rt, g_set.rt_shadow, g_set.rt_ao, g_set.fog);
-    fprintf(f, "grade=%d\ngrade_str=%d\nhdtex=%d\nnrm=%d\nhead=%d\n", g_set.grade, g_set.grade_str, g_set.hdtex, g_set.nrm, g_set.head);
+    fprintf(f, "grade=%d\ngrade_str=%d\nhdtex=%d\nnrm=%d\nhead=%d\nsky=%d\n", g_set.grade, g_set.grade_str, g_set.hdtex, g_set.nrm, g_set.head, g_set.sky);
     if (ow) fprintf(f, "output_w=%d\noutput_h=%d\nrender_w=%d\nrender_h=%d\n", ow, oh, (int)(ow * k_scale[g_set.quality]) & ~1,
                     (int)(oh * k_scale[g_set.quality]) & ~1);
     fclose(f);
@@ -4282,6 +4287,63 @@ static void fx_grade(void)
 static buffer_t g_look_ubo;
 static float g_look_head_on;
 static look_params g_look;
+/* L3: the sky, one compute pass over the sky pixels of the colour buffer (fx_sky.comp), before the fog */
+static VkPipeline g_sky_pipe[2]; /* [1] with the captured wall (finds the game's sky wall exactly) */
+static VkPipelineLayout g_sky_layout[2];
+static VkDescriptorSet g_sky_set[2];
+static void fx_sky(void)
+{
+    image_t *di = main_ds ? depth_target(main_ds) : NULL;
+    if (!look_sky_level() || !color.img || !di || di->w < bb_w || di->h < bb_h || !(g_day >= 0) || !look_update()) return;
+    int rt = g_rt_supported && g_rt_geo && g_rt_nwall > 0;
+    const VkDescriptorType SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, TX = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                           UB = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    if (!g_sky_pipe[rt]) {
+        VkDescriptorType t0[3] = {TX, SI, UB};
+        VkDescriptorType t1[5] = {TX, SB, SB, SI, UB};
+        if (rt) rt_compute("fx_sky.spv", t1, 5, 48, &g_sky_pipe[1], &g_sky_layout[1], &g_sky_set[1], VK_NULL_HANDLE);
+        else rt_compute("fx_sky_nort.spv", t0, 3, 48, &g_sky_pipe[0], &g_sky_layout[0], &g_sky_set[0], VK_NULL_HANDLE);
+    }
+    end_pass();
+    rt_shadow_image();
+    if (g_lt_on > 0 && g_lt_q && !look_head_level()) { vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_lt_q, 2); g_lt_head = 1; } /* timed as the headlight pass when that is off */
+    VkImageCopy ic = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                      .extent = {bb_w, bb_h, 1}};
+    VkImageView dview = rt_depth_view(di);
+    to_layout(fcb, di, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyImage(fcb, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_shadow_img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_GENERAL);
+    rt_ao_compute_barrier();
+    VkDescriptorSet set = g_sky_set[rt];
+    VkDescriptorImageInfo dii = {rt_sampler(), dview, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet wd = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0, .descriptorCount = 1,
+                               .descriptorType = TX, .pImageInfo = &dii};
+    vkUpdateDescriptorSets(dev, 1, &wd, 0, NULL);
+    VkDescriptorBufferInfo lbi = {g_look_ubo.buf, 0, sizeof(look_params)};
+    VkWriteDescriptorSet wu = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = rt ? 4u : 2u, .descriptorCount = 1,
+                               .descriptorType = UB, .pBufferInfo = &lbi};
+    vkUpdateDescriptorSets(dev, 1, &wu, 0, NULL);
+    rt_ao_write_set(set, rt ? 3 : 1, SI, g_shadow_img.view, VK_NULL_HANDLE);
+    if (rt) {
+        memcpy(g_rt_wallbuf.map, g_rt_wall, (size_t)g_rt_nwall * 12);
+        rt_ao_write_set(set, 1, SB, VK_NULL_HANDLE, g_rt_view.buf);
+        rt_ao_write_set(set, 2, SB, VK_NULL_HANDLE, g_rt_wallbuf.buf);
+    }
+    struct { float p00, p11, p20, p21, p22, p32, jx, jy; uint32_t w, h, nwall, pad; } pc = {
+        g_cam_proj[0], g_cam_proj[5], g_cam_proj[8], g_cam_proj[9], g_cam_proj[10], g_cam_proj[14],
+        g_dlss_on ? g_jx : 0.0f, g_dlss_on ? g_jy : 0.0f, bb_w, bb_h, rt ? g_rt_nwall : 0, 0};
+    vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_sky_pipe[rt]);
+    vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_sky_layout[rt], 0, 1, &set, 0, NULL);
+    vkCmdPushConstants(fcb, g_sky_layout[rt], VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vkCmdDispatch(fcb, (bb_w + 7) / 8, (bb_h + 7) / 8, 1);
+    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyImage(fcb, g_shadow_img.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    if (g_lt_head && !look_head_level()) vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_lt_q, 3);
+}
+
 /* L2: headlights, one compute pass over the colour buffer (fx_headlight.comp), before the fog */
 static VkPipeline g_head_pipe[2]; /* [1] with ray query */
 static VkPipelineLayout g_head_layout[2];
@@ -4356,7 +4418,7 @@ static void scene_end(void)
     g_ck_post = 0;
     ckpt(fcb, CK_SCENE_END, (uint32_t)frame_draws);
     if (g_rt_on >= 2 || g_fog_on) mv_finish(); /* AO and fog need the motion vectors before DLSS */
-    int head_done = 0;
+    int head_done = 0, sky_done = 0;
     if ((g_rt_geo || g_fog_on) && g_scene_depth_draws > 0) {
         if (g_cam_proj[11] == 1.0f && g_cam_proj[0] != 0 && g_cam_proj[5] != 0) { /* perspective camera */
             rt_log(g_last_frame);
@@ -4380,6 +4442,7 @@ static void scene_end(void)
                 rt_ao();
                 ckpt(fcb, CK_AO_DONE, 0);
             }
+            if (look_sky_level()) { fx_sky(); sky_done = 1; }
             if (look_head_level()) { fx_headlight(); head_done = 1; } /* after the shadows, before the fog */
             if (g_fog_on) {
                 ckpt(fcb, CK_FOG, 0);
@@ -4388,6 +4451,7 @@ static void scene_end(void)
             }
         }
     }
+    if (!sky_done && look_sky_level() && g_scene_depth_draws > 0 && g_cam_proj[11] == 1.0f && g_cam_proj[0] != 0 && g_cam_proj[5] != 0) fx_sky();
     if (!head_done && look_head_level() && g_scene_depth_draws > 0 && g_cam_proj[11] == 1.0f && g_cam_proj[0] != 0 && g_cam_proj[5] != 0) fx_headlight();
     if (look_any() && !g_rt_geo && !g_fog_on && !g_grade_on && g_scene_depth_draws > 0) { int votes; rt_pick_sun(&votes); } /* the look effects follow the sun too */
     if (g_grade_on && g_scene_depth_draws > 0) { /* after the fog, before DLSS and the HUD */
@@ -4412,9 +4476,9 @@ static SDL_Renderer *g_menu_ren;
 static image_t g_menu_img;
 static buffer_t g_menu_stage;
 #define MENU_W 560
-#define MENU_H 495
-#define MENU_ITEMS 17
-enum { MI_UPSCALER, MI_QUALITY, MI_SHARPNESS, MI_VSYNC, MI_FULLSCREEN, MI_FPS, MI_PAD, MI_RT, MI_RT_SHADOW, MI_RT_AO, MI_FOG, MI_GRADE, MI_GRADE_STR, MI_HDTEX, MI_NRM, MI_HEAD, MI_CLOSE };
+#define MENU_H 508
+#define MENU_ITEMS 18
+enum { MI_UPSCALER, MI_QUALITY, MI_SHARPNESS, MI_VSYNC, MI_FULLSCREEN, MI_FPS, MI_PAD, MI_RT, MI_RT_SHADOW, MI_RT_AO, MI_FOG, MI_GRADE, MI_GRADE_STR, MI_HDTEX, MI_NRM, MI_HEAD, MI_SKY, MI_CLOSE };
 static char g_menu_line[MENU_ITEMS][96];
 
 static void menu_render(void)
@@ -4452,6 +4516,8 @@ static void menu_render(void)
     else snprintf(line[MI_NRM], 96, "Relief (normalne): wyl. *");
     if (g_set.head) snprintf(line[MI_HEAD], 96, "Reflektory: %d / 10", g_set.head);
     else snprintf(line[MI_HEAD], 96, "Reflektory: wyl.");
+    if (g_set.sky) snprintf(line[MI_SKY], 96, "Niebo: %d / 10", g_set.sky);
+    else snprintf(line[MI_SKY], 96, "Niebo: wyl.");
     snprintf(line[MI_CLOSE], 96, "Zamknij menu");
     for (int i = 0; i < MENU_ITEMS; i++) {
         if (i == g_menu_sel) SDL_SetRenderDrawColor(g_menu_ren, 255, 255, 255, 255);
@@ -4519,6 +4585,7 @@ static void menu_change(int dir) /* dir -1/+1 changes the selected value */
     case MI_GRADE_STR: g_set.grade_str += dir; if (g_set.grade_str < 0) g_set.grade_str = 0; if (g_set.grade_str > 10) g_set.grade_str = 10; break;
     case MI_HDTEX: g_set.hdtex = !g_set.hdtex; break; /* from the next start */
     case MI_NRM: g_set.nrm += dir; if (g_set.nrm < 0) g_set.nrm = 0; if (g_set.nrm > 10) g_set.nrm = 10; break; /* 0 -> on needs the maps: next start */
+    case MI_SKY: g_set.sky += dir; if (g_set.sky < 0) g_set.sky = 0; if (g_set.sky > 10) g_set.sky = 10; break;
     case MI_HEAD: g_set.head += dir; if (g_set.head < 0) g_set.head = 0; if (g_set.head > 10) g_set.head = 10; break;
     case MI_CLOSE: g_menu_open = 0; break;
     }
@@ -4861,7 +4928,15 @@ static int look_head_level(void)
     int v = env >= 0 ? env : g_set.head;
     return v < 0 ? 0 : v > 10 ? 10 : v;
 }
-static int look_any(void) { return look_nrm_level() || look_head_level(); }
+/* sky 0..10: the setting, overridden by HTA_VK_SKY (tests) */
+static int look_sky_level(void)
+{
+    static int env = -2;
+    if (env == -2) env = getenv("HTA_VK_SKY") ? atoi(getenv("HTA_VK_SKY")) : -1;
+    int v = env >= 0 ? env : g_set.sky;
+    return v < 0 ? 0 : v > 10 ? 10 : v;
+}
+static int look_any(void) { return look_nrm_level() || look_head_level() || look_sky_level(); }
 
 static float g_look_head_on; /* 0..1: how much the headlights are lit (fades with the sun) */
 static float smoothstep_f(float a, float b, float x) { float t = (x - a) / (b - a); t = t < 0 ? 0 : t > 1 ? 1 : t; return t * t * (3 - 2 * t); }
@@ -5159,6 +5234,16 @@ static int look_update(void)
     rt_dir_view(to_sun, v);
     memcpy(p->sun, v, sizeof v);
     p->sun[3] = rt_day();
+    if (getenv("HTA_VK_SKY_SUN")) { /* test aid: the sun ahead and high, full day */
+        float sv_[3] = {0.12f, 0.22f, 0.97f}, l_ = sqrtf(sv_[0] * sv_[0] + sv_[1] * sv_[1] + sv_[2] * sv_[2]);
+        for (int c = 0; c < 3; c++) p->sun[c] = sv_[c] / l_;
+        p->sun[3] = 1.0f;
+    }
+    p->sky[0] = look_sky_level() / 5.0f;
+    p->sky[1] = LOOK_SKY_COVER;
+    p->sky[2] = (float)(g_frame_seq % 400000) / 60.0f;
+    p->sky[3] = LOOK_SKY_CLOUD;
+    for (int j = 0; j < 3; j++) for (int c = 0; c < 3; c++) p->wrot[j][c] = g_cam_view[j * 4 + c];
     float up[3] = {0, 1, 0};
     rt_dir_view(up, v);
     memcpy(p->up, v, sizeof v);

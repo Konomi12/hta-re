@@ -1,0 +1,88 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// L3: a better sky (docs/LOOK_PLAN.md). One pass over the sky pixels of the colour buffer, after the scene and
+// before the fog: the game's own sky texture stays; added are the twilight glow, a soft sun disc with halo (only
+// with the sun above the horizon) and a drifting layer of clouds that is fixed in the world. Everything is
+// scaled by the smoothed day factor, so nothing jumps at dusk; the result is a soft shoulder, never above white.
+// `img` is a bit copy of the BGRA colour buffer (read as RGBA: .r is blue).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D depth_tex;
+#ifndef NO_RT
+layout(set = 0, binding = 1, std430) readonly buffer View { vec4 v[]; } view_;
+layout(set = 0, binding = 2, std430) readonly buffer Wall { uint slot[]; } wall;
+layout(set = 0, binding = 3, rgba8) uniform image2D img;
+layout(set = 0, binding = 4, std140) uniform LookBlk {
+#else
+layout(set = 0, binding = 1, rgba8) uniform image2D img;
+layout(set = 0, binding = 2, std140) uniform LookBlk {
+#endif
+    vec4 proj0, proj1, sun, up, nrm, nrm2;
+    vec4 head, head_col, hpos[2], hdir[2], hcos, vcen, vax[3];
+    vec4 sky;      // intensity (level / 5), cloud cover, time (s), cloud opacity
+    vec4 wrot[3];  // rows: world direction of a view-space direction (dot with each row)
+} lk;
+layout(push_constant) uniform PC { float p00, p11, p20, p21, p22, p32, jx, jy; uint w, h, nwall, pad; } pc;
+#include "rt_depth.glsl"
+#ifndef NO_RT
+#include "fx_sky.glsl"
+#else
+bool is_sky(vec3 dir, float z) { return z >= 9.0e4 || z > 1000.0; }
+#endif
+
+float hash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float vnoise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+}
+float fbm(vec2 p) {
+    float a = 0.5, s = 0.0;
+    for (int i = 0; i < 5; i++) { s += a * vnoise(p); p = p * 2.03 + vec2(17.1, 9.2); a *= 0.5; }
+    return s;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.w) || p.y >= int(pc.h)) return;
+    float d = texelFetch(depth_tex, p, 0).r;
+    vec3 dir = ray_dir(p);
+    float z = d < 1.0 ? zview(d) : 1.0e5;
+    if (!is_sky(dir, z)) return;
+    vec3 nd = normalize(dir);
+    vec3 wd = vec3(dot(nd, lk.wrot[0].xyz), dot(nd, lk.wrot[1].xyz), dot(nd, lk.wrot[2].xyz));
+    float day = clamp(lk.sun.w, 0.0, 1.0);
+    float k = lk.sky.x;
+    vec4 c4 = imageLoad(img, p);
+    vec3 col = c4.bgr;
+    float luma = dot(col, vec3(0.299, 0.587, 0.114));
+    float c = dot(nd, lk.sun.xyz);
+    float sy = dot(lk.sun.xyz, lk.up.xyz); // sun height
+    // twilight glow: only while the day factor is moving, along the horizon on the sun's side
+    float twi = 4.0 * day * (1.0 - day);
+    float band = exp(-max(wd.y, 0.0) * 5.0) * smoothstep(-0.4, 0.8, c);
+    vec3 add = vec3(1.0, 0.52, 0.28) * (0.16 * twi * band * k);
+    // sun disc and halo
+    float vis = smoothstep(-0.04, 0.10, sy) * smoothstep(0.05, 0.5, day);
+    float ang = acos(clamp(c, -1.0, 1.0));
+    vec3 scol = mix(vec3(1.0, 0.55, 0.25), vec3(1.0, 0.95, 0.82), smoothstep(0.0, 0.45, sy));
+    float disc = 1.0 - smoothstep(0.011, 0.020, ang);
+    float halo = 0.30 * exp(-ang * 9.0) + 0.07 * exp(-ang * 2.6);
+    add += scol * (disc * 2.5 + halo) * vis * k;
+    // clouds: a plane overhead, projected from the world direction; drifts with the time
+    float h = wd.y;
+    if (h > 0.0 && lk.sky.w > 0.0) {
+        vec2 q = wd.xz / (h + 0.14) * 1.7 + vec2(0.012, 0.007) * lk.sky.z;
+        float n = fbm(q) * 0.7 + 0.3 * fbm(q * 2.7 + 3.1);
+        float cover = lk.sky.y;
+        float dens = smoothstep(1.0 - cover - 0.05, 1.0 - cover + 0.28, n) * smoothstep(0.02, 0.28, h);
+        float lit = mix(0.85, 1.2, smoothstep(-0.6, 1.0, c)) * mix(0.55, 1.0, day);
+        float core = smoothstep(0.35, 1.0, dens); // thick middle: greyer underside, thin rim: bright
+        vec3 white = vec3(0.96, 0.97, 1.0) * mix(vec3(1.0), vec3(1.0, 0.86, 0.72), 1.0 - day);
+        vec3 cc = mix(white * lit, vec3(luma * 1.05 + 0.10) * lit, 0.45 + 0.4 * core) * (1.0 - 0.28 * core);
+        cc = min(cc, vec3(0.97)) * mix(0.35, 1.0, smoothstep(0.0, 0.5, luma * 2.0 + day)); // never brighter than the sky allows at night
+        cc += vec3(1.0, 0.55, 0.3) * (0.10 * twi * smoothstep(0.0, 0.8, c));
+        col = mix(col, cc, min(dens * lk.sky.w * k, 0.92));
+    }
+    vec3 o = 1.0 - (1.0 - col) * exp(-add); // screen-like: never above white
+    imageStore(img, p, vec4(o.bgr, c4.a));
+}

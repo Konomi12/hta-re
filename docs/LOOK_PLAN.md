@@ -219,3 +219,10 @@ gracza, jeśli mają większą część.
 - **Światło w mgle** (`fx_fog.comp`, przebieg 1): 12 kroków wzdłuż promienia do 45 m, wewnątrz stożków, z cieniem RT i fazą Henyeya-Greensteina; subtelne (`LAMP_DENS 0,012`), zależne od poziomu reflektorów; poza pudełkiem pojazdu. Gdy reflektory wyłączone, `lk.head.x = 0` i przebieg niczego nie dodaje.
 - Koszt (RTX 5080, 2560×1418): przebieg reflektorów z RT 0,63–0,65 ms (budżet 0,8); mgła z wiązkami w granicach szumu (scena 4,44–4,55 ms z mgłą i RT). Jasność dusk: +3,8 % (5), +6,3 % (10); przepalone piksele bez zmian (0,00007); migotanie 0,064 → 0,072/0,080.
 
+### L3 — niebo (zrobione)
+- Przebieg compute `fx_sky.comp` (warianty z `fx_sky.glsl` i bez ściany nieba), po scenie, przed reflektorami i mgłą; ruszane są tylko piksele nieba (ściana depth-only / z > 1000 bez RT). Tekstura nieba gry zostaje.
+- Składniki: poświata zmierzchu (proporcjonalna do 4·dzień·(1−dzień), więc zero w południe i w nocy, tylko podczas przejścia), miękka tarcza słońca z halo (tylko gdy słońce nad horyzontem i dzień ≥ ok. 0,05–0,5), chmury z szumu fbm na płaszczyźnie rzutowanej z kierunku świata (macierz widoku przez `wrot` w UBO), przesuwane w czasie świata, jaśniejsze brzegi i szarszy środek, barwione ciepło o zmierzchu. Wszystko przez wygładzony `g_day` (ten sam co w f225544), złożenie „screen”: `1-(1-col)·exp(-add)`, więc nigdy powyżej bieli i bez błysku.
+- Sterowanie: cfg `sky=0..10` (domyślnie 5 na żywo, 0 w odtworzeniach), `HTA_VK_SKY`, pozycja w F1 „Niebo”. Pomoc testowa `HTA_VK_SKY_SUN=1` wstawia słońce przed kamerę (zapisy mają niski horyzont).
+- Wyniki: koszt 0,10 ms (RT) / 0,055 ms (bez RT) przy budżecie 0,2; jazda 120 klatek: przesunięcie średniej jasności +0,43 stałe, zmiana między klatkami ≤0,001 (brak skoków), migotanie 0,067 → 0,069; przepalenia bez zmian. DLSS bez efektów 150/150 identyczne, vk_regress i vk_rt_check PASS, lavapipe z walidacją (RT i bez) 0 błędów, żywy bieg 0 Xid, bez shaderów w zacięciach.
+- Ograniczenie: niebo w zapisach to wąski pas (kamera pozioma), więc chmury widać głównie przy patrzeniu w górę; wygląd tuningowany subtelnie, żeby grze nie szkodzić.
+
