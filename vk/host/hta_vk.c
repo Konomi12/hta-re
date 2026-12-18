@@ -5353,6 +5353,7 @@ static void veh_observe(uint32_t count, const obj_t *vs, const obj_t *decl, int 
     if (!ok) return;
     float d = sqrtf(mv[12] * mv[12] + mv[13] * mv[13] + mv[14] * mv[14]);
     if (mv[14] < 0.5f || d > 40.0f) return;
+    if (getenv("HTA_VK_VEHPROBE") && g_last_frame % 40 == 0) fprintf(stderr, "vehprobe: frame %u tex %08x cls %d %s count %u dist %.1f z %.1f\n", g_last_frame, cur_tex[0], hd_tex_class(cur_tex[0]), hd_tex_name(cur_tex[0]) ? hd_tex_name(cur_tex[0]) : "-", count, d, mv[14]);
     veh_part *vp_ = &g_vp[g_nvp++];
     memcpy(vp_->mv, mv, sizeof mv);
     vp_->count = count;
@@ -5504,6 +5505,7 @@ static int look_update(void)
         static float ramp;
         static uint32_t ramp_seq;
         float want = (g_day >= 0 && look_head_level()) ? 1.0f - smoothstep_f(0.15f, 0.85f, g_day) : 0.0f;
+        if (look_head_level() && getenv("HTA_VK_HEAD_FORCE")) want = 1.0f; /* test aid: lamps on in daylight */
         if (ramp_seq + 1 != g_frame_seq) ramp = want; /* after a break: no fade from an old state */
         ramp_seq = g_frame_seq;
         float step_ = 1.0f / LOOK_HEAD_FADE_FRAMES;
@@ -5522,6 +5524,33 @@ static int look_update(void)
            origin (the model pivot sits towards the rear). Both tests give a confidence; lights fade out when it is low. */
         static veh_t keep;
         static uint32_t keep_seq;
+        /* Which end is the front: ONLY from the vehicle itself, never from the camera. The height profile of the model
+           (the cab is the tall end) is the prior; the way the vehicle actually moves (world position of its origin between
+           frames, against its own length axis) settles it and is remembered while it stands still. */
+        static float macc, wprev[3];
+        static uint32_t wprev_seq;
+        static int mL = -1;
+        if (g_veh.valid) {
+            float wpos[3];
+            for (int j = 0; j < 3; j++) {
+                wpos[j] = 0;
+                for (int c = 0; c < 3; c++) wpos[j] += (g_veh.org[c] - g_cam_view[12 + c]) * g_cam_view[j * 4 + c];
+            }
+            if (mL != g_veh.L || g_frame_seq - wprev_seq > 4) macc = 0, wprev_seq = 0;
+            if (wprev_seq) {
+                float dwv[3] = {wpos[0] - wprev[0], 0.0f, wpos[2] - wprev[2]}; /* horizontal: world y is up */
+                float dl = sqrtf(dwv[0] * dwv[0] + dwv[2] * dwv[2]);
+                if (dl > 8.0f) macc = 0; /* a jump (respawn, other vehicle): forget */
+                else if (dl > 0.04f) {
+                    float fwl[3];
+                    for (int j = 0; j < 3; j++) { fwl[j] = 0; for (int c = 0; c < 3; c++) fwl[j] += g_veh.ax[g_veh.L][c] * g_cam_view[j * 4 + c]; }
+                    float fl = sqrtf(fwl[0] * fwl[0] + fwl[2] * fwl[2]) + 1e-6f;
+                    float al = (dwv[0] * fwl[0] + dwv[2] * fwl[2]) / (dl * fl); /* +1: moving along +L */
+                    if (fabsf(al) > 0.6f) { macc += (al > 0 ? 1.0f : -1.0f) * (dl > 0.15f ? 0.30f : 0.12f); if (macc > 2.0f) macc = 2.0f; if (macc < -2.0f) macc = -2.0f; }
+                }
+            }
+            memcpy(wprev, wpos, sizeof wpos); wprev_seq = g_frame_seq; mL = g_veh.L;
+        }
         if (g_veh.valid) { keep = g_veh; keep_seq = g_frame_seq; }
         float conf = 0.0f, fw[3] = {0, 0, 1}, upv[3] = {0, 1, 0}, side[3] = {1, 0, 0};
         float org[3] = {0, 0, 0}, len_lo = 0, len_hi = 0, up_lo = 0, sd_lo = 0, sd_hi = 0;
@@ -5532,11 +5561,9 @@ static int look_update(void)
             float bu = fabsf(vh->ax[U][0] * v[0] + vh->ax[U][1] * v[1] + vh->ax[U][2] * v[2]);
             float second = ext[U] > ext[S] ? ext[U] : ext[S];
             float lo = vh->lo[L], hi = vh->hi[L];
-            /* camera cue: the chase camera sits behind the vehicle (little weight: it may look from anywhere) */
-            float zh[3] = {-v[0] * v[2], -v[1] * v[2], 1.0f - v[2] * v[2]};
-            float zl = sqrtf(zh[0] * zh[0] + zh[1] * zh[1] + zh[2] * zh[2]) + 1e-6f;
-            float cam = (vh->ax[L][0] * zh[0] + vh->ax[L][1] * zh[1] + vh->ax[L][2] * zh[2]) / zl;
-            float score = -vh->prof / 0.18f + 0.6f * cam; /* the trucks' cab is the tallest end (the buggy is untested) */
+            float pr = -vh->prof / 0.18f; /* the trucks' cab is the tallest end (the buggy is untested) */
+            pr = pr > 1.0f ? 1.0f : pr < -1.0f ? -1.0f : pr;
+            float score = 0.7f * pr + macc; /* motion (up to +-2) outweighs the profile; no camera term at all */
             float sgn = score >= 0 ? 1.0f : -1.0f;
             float far_ = sgn > 0 ? hi : -lo;
             conf = smoothstep_f(1.0f, LOOK_HEAD_CONF_LEN, ext[L] / (second > 0.1f ? second : 0.1f)) * smoothstep_f(0.2f, 0.6f, fabsf(score));
@@ -5575,8 +5602,13 @@ static int look_update(void)
             p->hdir[i][3] = LOOK_HEAD_OUTER;
         }
         p->hcos[0] = LOOK_HEAD_INNER;
-        if (getenv("HTA_VK_HEADLOG"))
-            fprintf(stderr, "lamps: frame %u conf %.2f head %.2f fw (%.2f %.2f %.2f) lamp0 (%.1f %.1f %.1f) lamp1 (%.1f %.1f %.1f) box c (%.1f %.1f %.1f) half %.1f %.1f %.1f ramp %.2f prof %.2f\n", g_last_frame, conf,
+        if (getenv("HTA_VK_HEADLOG") && (!g_live || g_last_frame % 90 == 0)) {
+            float wf[3], wo[3];
+            for (int j = 0; j < 3; j++) { wf[j] = wo[j] = 0; for (int c = 0; c < 3; c++) { wf[j] += fw[c] * g_cam_view[j * 4 + c]; wo[j] += (org[c] - g_cam_view[12 + c]) * g_cam_view[j * 4 + c]; } }
+            fprintf(stderr, "world: frame %u fw (%.2f %.2f) pos (%.2f %.2f) cam fwd (%.2f %.2f)\n", g_last_frame, wf[0], wf[2], wo[0], wo[2], g_cam_view[2], g_cam_view[10]);
+        }
+        if (getenv("HTA_VK_HEADLOG") && (!g_live || g_last_frame % 90 == 0))
+            fprintf(stderr, "lamps: macc %.2f day %.2f valid %d nvp %d frame %u conf %.2f head %.2f fw (%.2f %.2f %.2f) lamp0 (%.1f %.1f %.1f) lamp1 (%.1f %.1f %.1f) box c (%.1f %.1f %.1f) half %.1f %.1f %.1f ramp %.2f prof %.2f\n", macc, g_day, g_veh.valid, g_nvp, g_last_frame, conf,
                     p->head[0], fw[0], fw[1], fw[2], p->hpos[0][0], p->hpos[0][1], p->hpos[0][2], p->hpos[1][0], p->hpos[1][1], p->hpos[1][2],
                     p->vcen[0], p->vcen[1], p->vcen[2], p->vax[0][3], p->vax[1][3], p->vax[2][3], g_look_head_on, keep.prof);
     }
@@ -5659,7 +5691,7 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     }
     if (!ensure_pass()) { frame_skipped_rt++; return; }
     if ((look_head_level() || look_grass_level()) && !ffp_v && cur_ps && !g_post && !g_scene_done && cur_rt == backbuffer_id && g_pass_depth && rs[7] && rs[14] && !rs[27] &&
-        hd_tex_class(cur_tex[0]) == 1)
+        (hd_tex_class(cur_tex[0]) == 1 || getenv("HTA_VK_VEHPROBE")))
         veh_observe(count, vs, decl, indexed, base, start, min_index, num_vertices);
     /* L1: opaque and cut-out scene draws whose texture has a normal map get the relief variant of their pixel shader */
     int nv = 0;
