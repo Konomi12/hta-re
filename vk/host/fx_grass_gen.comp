@@ -10,8 +10,8 @@ layout(set = 0, binding = 1, std430) readonly buffer Idx { uint i[]; } idx;
 layout(set = 0, binding = 2, std430) readonly buffer Geoms { uvec4 g[]; } geoms; // first slot, first index, first triangle, triangles
 layout(set = 0, binding = 3, std430) writeonly buffer Inst { vec4 v[]; } inst;   // 2 vec4 per blade card
 layout(set = 0, binding = 4, std430) buffer Args { uint vcount, icount, first, finst; uint pad[8]; } args;
-layout(set = 0, binding = 5, rgba8) uniform readonly image2D ground; // the scene colour (BGRA bytes read as RGBA)
-layout(set = 0, binding = 6, r32f) uniform readonly image2D roadz;   // view depth of the nearest road strip, 0 = none
+layout(set = 0, binding = 5) uniform sampler2D ground; // the scene colour, read in place
+layout(set = 0, binding = 6, rg32f) uniform readonly image2D masks;  // r: view depth of the nearest road strip (0 = none), g: view depth of the grass tiles (0 = none)
 layout(set = 0, binding = 7, std140) uniform LookBlk {
     vec4 proj0, proj1, sun, up, nrm, nrm2;
     vec4 head, head_col, hpos[2], hdir[2], hcos, vcen, vax[3];
@@ -24,6 +24,17 @@ layout(push_constant) uniform PC { uint ngeom, ntri, maxinst, frame; float p00, 
 
 uint pcg(uint v) { uint s = v * 747796405u + 2891336453u; uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u; return (w >> 22u) ^ w; }
 float rnd(uint v) { return float(pcg(v)) * (1.0 / 4294967296.0); }
+
+// smooth value noise on the world (x, z), stable under any camera move
+float vnoise(vec2 p, uint salt) {
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = rnd(uint(int(i.x)) * 1597334677u ^ uint(int(i.y)) * 3812015801u ^ salt);
+    float b = rnd(uint(int(i.x) + 1) * 1597334677u ^ uint(int(i.y)) * 3812015801u ^ salt);
+    float c = rnd(uint(int(i.x)) * 1597334677u ^ uint(int(i.y) + 1) * 3812015801u ^ salt);
+    float d = rnd(uint(int(i.x) + 1) * 1597334677u ^ uint(int(i.y) + 1) * 3812015801u ^ salt);
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
 
 void main() {
     uint tt = gl_GlobalInvocationID.x;
@@ -56,7 +67,7 @@ void main() {
     ivec3 q = ivec3(floor(wc * 40.0 + 0.5));
     uint seed = pcg(uint(q.x) * 73856093u ^ uint(q.z) * 19349663u ^ uint(q.y) * 83492791u);
     float area = 0.5 * area2;
-    float perm2 = 24.0 * lk.grass.x; // blade cards per square unit at full density
+    float perm2 = 40.0 * lk.grass.x; // blade cards per square unit at full density
     uint kmax = min(uint(ceil(area * perm2)), uint(192.0 * max(lk.grass.x, 1.0)));
     bool box = lk.vax[0].w > 0.0;
     for (uint k = lane; k < kmax; k += 4u) {
@@ -65,10 +76,16 @@ void main() {
         if (a + b > 1.0) { a = 1.0 - a; b = 1.0 - b; }
         vec3 P = v[0] + a * (v[1] - v[0]) + b * (v[2] - v[0]);
         float d = length(P);
-        float keep = 1.0 - smoothstep(0.55 * fade_far, fade_far, d); // share of the blades that stay at this distance
         float r = rnd(s ^ 0x85ebca6bu);
-        float grow = clamp((keep - r) * 5.0, 0.0, 1.0); // a blade grows from nothing before it appears
-        if (grow <= 0.0) continue;
+        float lod = 1.0 + 1.2 * smoothstep(0.15 * fade_far, 0.8 * fade_far, d);
+        float keep = (1.0 - smoothstep(0.55 * fade_far, fade_far, d)) / (lod * lod); // share of the blades that stay at this distance
+        if (keep <= r) continue; // (cheap test first: most far blades end here)
+        vec3 relp = P - lk.cam.xyz;
+        vec2 wp = vec2(dot(relp, lk.wrot[0].xyz), dot(relp, lk.wrot[2].xyz)); // world x, z
+        // clumps: the grass comes in patches with bare ground between them
+        float clump = vnoise(wp * 0.16, 0x1234u) * 0.65 + vnoise(wp * 0.55, 0x5678u) * 0.35;
+        keep *= smoothstep(0.22, 0.38, clump);
+        if (keep <= r) continue;
         // on screen (with a margin)
         float ix = (P.x * pc.p00 + P.z * pc.p20) / P.z, iy = (P.y * pc.p11 + P.z * pc.p21) / P.z;
         if (abs(ix) > 1.08 || abs(iy) > 1.12) continue;
@@ -79,17 +96,37 @@ void main() {
         }
         ivec2 pix = ivec2(int((ix * 0.5 + 0.5) * float(pc.w)), int((0.5 - iy * 0.5) * float(pc.h)));
         pix = clamp(pix, ivec2(0), ivec2(int(pc.w) - 1, int(pc.h) - 1));
-        bool road = false;
-        for (int j = 0; j < 5 && !road; j++) { // the root and four taps around it: nothing on or at the edge of a road
-            ivec2 o = j == 0 ? ivec2(0) : ivec2(((j & 1) == 1 ? 1 : -1) * 4, (j > 2 ? 1 : -1) * 4);
-            float zr = imageLoad(roadz, clamp(pix + o, ivec2(0), ivec2(int(pc.w) - 1, int(pc.h) - 1))).r;
-            if (zr > 0.0 && abs(zr - P.z) < 0.6 + 0.03 * P.z) road = true;
+        // edges: the grass thins and shrinks over ~2.5 m towards roads and the border of the grass tiles; the
+        // distance is read from the two masks on rings around the root, with the ring radii bent by world noise
+        float wob = 0.65 + 0.7 * vnoise(wp * 0.45, 0x9abcu);
+        float pxm = 0.5 * float(pc.w) * pc.p00 / P.z; // pixels per metre at this depth
+        float tol = 0.6 + 0.03 * P.z;
+        float dedge = 9.0;
+        vec2 m0 = imageLoad(masks, pix).rg;
+        if (m0.x > 0.0 && abs(m0.x - P.z) < tol) continue; // on the road itself
+        for (int ring = 0; ring < 3; ring++) {
+            float rm = (0.45 + 0.9 * float(ring)) * wob; // metres
+            for (int j = 0; j < 8; j++) {
+                float ang = 0.7853982 * float(j) + 0.4 * float(ring);
+                ivec2 tp = pix + ivec2(int(round(cos(ang) * rm * pxm)), int(round(sin(ang) * rm * pxm)));
+                if (tp.x < 0 || tp.y < 0 || tp.x >= int(pc.w) || tp.y >= int(pc.h)) continue;
+                vec2 m = imageLoad(masks, tp).rg;
+                bool road = m.x > 0.0 && abs(m.x - P.z) < tol + rm; // along the ground the depth moves with the distance
+                bool off = !(m.y > 0.0); // not the same grass surface: another tile, an object, the sky
+                if (road || off) dedge = min(dedge, rm);
+            }
         }
-        if (road) continue;
-        vec3 gc = imageLoad(ground, pix).bgr;
+        float edge = smoothstep(0.3, 2.2 * wob, dedge);
+        if (edge * keep * 1.2 <= rnd(s ^ 0x3c6ef372u)) continue; // density ramps down to the edge
+        vec3 gc = texelFetch(ground, pix, 0).rgb;
+        float hv = vnoise(wp * 0.9, 0xdef0u), hv2 = vnoise(wp * 0.37, 0x2468u);
+        gc *= vec3(1.0 + 0.16 * (hv - 0.5) + 0.10 * (hv2 - 0.5), 1.0 + 0.12 * (hv2 - 0.5), 1.0 - 0.14 * (hv - 0.5)) * (0.88 + 0.24 * hv2);
+        float hgt = 0.6 + 0.8 * vnoise(wp * 0.7, 0x1357u); // +-40 % per clump
+        float grow = clamp((keep - r) * 5.0, 0.0, 1.0);
+        float size = grow * hgt * (0.9 + 0.2 * rnd(s ^ 0x27d4eb2fu)) * (0.45 + 0.55 * edge) * lod;
         uint slot = atomicAdd(args.icount, 1u);
         if (slot >= pc.maxinst) return;
         inst.v[2u * slot] = vec4(P, rnd(s ^ 0xc2b2ae35u) * 6.2831853);
-        inst.v[2u * slot + 1u] = vec4(gc, grow * (0.75 + 0.5 * rnd(s ^ 0x27d4eb2fu)));
+        inst.v[2u * slot + 1u] = vec4(gc, size);
     }
 }

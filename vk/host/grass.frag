@@ -22,7 +22,7 @@ void main() {
         if (abs(uv.x - cx) < w && 0.5 + r0 * 0.5 > best) { best = 0.5 + r0 * 0.5; shade = 0.85 + 0.3 * r2; }
     }
     if (best == 0.0) discard;
-    float g = mix(0.62, 1.18, uv.y);
+    float g = mix(0.38, 1.18, pow(uv.y, 0.75)); // the foot sinks into the ground colour
     vec3 col = gcol * g * shade;
     float l = dot(col, vec3(0.299, 0.587, 0.114));
     col = mix(vec3(l), col, 1.18); // a little more colour than the ground

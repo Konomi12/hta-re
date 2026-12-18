@@ -4438,14 +4438,14 @@ static void fx_headlight(void)
       the camera motion of the grass from its depth like the rest of the static scene). */
 #define GR_MAXI 262144u
 #define GR_MAXGEOM 4096u
-static VkPipeline g_gr_gen_pipe, g_gr_mask_pipe, g_gr_blade_pipe;
+static VkPipeline g_gr_gen_pipe, g_gr_mask_pipe, g_gr_gmask_pipe, g_gr_blade_pipe;
 static VkPipelineLayout g_gr_gen_layout, g_gr_mask_layout, g_gr_blade_layout;
 static VkDescriptorSet g_gr_gen_set, g_gr_mask_set, g_gr_blade_set;
 static buffer_t g_gr_geoms, g_gr_inst, g_gr_args;
 static image_t g_gr_mask, g_gr_mdepth;
 static uint32_t g_gr_stat_tris, g_gr_stat_inst; /* of the last frame (HTA_VK_GRASSLOG) */
 
-static void gr_graphics(const char *vs_spv, const char *fs_spv, const VkDescriptorType *types, uint32_t n, uint32_t push, VkFormat cfmt,
+static void gr_graphics(const char *vs_spv, const char *fs_spv, const VkDescriptorType *types, uint32_t n, uint32_t push, VkFormat cfmt, VkColorComponentFlags wmask,
                         int depth_stencil, VkCompareOp cmp, VkPipeline *pipe, VkPipelineLayout *layout, VkDescriptorSet *set)
 {
     VkDescriptorSetLayoutBinding b[4];
@@ -4473,7 +4473,7 @@ static void gr_graphics(const char *vs_spv, const char *fs_spv, const VkDescript
     VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
     VkPipelineDepthStencilStateCreateInfo ds = {VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, .depthTestEnable = VK_TRUE,
                                                 .depthWriteEnable = VK_TRUE, .depthCompareOp = cmp};
-    VkPipelineColorBlendAttachmentState cba = {.colorWriteMask = 0xF};
+    VkPipelineColorBlendAttachmentState cba = {.colorWriteMask = wmask};
     VkPipelineColorBlendStateCreateInfo cb = {VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = 1, .pAttachments = &cba};
     VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 2, .pDynamicStates = dyn};
@@ -4493,13 +4493,13 @@ static void gr_graphics(const char *vs_spv, const char *fs_spv, const VkDescript
     CHECK(vkAllocateDescriptorSets(dev, &ai, set));
 }
 
-static void gr_begin(VkImageView cv, VkImageView dv, int clear, uint32_t w, uint32_t h, int stencil)
+static void gr_begin(VkImageView cv, VkImageView dv, int clear, uint32_t w, uint32_t h, int stencil) /* clear: 1 colour, 2 depth */
 {
     VkClearValue cc = {.color = {{0, 0, 0, 0}}}, dc = {.depthStencil = {1.0f, 0}};
     VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = cv, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                                    .loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue = cc};
+                                    .loadOp = (clear & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue = cc};
     VkRenderingAttachmentInfo da = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dv, .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-                                    .loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue = dc};
+                                    .loadOp = (clear & 2) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue = dc};
     VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {w, h}}, .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &ca,
                           .pDepthAttachment = &da, .pStencilAttachment = stencil ? &da : NULL};
     vkCmdBeginRendering(fcb, &ri);
@@ -4533,12 +4533,14 @@ static void fx_grass(void)
     if (!ng || !ntri) return;
     const VkDescriptorType SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, UB = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     if (!g_gr_gen_pipe) {
-        VkDescriptorType tg[8] = {SB, SB, SB, SB, SB, SI, SI, UB};
+        VkDescriptorType tg[8] = {SB, SB, SB, SB, SB, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SI, UB};
         rt_compute("fx_grass_gen.spv", tg, 8, 40, &g_gr_gen_pipe, &g_gr_gen_layout, &g_gr_gen_set, VK_NULL_HANDLE);
         VkDescriptorType tm[2] = {SB, SB};
-        gr_graphics("grass_mask.vert.spv", "grass_mask.frag.spv", tm, 2, 12, VK_FORMAT_R32_SFLOAT, 0, VK_COMPARE_OP_LESS, &g_gr_mask_pipe, &g_gr_mask_layout, &g_gr_mask_set);
+        gr_graphics("grass_mask.vert.spv", "grass_mask.frag.spv", tm, 2, 12, VK_FORMAT_R32G32_SFLOAT, VK_COLOR_COMPONENT_R_BIT, 0, VK_COMPARE_OP_LESS, &g_gr_mask_pipe, &g_gr_mask_layout, &g_gr_mask_set);
+        VkPipelineLayout l2; VkDescriptorSet s2; /* same shaders, writes the green channel (grass tiles) */
+        gr_graphics("grass_mask.vert.spv", "grass_mask.frag.spv", tm, 2, 12, VK_FORMAT_R32G32_SFLOAT, VK_COLOR_COMPONENT_G_BIT, 0, VK_COMPARE_OP_LESS, &g_gr_gmask_pipe, &l2, &s2);
         VkDescriptorType tb[2] = {SB, UB};
-        gr_graphics("grass.vert.spv", "grass.frag.spv", tb, 2, 36, VK_FORMAT_B8G8R8A8_UNORM, 1, VK_COMPARE_OP_LESS_OR_EQUAL, &g_gr_blade_pipe, &g_gr_blade_layout, &g_gr_blade_set);
+        gr_graphics("grass.vert.spv", "grass.frag.spv", tb, 2, 36, VK_FORMAT_B8G8R8A8_UNORM, 0xF, 1, VK_COMPARE_OP_LESS_OR_EQUAL, &g_gr_blade_pipe, &g_gr_blade_layout, &g_gr_blade_set);
         g_gr_inst = make_buffer((VkDeviceSize)GR_MAXI * 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
         g_gr_args = make_buffer(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1);
     }
@@ -4546,7 +4548,7 @@ static void fx_grass(void)
         image_retire(&g_gr_mask);
         image_retire(&g_gr_mdepth);
         VkComponentMapping id = SWZ_ID;
-        g_gr_mask = make_image(VK_FORMAT_R32_SFLOAT, bb_w, bb_h, 1, 0, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+        g_gr_mask = make_image(VK_FORMAT_R32G32_SFLOAT, bb_w, bb_h, 1, 0, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
                                VK_IMAGE_ASPECT_COLOR_BIT, id);
         g_gr_mdepth = make_image(VK_FORMAT_D32_SFLOAT, bb_w, bb_h, 1, 0, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, id);
     }
@@ -4554,7 +4556,7 @@ static void fx_grass(void)
     int timed = g_lt_on > 0 && g_lt_q && !look_head_level() && !look_sky_level(); /* timed as the headlight pass when that is off */
     if (timed) { vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_lt_q, 2); g_lt_head = 1; }
     if (!g_rt_ready) rt_capture_finish(); /* normally done by scene_end already (it copies the indices) */
-    rt_shadow_image();
+    int stage = getenv("HTA_VK_GRASSSTAGE") ? atoi(getenv("HTA_VK_GRASSSTAGE")) : 9; /* profiling: stop after 1 masks, 2 colour, 3 instances */
     float hx = 1.0f / bb_w, hy = -1.0f / bb_h;
     if (g_dlss_on) { hx += 2.0f * g_jx / bb_w; hy -= 2.0f * g_jy / bb_h; }
     /* what the vertex shaders wrote, and the indices, are read by vertex and compute shaders */
@@ -4565,13 +4567,22 @@ static void fx_grass(void)
     to_layout(fcb, &g_gr_mdepth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     rt_ao_write_set(g_gr_mask_set, 0, SB, VK_NULL_HANDLE, g_rt_pos.buf);
     rt_ao_write_set(g_gr_mask_set, 1, SB, VK_NULL_HANDLE, g_rt_idx.buf);
-    gr_begin(g_gr_mask.view, g_gr_mdepth.view, 1, bb_w, bb_h, 0);
-    if (nroad) {
-        vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_gr_mask_pipe);
+    gr_begin(g_gr_mask.view, g_gr_mdepth.view, 3, bb_w, bb_h, 0);
+    for (int pass = 0; pass < 2; pass++) { /* 0: road strips (red), 1: the grass tiles (green), the same view depth */
+        if (pass == 1) {
+            vkCmdEndRendering(fcb);
+            rt_barrier(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
+            gr_begin(g_gr_mask.view, g_gr_mdepth.view, 2, bb_w, bb_h, 0);
+        }
+        if (pass == 0 && !nroad) continue;
+        vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_GRAPHICS, pass ? g_gr_gmask_pipe : g_gr_mask_pipe);
         vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_gr_mask_layout, 0, 1, &g_gr_mask_set, 0, NULL);
         for (uint32_t i = 0; i < g_rt_ngeom; i++) {
             const rt_geom *g = &g_rt_geoms[i];
-            if (!(g->gcls & 2)) continue;
+            if (!(g->gcls & (pass ? 1 : 2))) continue;
             struct { uint32_t slot; float hx, hy; } pm = {g->first_slot, hx, hy};
             vkCmdPushConstants(fcb, g_gr_mask_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pm, &pm);
             vkCmdDraw(fcb, g->nindices, 1, g->first_index, 0);
@@ -4579,12 +4590,10 @@ static void fx_grass(void)
     }
     vkCmdEndRendering(fcb);
     to_layout(fcb, &g_gr_mask, VK_IMAGE_LAYOUT_GENERAL);
+    if (stage == 1) goto fin;
     /* 2. the ground colour and the instances */
-    VkImageCopy ic = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {bb_w, bb_h, 1}};
-    to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    vkCmdCopyImage(fcb, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_shadow_img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
-    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_GENERAL);
+    to_layout(fcb, &color, VK_IMAGE_LAYOUT_GENERAL); /* the generator reads the scene colour in place */
+    if (stage == 2) goto fin;
     uint32_t args0[12] = {12, 0, 0, 0};
     vkCmdUpdateBuffer(fcb, g_gr_args.buf, 0, sizeof args0, args0);
     rt_barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -4594,7 +4603,7 @@ static void fx_grass(void)
     rt_ao_write_set(g_gr_gen_set, 2, SB, VK_NULL_HANDLE, g_gr_geoms.buf);
     rt_ao_write_set(g_gr_gen_set, 3, SB, VK_NULL_HANDLE, g_gr_inst.buf);
     rt_ao_write_set(g_gr_gen_set, 4, SB, VK_NULL_HANDLE, g_gr_args.buf);
-    rt_ao_write_set(g_gr_gen_set, 5, SI, g_shadow_img.view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_gr_gen_set, 5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, color.view, VK_NULL_HANDLE);
     rt_ao_write_set(g_gr_gen_set, 6, SI, g_gr_mask.view, VK_NULL_HANDLE);
     VkDescriptorBufferInfo lbi = {g_look_ubo.buf, 0, sizeof(look_params)};
     VkWriteDescriptorSet wu = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_gr_gen_set, .dstBinding = 7, .descriptorCount = 1, .descriptorType = UB, .pBufferInfo = &lbi};
@@ -4607,6 +4616,7 @@ static void fx_grass(void)
     vkCmdDispatch(fcb, (ntri * 4 + 63) / 64, 1, 1);
     rt_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
                VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+    if (stage == 3) goto fin;
     /* 3. the blades into the scene */
     to_layout(fcb, &color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     to_layout(fcb, di, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
@@ -4620,6 +4630,7 @@ static void fx_grass(void)
     vkCmdPushConstants(fcb, g_gr_blade_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pb, &pb);
     vkCmdDrawIndirect(fcb, g_gr_args.buf, 0, 1, 16);
     vkCmdEndRendering(fcb);
+fin:
     if (timed) vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_lt_q, 3);
 }
 
