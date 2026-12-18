@@ -301,6 +301,7 @@ typedef struct {
     uint32_t w, h, levels, layers;
     VkImageLayout layout;
     VkImageAspectFlags aspect;
+    uint32_t serial; /* unique per image: views cached elsewhere compare this, handles are reused */
 } image_t;
 static image_t g_final; /* DLSS output / post-processing target (output resolution) */
 
@@ -308,6 +309,8 @@ static image_t make_image(VkFormat fmt, uint32_t w, uint32_t h, uint32_t levels,
                           VkImageAspectFlags aspect, VkComponentMapping swz)
 {
     image_t im = {0};
+    static uint32_t serial;
+    im.serial = ++serial;
     im.fmt = fmt;
     im.w = w;
     im.h = h;
@@ -639,6 +642,7 @@ typedef struct {
     uint32_t sf_tex, sf_face, sf_level, sf_w, sf_h, sf_fmt, sf_usage;
     image_t own;          /* standalone render target / depth surface */
     VkImageView att_view; /* single face/level view for attachments */
+    uint32_t att_serial;  /* the texture image att_view was made from */
     /* decl */
     uint8_t decl[64][8];
     int ndecl;
@@ -704,12 +708,14 @@ static buffer_t pool_get(VkDeviceSize size, VkBufferUsageFlags usage)
     return make_buffer((VkDeviceSize)1 << k, usage, 1);
 }
 
+static void buffer_retire(buffer_t *b, VkAccelerationStructureKHR as);
 static void pool_put(buffer_t *b, VkBufferUsageFlags usage, int in_flight)
 {
     if (!b->buf) return;
     int k = pool_bucket_of(b->size);
     pool_bucket *pb = in_flight ? &g_ret_b[k] : &g_free_b[k];
     if (pb->n < POOL_PER) { pb->b[pb->n] = *b; pb->u[pb->n++] = usage; }
+    else if (in_flight) buffer_retire(b, VK_NULL_HANDLE); /* full: destroy, but not under the frame that uses it */
     else free_buffer(b);
     memset(b, 0, sizeof *b);
 }
@@ -727,7 +733,11 @@ static void pool_frame_done(void) /* previous frame finished on the GPU */
 }
 
 /* GPU objects of released D3D objects die only after the frame that may still use them */
-typedef struct { VkImage img; VkImageView v1, v2; VkDeviceMemory mem; VkShaderModule mod; VkPipeline pipe; } dead_t;
+typedef struct {
+    VkImage img; VkImageView v1, v2; VkDeviceMemory mem; VkShaderModule mod; VkPipeline pipe;
+    VkBuffer buf; VkAccelerationStructureKHR as; /* destroyed before mem (the buffer's memory) */
+} dead_t;
+static PFN_vkDestroyAccelerationStructureKHR pfn_as_destroy;
 static dead_t *g_dead;
 static int g_ndead, g_dead_cap;
 static void dead_flush(void) /* call when no frame is in flight */
@@ -737,12 +747,14 @@ static void dead_flush(void) /* call when no frame is in flight */
         if (g_dead[i].v1) vkDestroyImageView(dev, g_dead[i].v1, NULL);
         if (g_dead[i].v2) vkDestroyImageView(dev, g_dead[i].v2, NULL);
         if (g_dead[i].img) vkDestroyImage(dev, g_dead[i].img, NULL);
+        if (g_dead[i].as) pfn_as_destroy(dev, g_dead[i].as, NULL);
+        if (g_dead[i].buf) vkDestroyBuffer(dev, g_dead[i].buf, NULL);
         if (g_dead[i].mem) vkFreeMemory(dev, g_dead[i].mem, NULL);
         if (g_dead[i].mod) vkDestroyShaderModule(dev, g_dead[i].mod, NULL);
     }
     g_ndead = 0;
 }
-static void dead_push(VkImage img, VkImageView v1, VkImageView v2, VkDeviceMemory mem, VkShaderModule mod, VkPipeline pipe)
+static dead_t *dead_slot(void)
 {
     if (g_ndead == g_dead_cap) { /* grow: flushing here would destroy objects the frame being recorded still uses */
         int cap = g_dead_cap ? g_dead_cap * 2 : 16384;
@@ -751,9 +763,22 @@ static void dead_push(VkImage img, VkImageView v1, VkImageView v2, VkDeviceMemor
         g_dead = n;
         g_dead_cap = cap;
     }
-    g_dead[g_ndead].img = img; g_dead[g_ndead].v1 = v1; g_dead[g_ndead].v2 = v2;
-    g_dead[g_ndead].mem = mem; g_dead[g_ndead].mod = mod; g_dead[g_ndead].pipe = pipe;
-    g_ndead++;
+    memset(&g_dead[g_ndead], 0, sizeof g_dead[0]);
+    return &g_dead[g_ndead++];
+}
+static void dead_push(VkImage img, VkImageView v1, VkImageView v2, VkDeviceMemory mem, VkShaderModule mod, VkPipeline pipe)
+{
+    dead_t *d = dead_slot();
+    d->img = img; d->v1 = v1; d->v2 = v2; d->mem = mem; d->mod = mod; d->pipe = pipe;
+}
+/* a buffer (and the acceleration structure living in it) that commands of this frame may still use */
+static void buffer_retire(buffer_t *b, VkAccelerationStructureKHR as)
+{
+    if (b->buf || as) {
+        dead_t *d = dead_slot();
+        d->buf = b->buf; d->mem = b->mem; d->as = as; /* freeing the memory also unmaps it */
+    }
+    memset(b, 0, sizeof *b);
 }
 
 /* An image replaced while a frame is being recorded (size change) may still be used by commands already
@@ -1122,6 +1147,9 @@ static void tex_level(const uint32_t *p, const uint8_t *data, uint32_t n)
     if (g_rt_supported && !level && !face) o->tex_solid = tex_is_solid(o->tex_fmt, data, n, w, h, pitch);
     VkDeviceSize soff = 0;
     int staged = stage_alloc(n, &soff);
+    /* staging full: a buffer of its own. It still has to be recorded into the frame: a separate submit
+       would run before the layout change this frame recorded for a new image, and be discarded by it */
+    int framed = staged || fcb;
     buffer_t st = staged ? g_stage : make_buffer(n, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1);
     memcpy((char *)st.map + soff, data, n);
     uint32_t row_texels = fi.block_bytes ? pitch / fi.block_bytes * 4 : pitch / fi.texel_bytes;
@@ -1134,8 +1162,8 @@ static void tex_level(const uint32_t *p, const uint8_t *data, uint32_t n)
     (void)ew; (void)eh;
     VkBufferImageCopy c = {.bufferOffset = soff, .bufferRowLength = row_texels, .bufferImageHeight = 0,
                            .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, face, 1}, .imageExtent = {mw, mh, 1}};
-    if (staged) end_pass(); /* transfers are recorded outside dynamic rendering */
-    VkCommandBuffer cb = staged ? fcb : begin_once();
+    if (framed) end_pass(); /* transfers are recorded outside dynamic rendering */
+    VkCommandBuffer cb = framed ? fcb : begin_once();
     VkImageMemoryBarrier2 b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
                                .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
@@ -1148,7 +1176,8 @@ static void tex_level(const uint32_t *p, const uint8_t *data, uint32_t n)
     b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     vkCmdPipelineBarrier2(cb, &di);
-    if (!staged) { end_once(cb); free_buffer(&st); }
+    if (!framed) { end_once(cb); free_buffer(&st); }
+    else if (!staged) buffer_retire(&st, VK_NULL_HANDLE);
     if (!level && !face) {
         hd_drop(o); /* new contents: whatever replaced the old ones no longer fits */
         if (g_hd_on && !o->is_rt && o->tex_kind == 0) {
@@ -1507,9 +1536,27 @@ static int g_mv_cleared; /* g_mv was cleared this frame */
 static uint32_t pass_rt, pass_ds; /* targets of the active dynamic-rendering pass */
 static uint32_t pass_w, pass_h;
 
+static void surface_retire(obj_t *o)
+{
+    if (o->own.img) dead_push(o->own.img, o->own.view, o->att_view, o->own.mem, VK_NULL_HANDLE, VK_NULL_HANDLE);
+    else if (o->att_view) dead_push(VK_NULL_HANDLE, o->att_view, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
+    memset(&o->own, 0, sizeof o->own);
+    o->att_view = VK_NULL_HANDLE;
+    o->att_serial = 0;
+}
+
 static void def_surface(const uint32_t *p)
 {
     obj_t *o = get_obj(p[0], 7, 1);
+    if ((o->own.img || o->att_view) && (o->sf_tex != p[1] || o->sf_face != p[2] || o->sf_level != p[3] || o->sf_w != p[4] ||
+                                        o->sf_h != p[5] || o->sf_fmt != p[6] || o->sf_usage != p[7])) {
+        /* the game released the surface and got another one at the same address: the old image must not
+           stand in for it (a colour image bound as depth faults the GPU) */
+        fprintf(stderr, "surface %08x redefined at frame %u: tex %08x %ux%u fmt %u usage %u -> tex %08x %ux%u fmt %u usage %u\n", p[0],
+                g_last_frame, o->sf_tex, o->sf_w, o->sf_h, o->sf_fmt, o->sf_usage, p[1], p[4], p[5], p[6], p[7]);
+        if (fcb) end_pass();
+        surface_retire(o);
+    }
     o->sf_tex = p[1]; o->sf_face = p[2]; o->sf_level = p[3];
     o->sf_w = p[4]; o->sf_h = p[5]; o->sf_fmt = p[6]; o->sf_usage = p[7];
 }
@@ -1526,13 +1573,19 @@ static image_t *color_target(uint32_t id, VkImageView *view)
     if (sf->sf_tex) {
         obj_t *t = get_obj(sf->sf_tex, 3, 0);
         if (!t || !t->has_img || !t->is_rt) return NULL;
+        if (sf->att_view && sf->att_serial != t->img.serial) surface_retire(sf); /* the texture got a new image */
         if (!sf->att_view) {
+            sf->att_serial = t->img.serial;
             VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = t->img.img, .viewType = VK_IMAGE_VIEW_TYPE_2D,
                                         .format = t->img.fmt, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, sf->sf_level, 1, sf->sf_face, 1}};
             CHECK(vkCreateImageView(dev, &vi, NULL, &sf->att_view));
         }
         *view = sf->att_view;
         return &t->img;
+    }
+    if (sf->own.img && sf->own.aspect != VK_IMAGE_ASPECT_COLOR_BIT) {
+        fprintf(stderr, "surface %08x: depth surface bound as colour target (frame %u)\n", id, g_last_frame);
+        surface_retire(sf);
     }
     if (!sf->own.img) {
         VkComponentMapping id0 = SWZ_ID;
@@ -1548,6 +1601,10 @@ static image_t *depth_target(uint32_t id)
 {
     obj_t *sf = get_obj(id, 7, 0);
     if (!sf) return NULL;
+    if (sf->own.img && !(sf->own.aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) {
+        fprintf(stderr, "surface %08x: colour surface bound as depth target (frame %u)\n", id, g_last_frame);
+        surface_retire(sf);
+    }
     if (!sf->own.img) {
         VkComponentMapping id0 = SWZ_ID;
         /* D3D's D24S8 -> depth + 8-bit stencil (the target contour is masked with stencil) */
@@ -1964,7 +2021,7 @@ static void fsr_run(uint32_t w, uint32_t h)
 static int g_dlss_on;          /* DLSS active for the current frame */
 static int g_mv_ready;         /* this frame's motion vectors are complete (per object + camera) */
 static int g_post;             /* past the DLSS point: the back buffer is g_final (output resolution) */
-static VkImage g_depth_view_img;
+static uint32_t g_depth_view_serial;
 static VkImageView g_depth_view;
 static float g_jx, g_jy;       /* jitter of this frame in render pixels (x right, y down) */
 /* g_dlss_index: declared at the top */
@@ -2190,12 +2247,12 @@ static void mv_finish(void)
     mv_init();
     if (g_dlss_on) dlss_images();
     else mv_image();
-    if (g_depth_view_img != di->img) {
+    if (g_depth_view_serial != di->serial) {
         if (g_depth_view) dead_push(VK_NULL_HANDLE, g_depth_view, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
         VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = di->img, .viewType = VK_IMAGE_VIEW_TYPE_2D,
                                     .format = di->fmt, .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
         CHECK(vkCreateImageView(dev, &vi, NULL, &g_depth_view));
-        g_depth_view_img = di->img;
+        g_depth_view_serial = di->serial;
     }
     /* camera motion vectors from depth */
     float vp[16], inv[16];
@@ -2504,7 +2561,7 @@ static VkPipeline g_pts_pipe;
 static VkPipelineLayout g_pts_layout;
 static VkDescriptorSet g_pts_set;
 static buffer_t g_pts_out, g_pts_color;
-static VkImage g_pts_depth_img;
+static uint32_t g_pts_depth_serial;
 static VkImageView g_pts_depth_view;
 static VkSampler g_pts_sampler;
 
@@ -2520,12 +2577,12 @@ static VkSampler rt_sampler(void)
 /* depth-aspect view of the scene depth buffer for sampling in compute */
 static VkImageView rt_depth_view(image_t *di)
 {
-    if (g_pts_depth_img != di->img) {
+    if (g_pts_depth_serial != di->serial) {
         if (g_pts_depth_view) dead_push(VK_NULL_HANDLE, g_pts_depth_view, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE);
         VkImageViewCreateInfo vi = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = di->img, .viewType = VK_IMAGE_VIEW_TYPE_2D,
                                     .format = di->fmt, .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
         CHECK(vkCreateImageView(dev, &vi, NULL, &g_pts_depth_view));
-        g_pts_depth_img = di->img;
+        g_pts_depth_serial = di->serial;
     }
     return g_pts_depth_view;
 }
@@ -2911,7 +2968,6 @@ static buffer_t g_rt_stats;    /* shadow pass: pixels whose ray hit the candidat
 static uint32_t g_rt_max_geoms, g_rt_max_prims; /* device limits */
 static uint32_t g_rt_as_geoms, g_rt_as_tris, g_rt_as_dropped;
 static PFN_vkCreateAccelerationStructureKHR pfn_as_create;
-static PFN_vkDestroyAccelerationStructureKHR pfn_as_destroy;
 static PFN_vkGetAccelerationStructureBuildSizesKHR pfn_as_sizes;
 static PFN_vkCmdBuildAccelerationStructuresKHR pfn_as_build;
 static PFN_vkGetAccelerationStructureDeviceAddressKHR pfn_as_address;
@@ -3016,8 +3072,8 @@ static void rt_as_reserve(rt_as *a, VkAccelerationStructureTypeKHR type, VkDevic
     if (a->as && a->buf.size >= size) return;
     VkDeviceSize cap = a->buf.size * 2 > size + size / 2 ? a->buf.size * 2 : size + size / 2;
     cap = (cap + 65535) & ~(VkDeviceSize)65535;
-    if (a->as) pfn_as_destroy(dev, a->as, NULL);
-    free_buffer(&a->buf);
+    buffer_retire(&a->buf, a->as);
+    a->as = VK_NULL_HANDLE;
     a->buf = make_buffer(cap, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, 0);
     VkAccelerationStructureCreateInfoKHR ci = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR, .buffer = a->buf.buf, .size = cap, .type = type};
     CHECK(pfn_as_create(dev, &ci, NULL, &a->as));
@@ -3032,7 +3088,7 @@ static VkDeviceAddress rt_scratch(VkDeviceSize size)
     if (g_rt_scratch.size < size + al) {
         VkDeviceSize cap = g_rt_scratch.size * 2 > (size + al) + (size + al) / 2 ? g_rt_scratch.size * 2 : (size + al) + (size + al) / 2;
         cap = (cap + 65535) & ~(VkDeviceSize)65535;
-        free_buffer(&g_rt_scratch);
+        buffer_retire(&g_rt_scratch, VK_NULL_HANDLE);
         g_rt_scratch = make_buffer(cap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, 0);
         fprintf(stderr, "rt: scratch buffer %.1f MB\n", cap / 1048576.0);
     }

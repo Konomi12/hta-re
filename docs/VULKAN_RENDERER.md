@@ -304,7 +304,53 @@ czekają na blokadę nagrywarki. Podgląd klatki: `HTA_VK_SNAP=<co ile klatek>` 
 - Zmiana kierunku słońca musi utrzymać się 8 klatek; potem efekty wygasają ze starym kierunkiem i
   pojawiają się z nowym (po 60 klatek). Snopy po przerwie (wczytanie, menu) też narastają przez 60 klatek.
 
-### Awaria Xid 69 na pierwszej klatce z RT (9c35d01, na żywo)
+### Awaria Xid 69 na pierwszej klatce z RT — analiza (etap X)
+
+- **Sygnatura**: `Class ce97 Offset 0fe8`. W plikach klas sterownika (`/usr/src/nvidia-*/…/cl9097.h`, `clc597.h`)
+  `0x0fe8` to `SET_ZT_FORMAT` — metoda ustawiająca **format celu głębi** przy `vkCmdBeginRendering`. Błąd
+  klasy (ErrorCode 5, wartość spoza listy formatów Z) oznacza, że sterownik dostał jako głębię obraz o złym
+  formacie (kolorowy) albo zniszczony, zawieszony przez przestarzały widok. Punkt kontrolny „HD textures
+  uploaded" jest zgodny: pierwsze `BeginRendering` w klatce jest zaraz po nim. Nie jest to więc błąd AS/BLAS ani
+  RT (te przebiegi są później w buforze).
+- **Wykryte zagrożenia** (każde usunięte):
+  1. *Ponowne użycie adresu powierzchni.* Proxy nigdy nie widzi zwolnienia powierzchni samodzielnej
+     (render target/głębia; `hook_rel_surf` nie jest używany) i `send_surface()` opisywał powierzchnię raz.
+     Gdy gra zwolniła np. kolorową 256×256 i dostała pod tym adresem głębię 512×512 (pierwsze klatki
+     rozgrywki tworzą ich kilka), host dalej miał stary obraz: kolorowy obraz jako głębia (symulacja:
+     61 błędów walidacji `VUID-VkRenderingInfo-pDepthAttachment-06088` na starym hoście, 0 na nowym).
+     Teraz proxy porównuje opis (rozmiar, format, użycie, kontener) przy każdym użyciu i wysyła
+     `ST_DEF_SURFACE` ponownie; host przy zmianie wycofuje obraz i widok (`surface_retire`) i pisze
+     `surface … redefined`. W 13 przebiegach na żywo ten komunikat pojawił się w 8 (po razie) — zawsze przy
+     powierzchni 640×354 ze zmienioną teksturą-kontenerem (klatki 4397–9247), czyli widok `att_view` starego,
+     już zniszczonego obrazu faktycznie zostawał w użyciu. Dodatkowo `color_target()`/`depth_target()` same
+     sprawdzają aspekt obrazu (kolorowy jako głębia lub odwrotnie → log i nowy obraz), a widok atrybutu
+     pamięta numer seryjny obrazu tekstury.
+  2. *Uchwyt Vulkana użyty ponownie po zniszczeniu*: widoki głębi hosta (`g_depth_view`, `g_pts_depth_view`)
+     były zapamiętane po uchwycie obrazu; nowy obraz mógł dostać ten sam uchwyt. Teraz klucz to numer seryjny
+     (`image_t.serial`).
+  3. *Natychmiastowe niszczenie*: `rt_as_reserve()` (BLAS/TLAS), `rt_scratch()` i przepełnione kubełki puli
+     buforów (`pool_put`, 512 sztuk — przy ładowaniu poziomu) niszczyły zasoby, których mogła jeszcze używać
+     nagrywana klatka. Idą teraz przez listę martwych (`buffer_retire`, `dead_t` ma `VkBuffer` i
+     `VkAccelerationStructureKHR`).
+  4. `tex_level()` przy pełnym buforze staging robił osobny submit, który wykonywał się **przed** zmianą
+     layoutu nagraną w klatce dla nowego obrazu (i był przez nią odrzucany). Zapis idzie teraz do bufora
+     komend klatki z własnym buforem staging na liście martwych.
+- **Sprawdzone i bez zarzutu**: klatki są czekane w całości przed `begin_frame` (jeden bufor komend klatki,
+  `begin_once`/`end_once` czekają na własnym fence), AS nie jest używana w nagrywanej klatce przed
+  `rt_build()`, zestawy deskryptorów TLAS i bufory są zapisywane przed użyciem, `hd_apply` mieści się w
+  `c[16]` (≤12 poziomów) i w buforze 24 MB.
+- **Wynik**: na starym i nowym hoście w tej sesji awaria się **nie odtworzyła** (12/12 bez Xid na hoście z
+  HEAD, więc nie udało się udowodnić przyczyny przebiegiem „przed" — przy częstości 2/9 szansa na 12 czystych
+  przebiegów to ok. 5 %); zagrożenie z punktu 1 pokazano walidacją na zmutowanym strumieniu (`out/…`
+  `start_stream`, `SET_DS` na powierzchnię kolorową). Po zmianach: 13/13 przebiegów na żywo bez Xid (z
+  nowym proxy) i 10/10 ze starym proxy i nowym hostem; `vk_regress.sh`, `vk_rt_check.sh` PASS, DLSS z RT
+  wyłączonym bajt w bajt jak przed zmianą (`HTA_VK_DLSSTEST`, 5 plików).
+- Pozostałe ryzyko: proxy nadal nie zgłasza zwolnienia powierzchni samodzielnych; nowy obiekt innego rodzaju
+  (np. tekstura) pod adresem dawnej powierzchni samodzielnej nie dostałby opisu — wymaga osobnej poprawki
+  w `send_tex`/`send_vb`.
+
+### Awaria Xid 69 na pierwszej klatce z RT (9c35d01, na żywo) — wcześniejsze ustalenia
+
 
 - Jeden raz: `VK_ERROR_DEVICE_LOST` w klatce 1365, punkty kontrolne tylko „frame begin”, Class ce97,
   offset 0fe8 — ta sama sygnatura co dwie awarie sprzed 9c35d01. **Przyczyny nie ustalono**: nie

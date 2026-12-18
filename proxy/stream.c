@@ -115,6 +115,7 @@ typedef struct {
     int idx;            /* position in g_objs */
     uint32_t kind;      /* host object kind, 0 = unknown yet */
     void *container;    /* surfaces: owning texture */
+    uint32_t sdesc[4];  /* surfaces: width, height, format, usage as sent */
     int dead;           /* released by the game but maybe still bound: destroyed once unbound */
 } objinfo;
 static objinfo **g_objs;   /* all objects (stable pointers) */
@@ -641,9 +642,27 @@ static void send_surface(IDirect3DSurface9 *sf)
 {
     if (!sf) return;
     objinfo *o = find_obj(sf, 1);
-    if (o->sent) return;
     D3DSURFACE_DESC d;
     IDirect3DSurface9_GetDesc(sf, &d);
+    if (o->sent && o->kind != 7) { /* a released object's address, now a surface */
+        forget_obj(sf);
+        o = find_obj(sf, 1);
+    }
+    if (o->sent) {
+        /* Standalone surfaces are never seen being released (below: obj_released), so the game can
+           free one and get a different surface at the same address. The host would keep the old image
+           - a colour target bound as depth faults the GPU. Compare what was sent with what is there. */
+        int same = o->sdesc[0] == d.Width && o->sdesc[1] == d.Height && o->sdesc[2] == (uint32_t)d.Format &&
+                   o->sdesc[3] == d.Usage;
+        if (same) {
+            void *c = NULL;
+            if (SUCCEEDED(IDirect3DSurface9_GetContainer(sf, &IID_HTA_Tex9, &c)) && c) IUnknown_Release((IUnknown *)c);
+            else if (SUCCEEDED(IDirect3DSurface9_GetContainer(sf, &IID_HTA_Cube9, &c)) && c) IUnknown_Release((IUnknown *)c);
+            else c = NULL;
+            if (c == o->container) return;
+        }
+        /* described again below; the host replaces its image */
+    }
     uint32_t tex = 0, face = 0, level = 0;
     IDirect3DTexture9 *t = NULL;
     IDirect3DCubeTexture9 *ct = NULL;
@@ -675,6 +694,7 @@ static void send_surface(IDirect3DSurface9 *sf)
     }
     REC(ST_DEF_SURFACE, (uint32_t)(uintptr_t)sf, tex, face, level, d.Width, d.Height, d.Format, d.Usage);
     o->kind = 7;
+    o->sdesc[0] = d.Width; o->sdesc[1] = d.Height; o->sdesc[2] = (uint32_t)d.Format; o->sdesc[3] = d.Usage;
     o->container = (void *)(uintptr_t)tex;
     o->sent = 1;
 }
