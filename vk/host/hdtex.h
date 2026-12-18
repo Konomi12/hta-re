@@ -27,5 +27,7 @@ void hd_submit(uint32_t id, uint32_t gen, uint32_t fmt, uint32_t w, uint32_t h, 
 /* the next finished replacement if it is at most max_bytes; wait: block while work is outstanding */
 int hd_poll(hd_result *r, size_t max_bytes, int wait);
 int hd_busy(void); /* jobs or results outstanding */
+/* 1 if the texture (object id) was hashed as a vehicle texture (models/vehicles in the manifest), else 0 or not yet known */
+int hd_tex_class(uint32_t id);
 void hd_get_counts(hd_counts *c);
 #endif

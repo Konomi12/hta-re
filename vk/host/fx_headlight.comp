@@ -1,0 +1,51 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+// L2: the player's headlights as two real spot lights (docs/LOOK_PLAN.md). One pass over the colour buffer
+// after the scene (before the fog): the view-space position and normal come from the depth buffer, the
+// albedo is taken to be the colour the game drew, so the light multiplies it. The cones are made on the
+// CPU (look_update) in view space. `img` is a bit copy of the BGRA colour buffer (read as RGBA: .r is blue).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D depth_tex;
+layout(set = 0, binding = 1, rgba8) uniform image2D img;
+layout(set = 0, binding = 2, std140) uniform LookBlk {
+    vec4 proj0, proj1, sun, up, nrm, nrm2;
+    vec4 head;          // intensity (0 = off), tan of the inner angle unused, range, ambient lift
+    vec4 head_col;      // colour
+    vec4 hpos[2];       // view space apex
+    vec4 hdir[2];       // view space unit direction, w = cos of the outer angle
+    vec4 hcos;          // x = cos of the inner angle
+} lk;
+layout(push_constant) uniform PC { float p00, p11, p20, p21, p22, p32, jx, jy; uint w, h; } pc;
+#include "rt_depth.glsl"
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (p.x >= int(pc.w) || p.y >= int(pc.h)) return;
+    float d = texelFetch(depth_tex, p, 0).r;
+    if (!(d < 1.0)) return;
+    vec3 P = ray_dir(p) * zview(d);
+    vec3 N = depth_normal(p, P);
+    if (dot(N, N) == 0.0) N = normalize(-P);
+    float lit = 0.0;
+    for (int i = 0; i < 2; i++) {
+        vec3 L = lk.hpos[i].xyz - P;
+        float dist = length(L);
+        L /= dist;
+        float cs = dot(-L, lk.hdir[i].xyz);
+        float cone = smoothstep(lk.hdir[i].w, lk.hcos.x, cs);
+        float att = 1.0 / (1.0 + 0.05 * dist + 0.004 * dist * dist);
+        att *= 1.0 - smoothstep(0.6 * lk.head.z, lk.head.z, dist);
+        att *= smoothstep(1.2, 4.5, dist); // not the vehicle's own bumper and fenders right at the lamps
+        float nl = max(dot(N, L), 0.0) * 0.85 + 0.15; // a little wrap: grass and rough ground
+        lit += cone * att * nl;
+    }
+    if (lit <= 0.0) return;
+    vec4 c = imageLoad(img, p);
+    vec3 col = c.bgr;
+    vec3 add = col * (lk.head_col.rgb * (lit * lk.head.x)) + lk.head_col.rgb * (lit * lk.head.w); // albedo lit, plus a faint veil on black
+    vec3 o = col + add;
+    // soft shoulder: no clipping to white
+    vec3 over = max(o - 0.78, 0.0);
+    o = min(o, vec3(0.78)) + 0.22 * (1.0 - exp(-over / 0.22));
+    imageStore(img, p, vec4(o.bgr, c.a));
+}

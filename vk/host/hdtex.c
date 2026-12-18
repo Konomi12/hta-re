@@ -178,6 +178,53 @@ static int in_list(const uint64_t *l, size_t n, uint64_t h)
     return 0;
 }
 
+/* texture classes for the host (L2: which draws are vehicles): hashes of out/texrep/manifest.tsv files under models/vehicles,
+   and a table texture id -> class filled by the worker for every texture it hashes */
+static uint64_t *g_veh;
+static size_t g_nveh;
+#define CLS_SLOTS 8192
+static struct { uint32_t id; uint8_t cls; } g_cls[CLS_SLOTS];
+
+static void veh_load(const char *root)
+{
+    char path[1300];
+    snprintf(path, sizeof path, "%s/out/texrep/manifest.tsv", root);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[2048];
+    while (fgets(line, sizeof line, f)) {
+        if (strspn(line, "0123456789abcdef") != 16) continue;
+        char *last = strrchr(line, '\t');
+        if (!last || strncmp(last + 1, "models/vehicles", 15)) continue;
+        g_veh = realloc(g_veh, (g_nveh + 1) * sizeof *g_veh);
+        g_veh[g_nveh++] = strtoull(line, NULL, 16);
+    }
+    fclose(f);
+}
+
+static void cls_set(uint32_t id, int cls)
+{
+    pthread_mutex_lock(&g_mx);
+    uint32_t i = (id >> 3) * 2654435761u & (CLS_SLOTS - 1);
+    for (int k = 0; k < 64 && g_cls[i].id && g_cls[i].id != id; k++) i = (i + 1) & (CLS_SLOTS - 1);
+    g_cls[i].id = id;
+    g_cls[i].cls = (uint8_t)cls;
+    pthread_mutex_unlock(&g_mx);
+}
+
+int hd_tex_class(uint32_t id)
+{
+    int c = 0;
+    pthread_mutex_lock(&g_mx);
+    uint32_t i = (id >> 3) * 2654435761u & (CLS_SLOTS - 1);
+    for (int k = 0; k < 64 && g_cls[i].id; k++) {
+        if (g_cls[i].id == id) { c = g_cls[i].cls; break; }
+        i = (i + 1) & (CLS_SLOTS - 1);
+    }
+    pthread_mutex_unlock(&g_mx);
+    return c;
+}
+
 static void known_add(uint64_t h)
 {
     if (g_nknown == g_capknown) {
@@ -343,6 +390,7 @@ static res_t *run_job(const job_t *j)
     uint64_t hash = fnv1a64(fnv1a64(0xcbf29ce484222325ull, head, sizeof head), j->data, (size_t)j->row * j->rows);
     static int log = -1;
     if (log < 0) log = getenv("HTA_VK_HDLOG") != NULL;
+    cls_set(j->id, in_list(g_veh, g_nveh, hash) ? 1 : 0);
     if (in_list(g_excl, g_nexcl, hash)) {
         if (log) fprintf(stderr, "hdtex: %016llx %ux%u excluded\n", (unsigned long long)hash, j->w, j->h);
         pthread_mutex_lock(&g_mx);
@@ -451,6 +499,7 @@ void hd_start(const char *root, int dump)
     char path[1300];
     snprintf(path, sizeof path, "%s/out/texrep/exclude.txt", g_root);
     read_hashes(path, excl_add);
+    veh_load(g_root);
     if (dump) {
         snprintf(path, sizeof path, "%s/out/texrep/manifest.tsv", g_root);
         read_hashes(path, known_add);

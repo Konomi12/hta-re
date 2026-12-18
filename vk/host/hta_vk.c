@@ -53,14 +53,21 @@ typedef struct {
     int grade_str;  /* its strength 0..10 */
     int hdtex;      /* HD textures (read at startup) */
     int nrm;        /* L1: relief from normal maps 0..10 (0 off, 5 = the maps as made); the maps are read at startup */
+    int head;       /* L2: headlights 0..10 (0 off); lit when the sun is low */
 } hta_settings;
-static hta_settings g_set = {1, 0, 2, 0, 0, 0, 5, 0, 5, 6, 0, 0, 5, 0, 0}; /* fog, grading and HD textures off until the settings are loaded: replays stay as before */
+static hta_settings g_set = {1, 0, 2, 0, 0, 0, 5, 0, 5, 6, 0, 0, 5, 0, 0, 0}; /* fog, grading and HD textures off until the settings are loaded: replays stay as before */
 #define FOG_DEFAULT 4
 enum { GRADE_OFF, GRADE_NATURAL, GRADE_WARM, GRADE_COOL, GRADE_FILE, GRADE_COUNT };
 #define GRADE_DEFAULT GRADE_NATURAL
 #define HDTEX_DEFAULT 1
 #define NRM_DEFAULT 5
+#define HEAD_DEFAULT 5
 static int look_nrm_level(void);
+static void relief_prebuild(const char *sbase);
+static void relief_prebuild_all(void);
+static int look_head_level(void);
+static int look_any(void);
+static int look_update(void);
 #define RT_MODES 3
 static const char *k_rt[RT_MODES] = {"wyl.", "cienie", "cienie + AO"};
 static const float k_scale[5] = {1.0f, 0.667f, 0.58f, 0.5f, 0.333f};
@@ -1259,6 +1266,7 @@ static void def_shader(uint32_t id, int ps, const void *code, uint32_t n)
         if (system(cmd) != 0) { fprintf(stderr, "shader %s failed to translate\n", base); return; }
         g_t_shader += now_s() - t0;
     }
+    if (ps && look_nrm_level()) relief_prebuild(base); /* cached: no cost; new: with the base shader, not at the first draw */
     size_t sn;
     uint32_t *spv = read_file(path, &sn);
     if (!spv) return;
@@ -1731,28 +1739,35 @@ static void ensure_color(void)
 /* HTA_VK_LOOKTIME=1: GPU time from the start of the frame to the end of the scene (every scene draw), averaged over the replay */
 static VkQueryPool g_lt_q;
 static int g_lt_armed, g_lt_on = -1;
-static double g_lt_sum, g_lt_period;
+static double g_lt_sum, g_lt_period, g_lt_hsum;
+static unsigned g_lt_hn;
+static int g_lt_head;
 static unsigned g_lt_n;
 static void look_time_begin(void)
 {
     if (g_lt_on < 0) g_lt_on = getenv("HTA_VK_LOOKTIME") != NULL;
     if (!g_lt_on) return;
     if (!g_lt_q) {
-        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2};
+        VkQueryPoolCreateInfo qi = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 4};
         CHECK(vkCreateQueryPool(dev, &qi, NULL, &g_lt_q));
         VkPhysicalDeviceProperties pp;
         vkGetPhysicalDeviceProperties(phys, &pp);
         g_lt_period = pp.limits.timestampPeriod;
     }
     if (g_lt_armed) { /* the previous frame has completed */
-        uint64_t t[2];
-        if (vkGetQueryPoolResults(dev, g_lt_q, 0, 2, sizeof t, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && g_last_frame > 3) {
+        uint64_t t[4] = {0};
+        if (vkGetQueryPoolResults(dev, g_lt_q, 0, 2, 16, t, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && g_last_frame > 3) {
             g_lt_sum += (t[1] - t[0]) * g_lt_period * 1e-6;
             g_lt_n++;
+            if (g_lt_head && vkGetQueryPoolResults(dev, g_lt_q, 2, 2, 16, t + 2, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
+                g_lt_hsum += (t[3] - t[2]) * g_lt_period * 1e-6;
+                g_lt_hn++;
+            }
         }
+        g_lt_head = 0;
     }
     g_lt_armed = 0;
-    vkCmdResetQueryPool(fcb, g_lt_q, 0, 2);
+    vkCmdResetQueryPool(fcb, g_lt_q, 0, 4);
     vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_lt_q, 0);
 }
 static void look_time_end(void)
@@ -1931,6 +1946,7 @@ static void settings_load(void)
     g_set.grade = GRADE_DEFAULT;
     g_set.hdtex = HDTEX_DEFAULT;
     g_set.nrm = NRM_DEFAULT;
+    g_set.head = HEAD_DEFAULT;
     char path[1024];
     settings_path(path, sizeof path);
     FILE *f = fopen(path, "r");
@@ -1953,6 +1969,7 @@ static void settings_load(void)
         else if (sscanf(line, "grade=%d", &v) == 1) g_set.grade = v < 0 || v >= GRADE_COUNT ? GRADE_OFF : v;
         else if (sscanf(line, "hdtex=%d", &v) == 1) g_set.hdtex = v != 0;
         else if (sscanf(line, "nrm=%d", &v) == 1) g_set.nrm = v < 0 ? 0 : v > 10 ? 10 : v;
+        else if (sscanf(line, "head=%d", &v) == 1) g_set.head = v < 0 ? 0 : v > 10 ? 10 : v;
         else if (sscanf(line, "grade_str=%d", &v) == 1) g_set.grade_str = v < 0 ? 0 : v > 10 ? 10 : v;
     }
     fclose(f);
@@ -1973,7 +1990,7 @@ static void settings_save(void)
     fprintf(f, "upscaler=%d\nquality=%d\nsharpness=%d\nvsync=%d\nfullscreen=%d\nfps_limit=%d\npad_sens=%d\n", g_set.upscaler, g_set.quality,
             g_set.sharpness, g_set.vsync, g_set.fullscreen, g_set.fps_limit, g_set.pad_sens);
     fprintf(f, "rt=%d\nrt_shadow=%d\nrt_ao=%d\nfog=%d\n", g_set.rt, g_set.rt_shadow, g_set.rt_ao, g_set.fog);
-    fprintf(f, "grade=%d\ngrade_str=%d\nhdtex=%d\nnrm=%d\n", g_set.grade, g_set.grade_str, g_set.hdtex, g_set.nrm);
+    fprintf(f, "grade=%d\ngrade_str=%d\nhdtex=%d\nnrm=%d\nhead=%d\n", g_set.grade, g_set.grade_str, g_set.hdtex, g_set.nrm, g_set.head);
     if (ow) fprintf(f, "output_w=%d\noutput_h=%d\nrender_w=%d\nrender_h=%d\n", ow, oh, (int)(ow * k_scale[g_set.quality]) & ~1,
                     (int)(oh * k_scale[g_set.quality]) & ~1);
     fclose(f);
@@ -4253,16 +4270,67 @@ static void fx_grade(void)
     if (timed) rt_timestamp(13);
 }
 
+static buffer_t g_look_ubo;
+static float g_look_head_on;
+/* L2: headlights, one compute pass over the colour buffer (fx_headlight.comp), before the fog */
+static VkPipeline g_head_pipe;
+static VkPipelineLayout g_head_layout;
+static VkDescriptorSet g_head_set;
+static void fx_headlight(void)
+{
+    image_t *di = main_ds ? depth_target(main_ds) : NULL;
+    if (!look_head_level() || !color.img || !di || di->w < bb_w || di->h < bb_h || !look_update() || !(g_look_head_on > 0.001f)) return;
+    if (!g_head_pipe) {
+        VkDescriptorType t[3] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
+        rt_compute("fx_headlight.spv", t, 3, 40, &g_head_pipe, &g_head_layout, &g_head_set, VK_NULL_HANDLE);
+    }
+    end_pass();
+    rt_shadow_image();
+    if (g_lt_on > 0 && g_lt_q) { vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_lt_q, 2); g_lt_head = 1; }
+    VkImageCopy ic = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                      .extent = {bb_w, bb_h, 1}};
+    VkImageView dview = rt_depth_view(di);
+    to_layout(fcb, di, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyImage(fcb, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_shadow_img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_GENERAL);
+    rt_ao_compute_barrier();
+    VkDescriptorImageInfo dii = {rt_sampler(), dview, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkDescriptorImageInfo ii = {VK_NULL_HANDLE, g_shadow_img.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorBufferInfo lbi = {g_look_ubo.buf, 0, sizeof(look_params)};
+    VkWriteDescriptorSet w[3] = {
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_head_set, .dstBinding = 0, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dii},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_head_set, .dstBinding = 1, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &ii},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_head_set, .dstBinding = 2, .descriptorCount = 1,
+         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &lbi}};
+    vkUpdateDescriptorSets(dev, 3, w, 0, NULL);
+    struct { float p00, p11, p20, p21, p22, p32, jx, jy; uint32_t w, h; } pc = {
+        g_cam_proj[0], g_cam_proj[5], g_cam_proj[8], g_cam_proj[9], g_cam_proj[10], g_cam_proj[14],
+        g_dlss_on ? g_jx : 0.0f, g_dlss_on ? g_jy : 0.0f, bb_w, bb_h};
+    vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_head_pipe);
+    vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_head_layout, 0, 1, &g_head_set, 0, NULL);
+    vkCmdPushConstants(fcb, g_head_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    vkCmdDispatch(fcb, (bb_w + 7) / 8, (bb_h + 7) / 8, 1);
+    to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    vkCmdCopyImage(fcb, g_shadow_img.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, color.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
+    if (g_lt_head) vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_lt_q, 3);
+}
+
 /* The 3D scene is complete: the HUD is about to be drawn or post-processing is about to read the back
    buffer. RT first (render resolution), then DLSS. Also called at the end of a frame without either. */
 static void scene_end(void)
 {
-    if (g_scene_done || g_post || (!g_mv_on && !g_rt_geo && !g_fog_on && !g_grade_on && !look_nrm_level())) return;
+    if (g_scene_done || g_post || (!g_mv_on && !g_rt_geo && !g_fog_on && !g_grade_on && !look_any())) return;
     g_scene_done = 1;
     look_time_end();
     g_ck_post = 0;
     ckpt(fcb, CK_SCENE_END, (uint32_t)frame_draws);
     if (g_rt_on >= 2 || g_fog_on) mv_finish(); /* AO and fog need the motion vectors before DLSS */
+    int head_done = 0;
     if ((g_rt_geo || g_fog_on) && g_scene_depth_draws > 0) {
         if (g_cam_proj[11] == 1.0f && g_cam_proj[0] != 0 && g_cam_proj[5] != 0) { /* perspective camera */
             rt_log(g_last_frame);
@@ -4286,6 +4354,7 @@ static void scene_end(void)
                 rt_ao();
                 ckpt(fcb, CK_AO_DONE, 0);
             }
+            if (look_head_level()) { fx_headlight(); head_done = 1; } /* after the shadows, before the fog */
             if (g_fog_on) {
                 ckpt(fcb, CK_FOG, 0);
                 fx_fog();
@@ -4293,7 +4362,8 @@ static void scene_end(void)
             }
         }
     }
-    if (look_nrm_level() && !g_rt_geo && !g_fog_on && !g_grade_on && g_scene_depth_draws > 0) { int votes; rt_pick_sun(&votes); } /* the look effects follow the sun too */
+    if (!head_done && look_head_level() && g_scene_depth_draws > 0 && g_cam_proj[11] == 1.0f && g_cam_proj[0] != 0 && g_cam_proj[5] != 0) fx_headlight();
+    if (look_any() && !g_rt_geo && !g_fog_on && !g_grade_on && g_scene_depth_draws > 0) { int votes; rt_pick_sun(&votes); } /* the look effects follow the sun too */
     if (g_grade_on && g_scene_depth_draws > 0) { /* after the fog, before DLSS and the HUD */
         int votes;
         if (!g_rt_geo && !g_fog_on) rt_pick_sun(&votes); /* otherwise picked above: the grading follows the sun */
@@ -4316,9 +4386,9 @@ static SDL_Renderer *g_menu_ren;
 static image_t g_menu_img;
 static buffer_t g_menu_stage;
 #define MENU_W 560
-#define MENU_H 482
-#define MENU_ITEMS 16
-enum { MI_UPSCALER, MI_QUALITY, MI_SHARPNESS, MI_VSYNC, MI_FULLSCREEN, MI_FPS, MI_PAD, MI_RT, MI_RT_SHADOW, MI_RT_AO, MI_FOG, MI_GRADE, MI_GRADE_STR, MI_HDTEX, MI_NRM, MI_CLOSE };
+#define MENU_H 495
+#define MENU_ITEMS 17
+enum { MI_UPSCALER, MI_QUALITY, MI_SHARPNESS, MI_VSYNC, MI_FULLSCREEN, MI_FPS, MI_PAD, MI_RT, MI_RT_SHADOW, MI_RT_AO, MI_FOG, MI_GRADE, MI_GRADE_STR, MI_HDTEX, MI_NRM, MI_HEAD, MI_CLOSE };
 static char g_menu_line[MENU_ITEMS][96];
 
 static void menu_render(void)
@@ -4354,6 +4424,8 @@ static void menu_render(void)
     snprintf(line[MI_HDTEX], 96, "Tekstury HD: %s *", g_set.hdtex ? "wl." : "wyl.");
     if (g_set.nrm) snprintf(line[MI_NRM], 96, "Relief (normalne): %d / 10 *", g_set.nrm);
     else snprintf(line[MI_NRM], 96, "Relief (normalne): wyl. *");
+    if (g_set.head) snprintf(line[MI_HEAD], 96, "Reflektory: %d / 10", g_set.head);
+    else snprintf(line[MI_HEAD], 96, "Reflektory: wyl.");
     snprintf(line[MI_CLOSE], 96, "Zamknij menu");
     for (int i = 0; i < MENU_ITEMS; i++) {
         if (i == g_menu_sel) SDL_SetRenderDrawColor(g_menu_ren, 255, 255, 255, 255);
@@ -4421,6 +4493,7 @@ static void menu_change(int dir) /* dir -1/+1 changes the selected value */
     case MI_GRADE_STR: g_set.grade_str += dir; if (g_set.grade_str < 0) g_set.grade_str = 0; if (g_set.grade_str > 10) g_set.grade_str = 10; break;
     case MI_HDTEX: g_set.hdtex = !g_set.hdtex; break; /* from the next start */
     case MI_NRM: g_set.nrm += dir; if (g_set.nrm < 0) g_set.nrm = 0; if (g_set.nrm > 10) g_set.nrm = 10; break; /* 0 -> on needs the maps: next start */
+    case MI_HEAD: g_set.head += dir; if (g_set.head < 0) g_set.head = 0; if (g_set.head > 10) g_set.head = 10; break;
     case MI_CLOSE: g_menu_open = 0; break;
     }
     g_menu_dirty = 1;
@@ -4754,20 +4827,31 @@ static int look_nrm_level(void)
     return v < 0 ? 0 : v > 10 ? 10 : v;
 }
 
+/* headlights 0..10: the setting, overridden by HTA_VK_HEAD (tests) */
+static int look_head_level(void)
+{
+    static int env = -2;
+    if (env == -2) env = getenv("HTA_VK_HEAD") ? atoi(getenv("HTA_VK_HEAD")) : -1;
+    int v = env >= 0 ? env : g_set.head;
+    return v < 0 ? 0 : v > 10 ? 10 : v;
+}
+static int look_any(void) { return look_nrm_level() || look_head_level(); }
+
+static float g_look_head_on; /* 0..1: how much the headlights are lit (fades with the sun) */
+static float smoothstep_f(float a, float b, float x) { float t = (x - a) / (b - a); t = t < 0 ? 0 : t > 1 ? 1 : t; return t * t * (3 - 2 * t); }
 static buffer_t g_look_ubo;
 static look_params g_look;
 static uint32_t g_look_seq;
-static unsigned g_look_draws, g_look_variants;
+static unsigned g_look_draws, g_look_variants, g_look_built;
 
-/* the pixel shader with relief for texcoord set tc: patched translated GLSL, compiled once and kept next to the others */
-static VkShaderModule ps_relief_variant(obj_t *ps, int tc)
+/* the relief variant of a cached pixel shader for texcoord set tc: patched translated GLSL, compiled once and kept next to
+   the others (out/shadercache/<ps>_n<tc>.spv); remade when look_relief.glsl or look_variant.py is newer. 1 = file is there */
+static int relief_spv(const char *sbase, int tc, char *spv, size_t spvn)
 {
-    if (ps->mod_n[tc]) return ps->mod_n[tc];
-    if (ps->mod_n_fail[tc] || !ps->sbase[0]) return VK_NULL_HANDLE;
-    char dir[1024], spv[1300], frag[1300], cmd[4096], dep[1100];
+    char dir[1024], frag[1300], cmd[4096], dep[1100];
     snprintf(dir, sizeof dir, "%s/out/shadercache", g_root);
-    snprintf(spv, sizeof spv, "%s/%s_n%d.spv", dir, ps->sbase, tc);
-    snprintf(frag, sizeof frag, "%s/%s_n%d.frag", dir, ps->sbase, tc);
+    snprintf(spv, spvn, "%s/%s_n%d.spv", dir, sbase, tc);
+    snprintf(frag, sizeof frag, "%s/%s_n%d.frag", dir, sbase, tc);
     struct stat a, b;
     int fresh = stat(spv, &a) == 0;
     const char *deps[2] = {"vk/host/look_relief.glsl", "tools/look_variant.py"};
@@ -4775,13 +4859,71 @@ static VkShaderModule ps_relief_variant(obj_t *ps, int tc)
         snprintf(dep, sizeof dep, "%s/%s", g_root, deps[i]);
         if (stat(dep, &b) == 0 && b.st_mtime > a.st_mtime) fresh = 0;
     }
-    if (!fresh) {
-        double t0 = now_s();
-        snprintf(cmd, sizeof cmd, "python3 %s/tools/look_variant.py %s/%s.frag %d %s && glslc --target-env=vulkan1.3 -O -I %s/vk/host -o %s %s",
-                 g_root, dir, ps->sbase, tc, frag, g_root, spv, frag);
-        if (system(cmd) != 0) { fprintf(stderr, "relief variant %s/%d failed\n", ps->sbase, tc); ps->mod_n_fail[tc] = 1; return VK_NULL_HANDLE; }
-        g_t_shader += now_s() - t0;
+    if (fresh) return 1;
+    double t0 = now_s();
+    snprintf(cmd, sizeof cmd, "python3 %s/tools/look_variant.py %s/%s.frag %d %s && glslc --target-env=vulkan1.3 -O -I %s/vk/host -o %s %s",
+             g_root, dir, sbase, tc, frag, g_root, spv, frag);
+    int ok = system(cmd) == 0;
+    g_look_built++;
+    if (!ok) fprintf(stderr, "relief variant %s/%d failed\n", sbase, tc);
+    g_t_shader += now_s() - t0;
+    return ok;
+}
+
+/* all texcoord sets a translated pixel shader reads its samplers with (the .meta lines "atc <stage> <set>") */
+static unsigned relief_sets(const char *sbase)
+{
+    char path[1300];
+    snprintf(path, sizeof path, "%s/out/shadercache/%s.meta", g_root, sbase);
+    size_t n;
+    char *meta = read_file(path, &n);
+    unsigned m = 0;
+    if (!meta) return 0;
+    for (char *line = strtok(meta, "\n"); line; line = strtok(NULL, "\n")) {
+        int st, tc;
+        if (sscanf(line, "atc %d %d", &st, &tc) == 2 && tc >= 0 && tc < 8) m |= 1u << tc;
     }
+    free(meta);
+    return m;
+}
+
+/* Make the variant files of every cached pixel shader up front (startup, or when a shader is first defined), so that
+   no draw has to wait for glslc. */
+static void relief_prebuild(const char *sbase)
+{
+    unsigned m = relief_sets(sbase);
+    char spv[1300];
+    for (int tc = 0; tc < 8; tc++)
+        if (m & (1u << tc)) relief_spv(sbase, tc, spv, sizeof spv);
+}
+
+static void relief_prebuild_all(void)
+{
+    if (!look_nrm_level()) return;
+    char dir[1024];
+    snprintf(dir, sizeof dir, "%s/out/shadercache", g_root);
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    double t0 = now_s();
+    unsigned before = g_look_built;
+    while ((e = readdir(d))) {
+        size_t l = strlen(e->d_name);
+        if (strncmp(e->d_name, "ps_", 3) || l < 12 || strcmp(e->d_name + l - 8, "_r2.meta")) continue;
+        char base[64];
+        snprintf(base, sizeof base, "%.*s", (int)(l - 5), e->d_name);
+        relief_prebuild(base);
+    }
+    closedir(d);
+    fprintf(stderr, "look: relief shader variants checked at startup in %.0f ms (%u built)\n", (now_s() - t0) * 1000, g_look_built - before);
+}
+
+static VkShaderModule ps_relief_variant(obj_t *ps, int tc)
+{
+    if (ps->mod_n[tc]) return ps->mod_n[tc];
+    if (ps->mod_n_fail[tc] || !ps->sbase[0]) return VK_NULL_HANDLE;
+    char spv[1300];
+    if (!relief_spv(ps->sbase, tc, spv, sizeof spv)) { ps->mod_n_fail[tc] = 1; return VK_NULL_HANDLE; }
     size_t sn;
     uint32_t *code = read_file(spv, &sn);
     if (!code) { ps->mod_n_fail[tc] = 1; return VK_NULL_HANDLE; }
@@ -4792,16 +4934,46 @@ static VkShaderModule ps_relief_variant(obj_t *ps, int tc)
     return ps->mod_n[tc];
 }
 
+/* L2: the player's vehicle. Draws with a vehicle texture (hdtex.c knows the class from the file name) have their
+   world-view matrix in the WVP constants: Mv = WVP * inverse(projection), rows = local axes and origin in view space.
+   The nearest big part stands for the vehicle (position, heading). */
+static float g_veh_mv[16];
+static uint32_t g_veh_seq, g_veh_found_seq, g_veh_cnt, g_veh_cands;
+static float g_veh_dist;
+static void veh_observe(uint32_t count, const obj_t *vs)
+{
+    if (g_veh_seq != g_frame_seq) { g_veh_seq = g_frame_seq; g_veh_cnt = 0; g_veh_dist = 1e9f; }
+    static int dbg = -1;
+    if (dbg < 0) dbg = getenv("HTA_VK_HEADLOG") != NULL;
+    if (dbg && g_last_frame >= 6119) fprintf(stderr, "veh draw: frame %u count %u ncon %d vs %08x tex0 %08x col %d row %d\n", g_last_frame, count, vs->ncon, cur_vs, cur_tex[0], g_rt_vp_col, g_rt_vp_row);
+    if (count < 100 || vs->ncon < 4 || g_cam_proj[0] == 0 || g_cam_proj[5] == 0) return;
+    float proj_inv[16], wvp[16], mv[16];
+    if (!mat4_inv(g_cam_proj, proj_inv)) return;
+    /* the layout of the constants (columns or rows) differs between shaders: the right one gives an affine matrix */
+    int ok = 0;
+    for (int col = 1; col >= 0 && !ok; col--) {
+        for (int r = 0; r < 4; r++)
+            for (int c = 0; c < 4; c++) wvp[r * 4 + c] = col ? vsc[c][r] : vsc[r][c];
+        mat4_mul(wvp, proj_inv, mv);
+        ok = fabsf(mv[15] - 1.0f) < 0.02f && fabsf(mv[3]) < 0.02f && fabsf(mv[7]) < 0.02f && fabsf(mv[11]) < 0.02f;
+    }
+    if (!ok) return;
+    float d = sqrtf(mv[12] * mv[12] + mv[13] * mv[13] + mv[14] * mv[14]);
+    if (mv[14] < 0.5f || d > 30.0f) return;
+    g_veh_cands++;
+    if (count > g_veh_cnt || (count == g_veh_cnt && d < g_veh_dist)) { /* the biggest part within reach: the body */ g_veh_dist = d; g_veh_cnt = count; memcpy(g_veh_mv, mv, sizeof mv); g_veh_found_seq = g_frame_seq; }
+}
+
 /* fill the parameter block for this frame, once; the camera is the game's own */
 static int look_update(void)
 {
     if (g_look_seq == g_frame_seq + 1) return 1;
-    if (g_cam_proj[0] == 0 || g_cam_proj[5] == 0 || !pass_w || !pass_h) return 0;
+    if (g_cam_proj[0] == 0 || g_cam_proj[5] == 0 || !bb_w || !bb_h) return 0;
     if (!g_look_ubo.buf) g_look_ubo = make_buffer(sizeof(look_params), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, 1);
     look_params *p = &g_look;
     memset(p, 0, sizeof *p);
     p->proj0[0] = g_cam_proj[0]; p->proj0[1] = g_cam_proj[5]; p->proj0[2] = g_cam_proj[8]; p->proj0[3] = g_cam_proj[9];
-    p->proj1[0] = g_cam_proj[10]; p->proj1[1] = g_cam_proj[14]; p->proj1[2] = (float)pass_w; p->proj1[3] = (float)pass_h;
+    p->proj1[0] = g_cam_proj[10]; p->proj1[1] = g_cam_proj[14]; p->proj1[2] = (float)bb_w; p->proj1[3] = (float)bb_h;
     float to_sun[3] = {0, 1, 0}, v[3];
     if (g_rt_sun_valid) { for (int i = 0; i < 3; i++) to_sun[i] = -g_rt_sun[i]; }
     rt_dir_view(to_sun, v);
@@ -4816,6 +4988,51 @@ static int look_update(void)
     p->nrm[0] = look_nrm_level() / 5.0f * LOOK_NRM_GAIN;
     p->nrm[1] = LOOK_NRM_AMBIENT; p->nrm[2] = LOOK_NRM_SUN; p->nrm[3] = LOOK_NRM_SKY;
     p->nrm2[0] = LOOK_NRM_MIN; p->nrm2[1] = LOOK_NRM_MAX; p->nrm2[2] = hand;
+    /* L2: two cones from the camera's horizontal heading; the light fades in and out with the sun (no game data, see LOOK_PLAN) */
+    {
+        static float ramp;
+        static uint32_t ramp_seq;
+        float want = (g_day >= 0 && look_head_level()) ? 1.0f - smoothstep_f(0.15f, 0.85f, g_day) : 0.0f;
+        if (ramp_seq + 1 != g_frame_seq) ramp = want; /* after a break: no fade from an old state */
+        ramp_seq = g_frame_seq;
+        float step_ = 1.0f / LOOK_HEAD_FADE_FRAMES;
+        ramp += ramp < want ? (want - ramp < step_ ? want - ramp : step_) : -(ramp - want < step_ ? ramp - want : step_);
+        g_look_head_on = ramp;
+        p->head[0] = LOOK_HEAD_GAIN * look_head_level() / 5.0f * ramp;
+        p->head[2] = LOOK_HEAD_RANGE;
+        p->head[3] = LOOK_HEAD_VEIL * ramp * look_head_level() / 5.0f;
+        p->head_col[0] = 1.0f; p->head_col[1] = 0.93f; p->head_col[2] = 0.78f;
+        /* the vehicle: its local forward axis (a row of Mv) projected on the horizontal plane, apex in front of its origin */
+        static int axis = -1;
+        if (axis < 0) axis = getenv("HTA_VK_HEAD_AXIS") ? atoi(getenv("HTA_VK_HEAD_AXIS")) : LOOK_HEAD_AXIS;
+        float fw[3] = {0, 0, 1}, org[3] = {0, 0, 0};
+        int have = g_veh_found_seq && g_frame_seq - g_veh_found_seq < 30;
+        if (have) {
+            const float *row = g_veh_mv + 4 * (axis >> 1);
+            float sg = (axis & 1) ? -1.0f : 1.0f, k = 0;
+            for (int i = 0; i < 3; i++) org[i] = g_veh_mv[12 + i];
+            for (int i = 0; i < 3; i++) k += sg * row[i] * v[i];
+            for (int i = 0; i < 3; i++) fw[i] = sg * row[i] - k * v[i];
+            float fl = sqrtf(fw[0] * fw[0] + fw[1] * fw[1] + fw[2] * fw[2]);
+            if (fl > 1e-4f) for (int i = 0; i < 3; i++) fw[i] /= fl; else have = 0;
+        }
+        if (!have) p->head[0] = p->head[3] = 0; /* no vehicle seen: no lights */
+        float rt3[3] = {fw[1] * v[2] - fw[2] * v[1], fw[2] * v[0] - fw[0] * v[2], fw[0] * v[1] - fw[1] * v[0]};
+        for (int i = 0; i < 2; i++) {
+            float sd = i ? LOOK_HEAD_SIDE : -LOOK_HEAD_SIDE, d3[3];
+            for (int c = 0; c < 3; c++) {
+                p->hpos[i][c] = org[c] + fw[c] * LOOK_HEAD_AHEAD + v[c] * LOOK_HEAD_UP + rt3[c] * sd;
+                d3[c] = fw[c] * cosf(LOOK_HEAD_PITCH) - v[c] * sinf(LOOK_HEAD_PITCH);
+            }
+            memcpy(p->hdir[i], d3, sizeof d3);
+            p->hdir[i][3] = LOOK_HEAD_OUTER;
+        }
+        p->hcos[0] = LOOK_HEAD_INNER;
+        if (getenv("HTA_VK_HEADLOG") && have)
+            fprintf(stderr, "head: frame %u cands %u cnt %u dist %.1f origin (%.1f %.1f %.1f) rows x(%.2f %.2f %.2f) y(%.2f %.2f %.2f) z(%.2f %.2f %.2f) ramp %.2f\n", g_last_frame,
+                    g_veh_cands, g_veh_cnt, g_veh_dist, org[0], org[1], org[2], g_veh_mv[0], g_veh_mv[1], g_veh_mv[2], g_veh_mv[4], g_veh_mv[5], g_veh_mv[6],
+                    g_veh_mv[8], g_veh_mv[9], g_veh_mv[10], ramp);
+    }
     memcpy(g_look_ubo.map, p, sizeof *p);
     g_look_seq = g_frame_seq + 1;
     return 1;
@@ -4857,6 +5074,13 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
         if (k >= atoi(getenv("HTA_VK_TRACE")))
             fprintf(stderr, "draw %d: rt %08x ds %08x vp %.0f,%.0f %.0fx%.0f vs %08x ps %08x tex0 %08x\n", k, cur_rt, cur_ds, vp[0], vp[1], vp[2], vp[3], cur_vs, cur_ps, cur_tex[0]);
     }
+    static int btr = -1;
+    if (btr < 0) btr = getenv("HTA_VK_BLENDTRACE") ? atoi(getenv("HTA_VK_BLENDTRACE")) : 0;
+    if (btr && g_last_frame >= (uint32_t)btr && rs[27]) {
+        obj_t *t0 = get_obj(cur_tex[0], 3, 0);
+        fprintf(stderr, "BT f%u rt %08x vs %08x ps %08x blend %u->%u zw %u zt %u tex0 %08x %ux%u cnt %u mat_dif %.2f %.2f %.2f\n", g_last_frame, cur_rt, cur_vs, cur_ps, rs[19], rs[20], rs[14], rs[7],
+                cur_tex[0], t0 ? t0->img.w : 0, t0 ? t0->img.h : 0, count, mat9[0], mat9[1], mat9[2]);
+    }
     obj_t *vs = get_obj(cur_vs, 4, 0), *ps = get_obj(cur_ps, 5, 0), *decl = get_obj(cur_decl, 6, 0);
     int ffp_v = 0, has_color = 0;
     if (!cur_vs && decl) {
@@ -4870,11 +5094,11 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     }
     if (!cur_ps) ps = &ffp_ps;
     if (!vs || !ps) { frame_skipped_ffp++; return; }
-    if ((g_mv_on || g_rt_geo || g_fog_on || g_grade_on || look_nrm_level()) && !g_scene_done && !g_post && cur_rt == backbuffer_id) {
+    if ((g_mv_on || g_rt_geo || g_fog_on || g_grade_on || look_any()) && !g_scene_done && !g_post && cur_rt == backbuffer_id) {
         if (ffp_v == 2 && g_scene_depth_draws > 0) scene_end(); /* HUD/UI starts: the 3D scene is complete */
         else if (rs[7]) {
             g_scene_depth_draws++;
-            if ((g_rt_geo || g_fog_on || g_grade_on || look_nrm_level()) && !ffp_v) rt_observe_draw(); /* camera check, sun, game fog */
+            if ((g_rt_geo || g_fog_on || g_grade_on || look_any()) && !ffp_v) rt_observe_draw(); /* camera check, sun, game fog */
         }
     }
     if (!vs->mod || !ps->mod || !decl) { frame_skipped_other++; return; }
@@ -4887,6 +5111,9 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
         }
     }
     if (!ensure_pass()) { frame_skipped_rt++; return; }
+    if (look_head_level() && !ffp_v && cur_ps && !g_post && !g_scene_done && cur_rt == backbuffer_id && g_pass_depth && rs[7] && rs[14] && !rs[27] &&
+        hd_tex_class(cur_tex[0]))
+        veh_observe(count, vs);
     /* L1: opaque and cut-out scene draws whose texture has a normal map get the relief variant of their pixel shader */
     int nv = 0;
     obj_t *nrm_t = NULL;
@@ -5697,6 +5924,7 @@ static void live_loop(void)
     rh->host_ready = 1;
     settings_load();
     hd_init();
+    relief_prebuild_all();
     if (g_set.fullscreen) SDL_SetWindowFullscreen(g_window, true);
     settings_save();
     fprintf(stderr, "live: waiting for the game (start it with HTA_STREAM=live)\n");
@@ -5803,6 +6031,7 @@ int main(int argc, char **argv)
     else {
         if (getenv("HTA_VK_CFG")) settings_load(); /* test: the settings file of repo_root */
         hd_init();
+        relief_prebuild_all();
         replay(d, st.st_size);
     }
     print_profile();
@@ -5812,6 +6041,7 @@ int main(int argc, char **argv)
     }
     hd_report("end");
     if (g_lt_n) fprintf(stderr, "looktime: scene GPU %.3f ms/frame over %u frames\n", g_lt_sum / g_lt_n, g_lt_n);
+    if (g_lt_hn) fprintf(stderr, "looktime: headlight pass %.3f ms/frame over %u frames\n", g_lt_hsum / g_lt_hn, g_lt_hn);
     if (look_nrm_level()) fprintf(stderr, "look: relief %d/10: %u draws, %u shader variants, last sun day %.2f\n", look_nrm_level(), g_look_draws, g_look_variants, rt_day());
     vkDeviceWaitIdle(dev);
     return 0;

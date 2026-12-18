@@ -17,8 +17,11 @@ REP = os.path.join(ROOT, "out", "texrep")
 HD = os.path.join(REP, "hd")
 SKIP_DIRS = ("if/", "fx/", "weathertexs", "masks", "logos", "clans", "sky", "cloud", "lens", "glow", "flare", "particle")
 # (prefix, strength): the first match wins
-CLASSES = (("tiles/", 1.0), ("models/textures/", 1.0), ("textures/", 1.0), ("models/objects", 0.9),
+CLASSES = (("tiles/", 0.7), ("models/textures/", 0.9), ("textures/", 0.8), ("models/objects", 0.9),
            ("models/vehicles", 0.8), ("models/guns", 0.6))
+# by words in the file name: hard, coarse materials get more relief, fine loose ones (sand, dust, grass) less
+HARD = ("brick", "stone", "rock", "cliff", "wall", "wood", "plank", "board", "concrete", "beton", "metal", "iron", "rust", "kirpich", "stena")
+SOFT = ("sand", "dust", "dirt", "soil", "ground", "grass", "gravel", "desert", "field", "pesok", "zemlya", "trava")
 
 
 def read_list(path):
@@ -71,7 +74,12 @@ def make(path, size):
         return None, "flat"
     hgt = hgt / max(sd, 0.03)
     hgt = np.clip(hgt, -3, 3)
-    hgt = blur(hgt, 0.8)
+    # two scales, the coarse one dominates: large soft relief instead of fine grain ("orange peel")
+    sc = max(hh, ww) / 512.0
+    coarse = blur(hgt, 3.0 * sc)
+    fine = blur(hgt, 1.2 * sc) - coarse
+    hgt = coarse + 0.25 * fine
+    hgt = hgt / max(float(hgt.std()), 1e-3)
     p = np.pad(hgt, 1, mode="wrap")
     gx = (p[:-2, 2:] + 2 * p[1:-1, 2:] + p[2:, 2:] - p[:-2, :-2] - 2 * p[1:-1, :-2] - p[2:, :-2]) / 8.0
     gy = (p[2:, :-2] + 2 * p[2:, 1:-1] + p[2:, 2:] - p[:-2, :-2] - 2 * p[:-2, 1:-1] - p[:-2, 2:]) / 8.0
@@ -113,6 +121,8 @@ def main():
                 if pre in name:
                     strength = s
                     break
+            if any(w in name for w in HARD): strength *= 1.5
+            elif any(w in name for w in SOFT): strength *= 0.55
         if not reason:
             g, reason = make(src, size)
         if reason:
@@ -121,7 +131,7 @@ def main():
             if os.path.exists(out): os.remove(out)
             continue
         gx, gy = g
-        k = 0.42 * strength # slope per unit of normalised height gradient
+        k = 0.5 * strength # slope per unit of normalised height gradient
         nx, ny, nz = -gx * k, -gy * k, np.ones_like(gx)
         l = np.sqrt(nx * nx + ny * ny + nz * nz)
         enc = np.stack([nx / l, ny / l, nz / l], -1) * 0.5 + 0.5

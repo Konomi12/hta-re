@@ -170,3 +170,41 @@ krokiem w L1.
 Liczba wariantów PS jest mała (3–8 na scenę). `rt_pick_sun` jest wołane z `scene_end` również przy samym reliefie.
 Dysk: do testów usunięto stare katalogi `out/dt3` (12 GB, wyniki starych przebiegów DLSS); `out/dt5` (wzorzec) zostaje.
 
+### Poprawki L1 (uwagi z przeglądu, razem z L2)
+
+- Relief drobnoziarnisty („skórka pomarańczy”) zastąpiony większą skalą: `tools/texnormal.py` miesza dwie skale
+  wysokości (gruba 3 px + 0.25 · drobna, przy 512 px), potem normalizuje; siła zależy od materiału (po nazwie z manifestu:
+  cegła/kamień/skała/drewno/metal ×1.5, piasek/ziemia/trawa/żwir ×0.55; kafle terenu 0.7, tekstury modeli 0.9, pojazdy
+  0.8, broń 0.6). Mapy odtworzone (`--force`), `LOOK_NRM_GAIN` 2.4 (poziom 5 wygląda naturalnie, 10 wyraźnie).
+- Skok wywołany kompilacją wariantu na pierwszym rysowaniu: warianty reliefu powstają teraz razem z shaderem bazowym
+  (`def_shader` → `relief_prebuild`) i przy starcie dla całego cache (`relief_prebuild_all`, 0 ms gdy gotowe). Na żywo
+  (2 przebiegi): w żadnej linii `hitch:` nie ma czasu shaderów (`shaders 0 (0 ms)`).
+
+### L2 — reflektory (zrobione, wersja 1)
+
+**Źródło danych (pytanie otwarte 1).** Reflektorów nie ma w danych gry: o zmierzchu jest tylko światło kierunkowe,
+rysowań addytywnych poświat/stożków brak (`HTA_VK_BLENDTRACE=<kl>` wypisuje rysowania blendowane). Wybrane rozwiązanie:
+**własne dwa stożki na pojeździe gracza**. Pojazd rozpoznajemy po rysowaniach z teksturą z `models/vehicles` (nazwy z
+`manifest.tsv`; `hdtex.c` zna klasę każdej hashowanej tekstury, `hd_tex_class`; wymaga włączonych tekstur HD). Z stałych
+VS (WVP w c0–c3, układ wierszy/kolumn wybierany przez test „macierz afiniczna”) liczymy `Mv = WVP·inv(P)` – oś i
+położenie części w przestrzeni widoku. Karoserią jest największa część w promieniu 30 m. Przód pojazdu = oś lokalna +z
+(`LOOK_HEAD_AXIS`, `HTA_VK_HEAD_AXIS`), rzutowana na poziom; wierzchołki stożków 3.5 m przed i 0.7 m nad początkiem
+modelu, ±0.8 m na boki, lekko w dół.
+- Nie ma stanu „światła włączone” z gry: reflektory świecą, gdy słońce jest nisko (`1 − smoothstep(0.15, 0.85, g_day)`),
+  włączają się i gasną przez 15 klatek; brak widocznego pojazdu = brak świateł. (Odczyt przełącznika z gry – RE `htamod` –
+  to osobny, ewentualny krok.)
+- Pass compute `fx_headlight.comp` po cieniach/AO, przed mgłą: pozycja i normalna z głębi, albedo = kolor narysowany,
+  `kolor·(1 + światło·kolor_światła)` + słaba poświata na czerni, miękki limit (bez przepaleń: odsetek pikseli ≥254 bez zmian),
+  zanik ze stożka, odległości i tuż przy lampie (żeby nie świeciły na własny zderzak).
+- **Bez cienia RT i bez udziału w mgle** (pominięte w v1; plan je przewidywał – do następnej iteracji).
+- Parametry w `look_params` (grupa L2), cfg `head=0..10` (domyślnie 5 na żywo, 0 w replayach), `HTA_VK_HEAD`, pozycja
+  „Reflektory” w F1.
+
+**Wyniki.** Efekty wyłączone: DLSS 150/150 identyczne z `out/dt5/perf_new`, `vk_regress` PASS, `vk_rt_check` PASS. Zapis 4
+(zmierzch): jasność średnia 52.7 → 54.4 (poziom 5, +3 %) → 55.9 (poziom 10); przepalenia bez zmian; różnica kolejnych klatek
+0.184 → 0.236 (poziom 5; kamera się rusza, plama światła z nią). Koszt GPU samego przebiegu: 0.29 ms (poziom 5), 0.32 ms
+(poziom 10) przy 2560×1418 (budżet 0.8). Za dnia efekt wygaszony (0 ms, obraz bez zmian). Na żywo 2 przebiegi: 0 Xid.
+Arkusz: `out/look/l2/sheet_l2.png`.
+**Ograniczenia:** orientacja osi „przód” dobrana na jednym modelu (ciężarówka): inne pojazdy mogą mieć inną oś lokalną;
+karoseria może się przełączać między częściami pojazdu; przyczepy/inne pojazdy w promieniu 30 m mogą być wybrane zamiast
+gracza, jeśli mają większą część.
