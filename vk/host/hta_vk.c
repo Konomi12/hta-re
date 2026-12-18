@@ -63,9 +63,9 @@ enum { GRADE_OFF, GRADE_NATURAL, GRADE_WARM, GRADE_COOL, GRADE_FILE, GRADE_COUNT
 #define GRADE_DEFAULT GRADE_NATURAL
 #define HDTEX_DEFAULT 1
 #define NRM_DEFAULT 5
-#define HEAD_DEFAULT 5
+#define HEAD_DEFAULT 0   /* off until the live heading bug is fixed (v0.6.1) */
 #define SKY_DEFAULT 5
-#define GRASS_DEFAULT 5
+#define GRASS_DEFAULT 0  /* off until the live range and look are fixed (v0.6.1) */
 static int look_grass_level(void);
 static int look_sky_level(void);
 static int look_nrm_level(void);
