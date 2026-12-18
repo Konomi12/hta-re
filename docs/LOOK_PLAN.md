@@ -247,3 +247,15 @@ gracza, jeśli mają większą część.
 - **Koszt:** odczyt koloru sceny w miejscu (bez kopii obrazu, −0,65 ms), tani test przerzedzania przed szumami. Zmierzone w powtórce RTX (RT 2 + mgła): dusk 0,87 ms (poziom 5) / 1,14 (10); dzień 1,08 / 1,29. Wcześniej 1,37–1,43 / 1,84–1,93. Poziom 10 na dniu przekracza 1,2 ms (udokumentowane). Profil: maski ≈0,4 ms, generator ≈0,3, rysowanie ≈0,1 (dusk, `HTA_VK_GRASSSTAGE=1..3` zatrzymuje po etapie).
 - **Testy:** DLSS 150/150 identyczne z wyłączoną trawą; regress, rt_check PASS; lavapipe RT i bez RT, poziom 10: 0 błędów; żywy przebieg 0 Xid, bez shaderów w zacięciach. Migotanie (pan 150 klatek, zasięg 90): 0,111 → 0,124 klatka-klatka. Przejazd 120 klatek: bez trawy w kadrze (różnica 0).
 - **Uwaga:** kafle „grass_*” w tych zapisach często leżą pod innymi warstwami, więc na zielonych łąkach trawy jest mało — gęstość zależy od tego, które warstwy gra rysuje jako klasę 2.
+
+## Pauza 2026-12-18 — stan po teście na żywo v0.6.0
+
+- **Wydane:** v0.6.0 (L1–L4), potem v0.6.1: reflektory i trawa domyślnie wyłączone (`HEAD_DEFAULT`/`GRASS_DEFAULT` 0, commit fdc659f). Relief i niebo zostają na 5.
+- **Zgłoszenie użytkownika z gry na żywo:** trawa wygląda źle i widać ją tylko na ~3 m; reflektory często się nie zapalają; kierunek świecenia idzie za kamerą, a nie za autem.
+- **Przyczyna kierunku:** w wyborze przodu auta była waga 0,6 dla kierunku kamery. Testy na zapisach tego nie wychwyciły, bo kamera stała za autem.
+- **Rozpoczęte (gałąź `wip/l2-live-heading`, 2d31bc0, NIETESTOWANE na żywo):** bez udziału kamery; przód auta = profil wysokości (0,7) + kierunek ruchu auta między klatkami (do ±2, pamiętany na postoju). Diagnostyka: `HTA_VK_VEHPROBE`, `HTA_VK_HEAD_FORCE` (lampy w dzień), `HTA_VK_HEADLOG` (macc, day, valid, linia world).
+- **Do zrobienia po wznowieniu:**
+  1. L2: test na żywo, kamera krążąca wokół stojącej ciężarówki (plamy muszą zostać przy aucie), jazda i skręty; ustalić, czemu lampy się nie zapalają (confidence, `g_look_head_on`, wybór pojazdu).
+  2. L4: znaleźć różnicę na żywo (zasięg ~3 m przy DLSS/upscaler=2 i niższej rozdzielczości renderu, jednostki głębi, rozdzielczość masek, limit kart na trójkąt); przebudować wygląd (cieńsze, liczniejsze źdźbła, wiatr, kolor z podłoża, miękkie brzegi). Jeśli w budżecie nie da się zrobić ładnej trawy, powiedzieć to wprost.
+  3. Odtąd głównym dowodem są testy na żywo, nie tylko odtworzenia. Przed każdym testem `pgrep -x hta.exe`.
+- **Znane:** trawa rzadka na zielonych łąkach; cienie płotów zaszumione na poziomie 10.
