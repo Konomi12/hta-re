@@ -1,22 +1,41 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#ifndef NO_RT
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+#endif
 // L2: the player's headlights as two real spot lights (docs/LOOK_PLAN.md). One pass over the colour buffer
 // after the scene (before the fog): the view-space position and normal come from the depth buffer, the
 // albedo is taken to be the colour the game drew, so the light multiplies it. The cones are made on the
-// CPU (look_update) in view space. `img` is a bit copy of the BGRA colour buffer (read as RGBA: .r is blue).
+// CPU (look_update) in view space; with ray query each lamp gets a shadow ray (leaf cards let part of the
+// light through). The player's own vehicle (a box from its vertices) is never lit.
+// `img` is a bit copy of the BGRA colour buffer (read as RGBA: .r is blue).
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
+#ifndef NO_RT
+layout(set = 0, binding = 1, std430) readonly buffer View { vec4 v[]; } view_;
+layout(set = 0, binding = 2, std430) readonly buffer Wall { uint slot[]; } wall;
+layout(set = 0, binding = 3, rgba8) uniform image2D img;
+layout(set = 0, binding = 4) uniform accelerationStructureEXT tlas;
+layout(set = 0, binding = 5, std140) uniform LookBlk {
+#else
 layout(set = 0, binding = 1, rgba8) uniform image2D img;
 layout(set = 0, binding = 2, std140) uniform LookBlk {
+#endif
     vec4 proj0, proj1, sun, up, nrm, nrm2;
-    vec4 head;          // intensity (0 = off), tan of the inner angle unused, range, ambient lift
+    vec4 head;          // intensity (0 = off), -, range, veil on black
     vec4 head_col;      // colour
     vec4 hpos[2];       // view space apex
     vec4 hdir[2];       // view space unit direction, w = cos of the outer angle
-    vec4 hcos;          // x = cos of the inner angle
+    vec4 hcos;          // x = cos of the inner angle, y = confidence
+    vec4 vcen;          // the player's vehicle: box centre
+    vec4 vax[3];        // box axes, w = half extent
 } lk;
-layout(push_constant) uniform PC { float p00, p11, p20, p21, p22, p32, jx, jy; uint w, h; } pc;
+layout(push_constant) uniform PC { float p00, p11, p20, p21, p22, p32, jx, jy; uint w, h, nwall, pad; } pc;
 #include "rt_depth.glsl"
+#ifndef NO_RT
+#include "rt_common.glsl"
+#endif
 
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
@@ -24,6 +43,11 @@ void main() {
     float d = texelFetch(depth_tex, p, 0).r;
     if (!(d < 1.0)) return;
     vec3 P = ray_dir(p) * zview(d);
+    // never light the vehicle itself
+    vec3 r = P - lk.vcen.xyz;
+    float m = max(max(abs(dot(r, lk.vax[0].xyz)) / lk.vax[0].w, abs(dot(r, lk.vax[1].xyz)) / lk.vax[1].w), abs(dot(r, lk.vax[2].xyz)) / lk.vax[2].w);
+    float outside = smoothstep(0.92, 1.0, m);
+    if (outside <= 0.0) return;
     vec3 N = depth_normal(p, P);
     if (dot(N, N) == 0.0) N = normalize(-P);
     float lit = 0.0;
@@ -35,10 +59,20 @@ void main() {
         float cone = smoothstep(lk.hdir[i].w, lk.hcos.x, cs);
         float att = 1.0 / (1.0 + 0.05 * dist + 0.004 * dist * dist);
         att *= 1.0 - smoothstep(0.6 * lk.head.z, lk.head.z, dist);
-        att *= smoothstep(1.2, 4.5, dist); // not the vehicle's own bumper and fenders right at the lamps
+        att *= smoothstep(1.2, 4.5, dist); // right at the lamps
         float nl = max(dot(N, L), 0.0) * 0.85 + 0.15; // a little wrap: grass and rough ground
-        lit += cone * att * nl;
+        float k = cone * att * nl;
+#ifndef NO_RT
+        if (k > 0.002) {
+            vec3 o = P + N * 0.06;
+            float tmax = max(dist - 1.0, 0.1); // the lamp sits in the vehicle's front: do not trace into it
+            if (trace(o, L, 0.03, tmax, MASK_SCENE, false) >= 0.0) k = 0.0;
+            else k *= transmittance(o, L, 0.03, tmax);
+        }
+#endif
+        lit += k;
     }
+    lit *= outside;
     if (lit <= 0.0) return;
     vec4 c = imageLoad(img, p);
     vec3 col = c.bgr;

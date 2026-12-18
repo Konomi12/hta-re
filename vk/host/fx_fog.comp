@@ -14,6 +14,14 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #ifndef NO_RT
 layout(set = 0, binding = 5) uniform accelerationStructureEXT tlas;
 #endif
+#ifndef NO_RT
+layout(set = 0, binding = 6, std140) uniform LookBlk {
+#else
+layout(set = 0, binding = 5, std140) uniform LookBlk {
+#endif
+    vec4 proj0, proj1, sun, up, nrm, nrm2;
+    vec4 head, head_col, hpos[2], hdir[2], hcos, vcen, vax[3];
+} lk;
 layout(set = 0, binding = 0) uniform sampler2D depth_tex;
 layout(set = 0, binding = 1, std430) readonly buffer View { vec4 v[]; } view_;
 layout(set = 0, binding = 2, std430) readonly buffer Wall { uint slot[]; } wall;
@@ -40,6 +48,40 @@ float sun_visibility(vec3 o) {
     return rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT ? 0.0 : T;
 }
 #endif
+
+// L2: light of the player's headlights in the air: lit air only, near the camera and inside the cones
+const float LAMP_RANGE = 45.0;
+const float LAMP_DENS = 0.012; // per unit; the beams are faint on purpose
+float lamp_air(vec3 u, float zend, float jitter) {
+    if (lk.head.x <= 0.0) return 0.0;
+    float send = min(zend, LAMP_RANGE), t0 = 0.0, sum = 0.0;
+    for (int i = 0; i < 12; i++) {
+        float f1 = float(i + 1) / 12.0, t1 = send * f1 * sqrt(f1);
+        vec3 x = u * mix(t0, t1, jitter);
+        float part = (t1 - t0);
+        t0 = t1;
+        vec3 r = x - lk.vcen.xyz; // never inside the vehicle
+        float m = max(max(abs(dot(r, lk.vax[0].xyz)) / lk.vax[0].w, abs(dot(r, lk.vax[1].xyz)) / lk.vax[1].w), abs(dot(r, lk.vax[2].xyz)) / lk.vax[2].w);
+        float outside = smoothstep(0.92, 1.0, m);
+        if (outside <= 0.0) continue;
+        for (int l = 0; l < 2; l++) {
+            vec3 L = lk.hpos[l].xyz - x;
+            float dist = length(L);
+            L /= dist;
+            float cone = smoothstep(lk.hdir[l].w, lk.hcos.x, dot(-L, lk.hdir[l].xyz));
+            float att = 1.0 / (1.0 + 0.05 * dist + 0.004 * dist * dist);
+            att *= smoothstep(0.5, 3.0, dist);
+            float k = cone * att * outside;
+            if (k < 0.004) continue;
+#ifndef NO_RT
+            if (trace(x, L, 0.05, max(dist - 1.0, 0.1), MASK_SCENE, false) >= 0.0) continue;
+#endif
+            float c = dot(-u, lk.hdir[l].xyz); // the light travels along hdir; forward scattering when it comes at the camera
+            sum += part * k * (0.45 + 0.55 * hg(c, 0.55));
+        }
+    }
+    return sum * LAMP_DENS * lk.head.x;
+}
 
 void main() {
     ivec2 q = ivec2(gl_GlobalInvocationID.xy);
@@ -87,6 +129,7 @@ void main() {
         shaft *= gain;
         full *= gain;
     }
+    if (lk.head.x > 0.0) light += lk.head_col.rgb * lamp_air(u, z * len, jitter);
     imageStore(scat_img, q, vec4(light, T));
     imageStore(aux_img, q, vec4(min(z, 1.0e4), shaft, 0.0, full));
 }

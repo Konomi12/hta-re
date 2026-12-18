@@ -19,7 +19,9 @@ typedef struct {
     float head_col[4];
     float hpos[2][4]; /* apex */
     float hdir[2][4]; /* unit direction, w = cos of the outer angle */
-    float hcos[4];    /* x = cos of the inner angle */
+    float hcos[4];    /* x = cos of the inner angle, y = number of lamps lit (0 = vehicle unknown or heading unsure) */
+    float vcen[4];    /* the player's vehicle: centre of its box (view space) */
+    float vax[3][4];  /* box axes (unit), w = half extent: the vehicle itself is never lit */
     /* L3 (sky), L4 (grass / ground detail): added with their stages */
 } look_params;
 
@@ -33,10 +35,12 @@ typedef struct {
 
 /* L2: the game has no light data for the headlights (docs/LOOK_PLAN.md, Ustalenia): two cones are put on the player's vehicle,
    found from its draws (veh_observe in hta_vk.c) */
-#define LOOK_HEAD_AXIS 4         /* local axis of the vehicle model that points forward: 0 +x, 1 -x, 2 +y, 3 -y, 4 +z, 5 -z (HTA_VK_HEAD_AXIS) */
-#define LOOK_HEAD_AHEAD 3.5f     /* metres in front of the vehicle's origin */
-#define LOOK_HEAD_UP 0.7f        /* above it */
-#define LOOK_HEAD_SIDE 0.8f
+#define LOOK_HEAD_BACK 0.3f      /* lamps this far behind the front of the vehicle's box */
+#define LOOK_HEAD_HEIGHT 0.95f   /* above the lowest point of the box (wheels on the ground) */
+#define LOOK_HEAD_SIDE 0.30f     /* of the width, either side of the centre line */
+#define LOOK_HEAD_MARGIN 0.35f   /* the box the lamps never light is this much larger than the vehicle */
+#define LOOK_HEAD_CONF_LEN 1.15f /* ratio of the longest to the next extent from which the heading counts as known */
+#define LOOK_HEAD_CONF_ASYM 1.15f /* ratio of the front to the rear extent from the origin (which end is the front) */
 #define LOOK_HEAD_PITCH 0.06f    /* radians down */
 #define LOOK_HEAD_INNER 0.94f    /* cos of the angle with full light (20 deg) */
 #define LOOK_HEAD_OUTER 0.80f    /* cos of the angle where it ends (37 deg) */

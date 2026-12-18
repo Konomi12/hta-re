@@ -208,3 +208,14 @@ Arkusz: `out/look/l2/sheet_l2.png`.
 **Ograniczenia:** orientacja osi „przód” dobrana na jednym modelu (ciężarówka): inne pojazdy mogą mieć inną oś lokalną;
 karoseria może się przełączać między częściami pojazdu; przyczepy/inne pojazdy w promieniu 30 m mogą być wybrane zamiast
 gracza, jeśli mają większą część.
+
+### L2 — reflektory, wersja 2 (poprawki po przeglądzie)
+- **Pojazd gracza nigdy nie jest oświetlany.** Z wierzchołków każdego rysowania z teksturą pojazdu (klasa z `hdtex.c`) liczony jest obrys lokalny + 48 próbek; części w promieniu 8 m od wybranej tworzą pudełko pojazdu (w układzie korpusu = największa część o osi „góra” zgodnej z górą widoku). Shader `fx_headlight.comp` pomija piksele w tym pudełku (+0,35 m marginesu, miękki brzeg), podobnie pasmo mgły. Pudełko liczy się z geometrii, więc zadziałało na ciężarówce i buggy.
+- **Wybór pojazdu gracza:** część, której początek rzutuje się najbliżej dolnego środka ekranu (NDC 0, −0,25), a nie „największa w 30 m”.
+- **Położenie lamp:** na rzeczywistym przodzie pudełka (0,3 m w głąb), 0,95 m nad najniższym punktem, ±30 % szerokości od osi. Macierz Mv = WVP·P⁻¹ ma obrót w kolumnach (nie w wierszach, jak zakładała wersja 1) — poprawione.
+- **Kierunek jazdy:** oś długości pudełka; strona przodu z profilu wysokości (koniec z kabiną/wyższy = przód; waga 1) plus kamera pościgowa (waga 0,6). Pewność = proporcje długości × siła przewagi; przy niskiej pewności światła gasną (`hcos.y`), zamiast świecić w złą stronę. Sprawdzone na 5 widokach: ciężarówka przodem w lewo (zapis „światło”, „błędy”), w prawo, do kamery, od kamery oraz buggy NPC (`HTA_VK_HEAD_OTHER=1`) — kierunek poprawny w każdym. Zapis „spadek” (widok od tyłu) daje pewność 0,7.
+- **Rzut światła do debugowania:** `HTA_VK_HEADLOG=1` drukuje pudełko, pewność, położenie lamp; stożek na klatce 6119 sprawdzony wizualnie (kolorowy rzut) — leży na drodze przed maską, 5–25 m.
+- **Cień RT** (`fx_headlight.comp`, wariant z ray query, gdy jest TLAS): jeden promień od piksela do każdej lampy (z odsunięciem po normalnej; liście przepuszczają część światła). Bez RT działa wariant `fx_headlight_nort`.
+- **Światło w mgle** (`fx_fog.comp`, przebieg 1): 12 kroków wzdłuż promienia do 45 m, wewnątrz stożków, z cieniem RT i fazą Henyeya-Greensteina; subtelne (`LAMP_DENS 0,012`), zależne od poziomu reflektorów; poza pudełkiem pojazdu. Gdy reflektory wyłączone, `lk.head.x = 0` i przebieg niczego nie dodaje.
+- Koszt (RTX 5080, 2560×1418): przebieg reflektorów z RT 0,63–0,65 ms (budżet 0,8); mgła z wiązkami w granicach szumu (scena 4,44–4,55 ms z mgłą i RT). Jasność dusk: +3,8 % (5), +6,3 % (10); przepalone piksele bez zmian (0,00007); migotanie 0,064 → 0,072/0,080.
+

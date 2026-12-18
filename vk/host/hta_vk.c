@@ -3839,6 +3839,7 @@ static int g_fog_cur;
 static buffer_t g_fog_stats; /* {mean sunlit share, haze brightness, sums} - see fx_fog_apply.comp */
 static float g_fog_mean = 1.0f, g_fog_haze = 0.8f;
 
+static buffer_t g_look_ubo;
 static void fx_fog(void)
 {
     image_t *di = main_ds ? depth_target(main_ds) : NULL;
@@ -3846,13 +3847,15 @@ static void fx_fog(void)
     int rt = g_rt_supported;
     if (!(strength > 0) || !g_mv_ready || !g_rt_sun_valid || !di || !color.img || di->w < bb_w || di->h < bb_h) return;
     if (rt && !g_rt_tlas_ready) return;
+    if (!look_update()) return;
     const VkDescriptorType SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                            TX = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     if (!g_fog_pipe[0]) {
-        VkDescriptorType t0[6] = {TX, SB, SB, SI, SI, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR};
+        VkDescriptorType t0[7] = {TX, SB, SB, SI, SI, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
+        if (!rt) t0[5] = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         VkDescriptorType t1[7] = {SI, SI, TX, TX, TX, SI, SI};
         VkDescriptorType t2[7] = {TX, SB, SB, SI, SI, SI, SB};
-        rt_compute(rt ? "fx_fog.spv" : "fx_fog_nort.spv", t0, rt ? 6 : 5, 128, &g_fog_pipe[0], &g_fog_layout[0], &g_fog_set[0],
+        rt_compute(rt ? "fx_fog.spv" : "fx_fog_nort.spv", t0, rt ? 7 : 6, 128, &g_fog_pipe[0], &g_fog_layout[0], &g_fog_set[0],
                    rt ? g_cut_dsl : VK_NULL_HANDLE);
         rt_compute("fx_fog_accum.spv", t1, 7, 16, &g_fog_pipe[1], &g_fog_layout[1], &g_fog_set[1], VK_NULL_HANDLE);
         rt_compute("fx_fog_apply.spv", t2, 7, 128, &g_fog_pipe[2], &g_fog_layout[2], &g_fog_set[2], VK_NULL_HANDLE);
@@ -3938,6 +3941,12 @@ static void fx_fog(void)
     rt_ao_write_set(g_fog_set[0], 2, SB, VK_NULL_HANDLE, wallb);
     rt_ao_write_set(g_fog_set[0], 3, SI, g_fog_scat.view, VK_NULL_HANDLE);
     rt_ao_write_set(g_fog_set[0], 4, SI, g_fog_aux.view, VK_NULL_HANDLE);
+    {   /* the look parameters (headlights in the air); zero lamps when the effect is off */
+        VkDescriptorBufferInfo lbi = {g_look_ubo.buf, 0, sizeof(look_params)};
+        VkWriteDescriptorSet wu = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_fog_set[0], .dstBinding = rt ? 6u : 5u, .descriptorCount = 1,
+                                   .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &lbi};
+        vkUpdateDescriptorSets(dev, 1, &wu, 0, NULL);
+    }
     if (rt) {
         VkWriteDescriptorSetAccelerationStructureKHR wa = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
                                                            .accelerationStructureCount = 1, .pAccelerationStructures = &g_tlas.as};
@@ -4272,17 +4281,24 @@ static void fx_grade(void)
 
 static buffer_t g_look_ubo;
 static float g_look_head_on;
+static look_params g_look;
 /* L2: headlights, one compute pass over the colour buffer (fx_headlight.comp), before the fog */
-static VkPipeline g_head_pipe;
-static VkPipelineLayout g_head_layout;
-static VkDescriptorSet g_head_set;
+static VkPipeline g_head_pipe[2]; /* [1] with ray query */
+static VkPipelineLayout g_head_layout[2];
+static VkDescriptorSet g_head_set[2];
 static void fx_headlight(void)
 {
     image_t *di = main_ds ? depth_target(main_ds) : NULL;
-    if (!look_head_level() || !color.img || !di || di->w < bb_w || di->h < bb_h || !look_update() || !(g_look_head_on > 0.001f)) return;
-    if (!g_head_pipe) {
-        VkDescriptorType t[3] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER};
-        rt_compute("fx_headlight.spv", t, 3, 40, &g_head_pipe, &g_head_layout, &g_head_set, VK_NULL_HANDLE);
+    if (!look_head_level() || !color.img || !di || di->w < bb_w || di->h < bb_h || !look_update() || !(g_look_head_on > 0.001f) || !(g_look.hcos[1] > 0.0f)) return;
+    int rt = g_rt_supported && g_rt_tlas_ready;
+    if (getenv("HTA_VK_HEADLOG")) fprintf(stderr, "headlight pass: frame %u rt %d\n", g_last_frame, rt);
+    const VkDescriptorType SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, TX = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                           UB = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    if (!g_head_pipe[rt]) {
+        VkDescriptorType t0[3] = {TX, SI, UB};
+        VkDescriptorType t1[6] = {TX, SB, SB, SI, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, UB};
+        if (rt) rt_compute("fx_headlight.spv", t1, 6, 48, &g_head_pipe[1], &g_head_layout[1], &g_head_set[1], g_cut_dsl);
+        else rt_compute("fx_headlight_nort.spv", t0, 3, 48, &g_head_pipe[0], &g_head_layout[0], &g_head_set[0], VK_NULL_HANDLE);
     }
     end_pass();
     rt_shadow_image();
@@ -4296,23 +4312,33 @@ static void fx_headlight(void)
     vkCmdCopyImage(fcb, color.img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_shadow_img.img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ic);
     to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_GENERAL);
     rt_ao_compute_barrier();
+    VkDescriptorSet set = g_head_set[rt];
     VkDescriptorImageInfo dii = {rt_sampler(), dview, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkDescriptorImageInfo ii = {VK_NULL_HANDLE, g_shadow_img.view, VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet wd = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = 0, .descriptorCount = 1,
+                               .descriptorType = TX, .pImageInfo = &dii};
+    vkUpdateDescriptorSets(dev, 1, &wd, 0, NULL);
     VkDescriptorBufferInfo lbi = {g_look_ubo.buf, 0, sizeof(look_params)};
-    VkWriteDescriptorSet w[3] = {
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_head_set, .dstBinding = 0, .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &dii},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_head_set, .dstBinding = 1, .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &ii},
-        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_head_set, .dstBinding = 2, .descriptorCount = 1,
-         .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &lbi}};
-    vkUpdateDescriptorSets(dev, 3, w, 0, NULL);
-    struct { float p00, p11, p20, p21, p22, p32, jx, jy; uint32_t w, h; } pc = {
+    VkWriteDescriptorSet wu = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = rt ? 5u : 2u, .descriptorCount = 1,
+                               .descriptorType = UB, .pBufferInfo = &lbi};
+    vkUpdateDescriptorSets(dev, 1, &wu, 0, NULL);
+    rt_ao_write_set(set, rt ? 3 : 1, SI, g_shadow_img.view, VK_NULL_HANDLE);
+    if (rt) {
+        memcpy(g_rt_wallbuf.map, g_rt_wall, (size_t)g_rt_nwall * 12);
+        rt_ao_write_set(set, 1, SB, VK_NULL_HANDLE, g_rt_view.buf);
+        rt_ao_write_set(set, 2, SB, VK_NULL_HANDLE, g_rt_wallbuf.buf);
+        VkWriteDescriptorSetAccelerationStructureKHR wa = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+                                                           .accelerationStructureCount = 1, .pAccelerationStructures = &g_tlas.as};
+        VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .pNext = &wa, .dstSet = set, .dstBinding = 4, .descriptorCount = 1,
+                                  .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR};
+        vkUpdateDescriptorSets(dev, 1, &w, 0, NULL);
+    }
+    struct { float p00, p11, p20, p21, p22, p32, jx, jy; uint32_t w, h, nwall, pad; } pc = {
         g_cam_proj[0], g_cam_proj[5], g_cam_proj[8], g_cam_proj[9], g_cam_proj[10], g_cam_proj[14],
-        g_dlss_on ? g_jx : 0.0f, g_dlss_on ? g_jy : 0.0f, bb_w, bb_h};
-    vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_head_pipe);
-    vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_head_layout, 0, 1, &g_head_set, 0, NULL);
-    vkCmdPushConstants(fcb, g_head_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+        g_dlss_on ? g_jx : 0.0f, g_dlss_on ? g_jy : 0.0f, bb_w, bb_h, rt ? g_rt_nwall : 0, 0};
+    vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_head_pipe[rt]);
+    vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_head_layout[rt], 0, 1, &set, 0, NULL);
+    if (rt) rt_bind_cutouts(g_head_layout[1]);
+    vkCmdPushConstants(fcb, g_head_layout[rt], VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     vkCmdDispatch(fcb, (bb_w + 7) / 8, (bb_h + 7) / 8, 1);
     to_layout(fcb, &g_shadow_img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     to_layout(fcb, &color, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
@@ -4840,7 +4866,6 @@ static int look_any(void) { return look_nrm_level() || look_head_level(); }
 static float g_look_head_on; /* 0..1: how much the headlights are lit (fades with the sun) */
 static float smoothstep_f(float a, float b, float x) { float t = (x - a) / (b - a); t = t < 0 ? 0 : t > 1 ? 1 : t; return t * t * (3 - 2 * t); }
 static buffer_t g_look_ubo;
-static look_params g_look;
 static uint32_t g_look_seq;
 static unsigned g_look_draws, g_look_variants, g_look_built;
 
@@ -4936,17 +4961,69 @@ static VkShaderModule ps_relief_variant(obj_t *ps, int tc)
 
 /* L2: the player's vehicle. Draws with a vehicle texture (hdtex.c knows the class from the file name) have their
    world-view matrix in the WVP constants: Mv = WVP * inverse(projection), rows = local axes and origin in view space.
-   The nearest big part stands for the vehicle (position, heading). */
-static float g_veh_mv[16];
-static uint32_t g_veh_seq, g_veh_found_seq, g_veh_cnt, g_veh_cands;
-static float g_veh_dist;
-static void veh_observe(uint32_t count, const obj_t *vs)
+   Every such part is remembered with the bounding box of its vertices (local space); look_update picks the vehicle the
+   camera follows (the part whose origin is nearest the lower middle of the screen), joins the parts around it and
+   measures the whole in the frame of its biggest part. */
+#define VEH_NS 48
+typedef struct { float mv[16], bmin[3], bmax[3]; uint32_t count; int has_bb; int ns; float smp[VEH_NS][3]; } veh_part;
+static veh_part g_vp[128];
+static int g_nvp;
+static uint32_t g_veh_seq;
+static struct { uint32_t vb, off, base, minv, nv; float bmin[3], bmax[3]; int ok; int ns; float smp[VEH_NS][3]; } g_bbc[256];
+
+/* bounding box of the draw's positions (float3 / float4 element, usage POSITION): cached */
+static int veh_bbox(const obj_t *decl, int indexed, int32_t base, uint32_t start, uint32_t count, uint32_t min_index, uint32_t num_vertices, float *bmin, float *bmax, int *ns, float (*smp)[3])
 {
-    if (g_veh_seq != g_frame_seq) { g_veh_seq = g_frame_seq; g_veh_cnt = 0; g_veh_dist = 1e9f; }
-    static int dbg = -1;
-    if (dbg < 0) dbg = getenv("HTA_VK_HEADLOG") != NULL;
-    if (dbg && g_last_frame >= 6119) fprintf(stderr, "veh draw: frame %u count %u ncon %d vs %08x tex0 %08x col %d row %d\n", g_last_frame, count, vs->ncon, cur_vs, cur_tex[0], g_rt_vp_col, g_rt_vp_row);
-    if (count < 100 || vs->ncon < 4 || g_cam_proj[0] == 0 || g_cam_proj[5] == 0) return;
+    int e;
+    for (e = 0; e < decl->ndecl; e++)
+        if (decl->decl[e][6] == 0 && decl->decl[e][7] == 0) break;
+    if (e == decl->ndecl) return 0;
+    const uint8_t *el = decl->decl[e];
+    uint32_t stream = el[0] | el[1] << 8, off = el[2] | el[3] << 8;
+    if (stream >= 16 || (el[4] != 2 && el[4] != 3)) return 0;
+    obj_t *vb = get_obj(stream_vb[stream], 1, 0);
+    uint32_t stride = stream_stride[stream];
+    if (!vb || !vb->cpu || stride < 12) return 0;
+    uint32_t v0 = indexed ? (uint32_t)base + min_index : start, nv = indexed ? num_vertices : count;
+    if (!nv) return 0;
+    uint32_t key = (stream_vb[stream] * 31u + v0 * 7u + nv + stream_off[stream]) & 255;
+    if (g_bbc[key].ok && g_bbc[key].vb == stream_vb[stream] && g_bbc[key].off == stream_off[stream] && g_bbc[key].base == v0 && g_bbc[key].nv == nv) {
+        memcpy(bmin, g_bbc[key].bmin, 12);
+        memcpy(bmax, g_bbc[key].bmax, 12);
+        *ns = g_bbc[key].ns;
+        memcpy(smp, g_bbc[key].smp, sizeof g_bbc[key].smp);
+        return 1;
+    }
+    for (int i = 0; i < 3; i++) { bmin[i] = 1e30f; bmax[i] = -1e30f; }
+    *ns = 0;
+    uint32_t sstep = nv / VEH_NS + 1;
+    for (uint32_t i = 0; i < nv; i++) {
+        uint64_t at = (uint64_t)stream_off[stream] + (uint64_t)(v0 + i) * stride + off;
+        if (at + 12 > vb->cpu_cap || at + 12 > vb->size) break;
+        float f[3];
+        memcpy(f, vb->cpu + at, 12);
+        for (int k = 0; k < 3; k++) {
+            if (!(fabsf(f[k]) < 1e5f)) goto bad;
+            if (f[k] < bmin[k]) bmin[k] = f[k];
+            if (f[k] > bmax[k]) bmax[k] = f[k];
+        }
+        if (i % sstep == 0 && *ns < VEH_NS) { memcpy(smp[*ns], f, 12); (*ns)++; }
+    }
+    if (!(bmin[0] <= bmax[0])) return 0;
+    g_bbc[key].vb = stream_vb[stream]; g_bbc[key].off = stream_off[stream]; g_bbc[key].base = v0; g_bbc[key].nv = nv; g_bbc[key].ok = 1;
+    memcpy(g_bbc[key].bmin, bmin, 12);
+    memcpy(g_bbc[key].bmax, bmax, 12);
+    g_bbc[key].ns = *ns;
+    memcpy(g_bbc[key].smp, smp, sizeof g_bbc[key].smp);
+    return 1;
+bad:
+    return 0;
+}
+
+static void veh_observe(uint32_t count, const obj_t *vs, const obj_t *decl, int indexed, int32_t base, uint32_t start, uint32_t min_index, uint32_t num_vertices)
+{
+    if (g_veh_seq != g_frame_seq) { g_veh_seq = g_frame_seq; g_nvp = 0; }
+    if (g_nvp >= 128 || count < 60 || vs->ncon < 4 || g_cam_proj[0] == 0 || g_cam_proj[5] == 0) return;
     float proj_inv[16], wvp[16], mv[16];
     if (!mat4_inv(g_cam_proj, proj_inv)) return;
     /* the layout of the constants (columns or rows) differs between shaders: the right one gives an affine matrix */
@@ -4959,9 +5036,112 @@ static void veh_observe(uint32_t count, const obj_t *vs)
     }
     if (!ok) return;
     float d = sqrtf(mv[12] * mv[12] + mv[13] * mv[13] + mv[14] * mv[14]);
-    if (mv[14] < 0.5f || d > 30.0f) return;
-    g_veh_cands++;
-    if (count > g_veh_cnt || (count == g_veh_cnt && d < g_veh_dist)) { /* the biggest part within reach: the body */ g_veh_dist = d; g_veh_cnt = count; memcpy(g_veh_mv, mv, sizeof mv); g_veh_found_seq = g_frame_seq; }
+    if (mv[14] < 0.5f || d > 40.0f) return;
+    veh_part *vp_ = &g_vp[g_nvp++];
+    memcpy(vp_->mv, mv, sizeof mv);
+    vp_->count = count;
+    vp_->has_bb = veh_bbox(decl, indexed, base, start, count, min_index, num_vertices, vp_->bmin, vp_->bmax, &vp_->ns, vp_->smp);
+}
+
+/* The vehicle of this frame: origin, unit axes (view space) of the body, extents along them (min / max, from the origin) */
+typedef struct { int valid; float org[3], ax[3][3], lo[3], hi[3]; float conf; int L, U; float usg, prof; } veh_t;
+static veh_t g_veh;
+static void veh_pick(const float *up)
+{
+    memset(&g_veh, 0, sizeof g_veh);
+    int best = -1;
+    float bs = 1e30f;
+    for (int i = 0; i < g_nvp; i++) {
+        const float *m = g_vp[i].mv;
+        float nx = m[12] / m[14] * g_cam_proj[0] + g_cam_proj[8], ny = m[13] / m[14] * g_cam_proj[5] + g_cam_proj[9];
+        float sc = hypotf(nx, (ny + 0.25f) * 0.7f) + 0.01f * m[14]; /* the camera follows the player: lower middle of the screen */
+        if (sc < bs) { bs = sc; best = i; }
+    }
+    if (best < 0) return;
+    if (getenv("HTA_VK_HEAD_OTHER")) { /* test aid: the nearest other vehicle instead of the player's */
+        float po[3] = {g_vp[best].mv[12], g_vp[best].mv[13], g_vp[best].mv[14]}, bs2 = 1e30f;
+        int b2 = -1;
+        for (int i = 0; i < g_nvp; i++) {
+            const float *m = g_vp[i].mv;
+            float dx = m[12] - po[0], dy = m[13] - po[1], dz = m[14] - po[2];
+            if (dx * dx + dy * dy + dz * dz < 15.0f * 15.0f) continue;
+            if (m[14] < bs2) { bs2 = m[14]; b2 = i; }
+        }
+        if (b2 < 0) return;
+        best = b2;
+    }
+    const float *o = g_vp[best].mv + 12;
+    int body = -1;
+    uint32_t bc = 0;
+    for (int i = 0; i < g_nvp; i++) {
+        const float *m = g_vp[i].mv + 12;
+        float dx = m[0] - o[0], dy = m[1] - o[1], dz = m[2] - o[2];
+        /* the body is the biggest part whose frame stands upright (turrets, wheels and effects are turned about) */
+        float ua = 0;
+        for (int k = 0; k < 3; k++) {
+            float a = fabsf(g_vp[i].mv[k] * up[0] + g_vp[i].mv[4 + k] * up[1] + g_vp[i].mv[8 + k] * up[2]) /
+                      sqrtf(g_vp[i].mv[k] * g_vp[i].mv[k] + g_vp[i].mv[4 + k] * g_vp[i].mv[4 + k] + g_vp[i].mv[8 + k] * g_vp[i].mv[8 + k] + 1e-12f);
+            if (a > ua) ua = a;
+        }
+        if (ua > 0.93f && dx * dx + dy * dy + dz * dz < 8.0f * 8.0f && g_vp[i].count > bc) { bc = g_vp[i].count; body = i; }
+    }
+    if (body < 0) return;
+    const float *bm = g_vp[body].mv;
+    g_veh.valid = 1;
+    for (int k = 0; k < 3; k++) {
+        /* the rotation comes out transposed from Mv = WVP * inverse(P): the local axis k is column k (checked: the up axis is
+           perpendicular to the ground in view space, the length axis is horizontal) */
+        float l = sqrtf(bm[k] * bm[k] + bm[4 + k] * bm[4 + k] + bm[8 + k] * bm[8 + k]);
+        for (int c = 0; c < 3; c++) g_veh.ax[k][c] = bm[4 * c + k] / (l > 1e-6f ? l : 1.0f);
+        g_veh.lo[k] = 1e30f; g_veh.hi[k] = -1e30f;
+    }
+    for (int c = 0; c < 3; c++) g_veh.org[c] = bm[12 + c];
+    int nbb = 0;
+    for (int i = 0; i < g_nvp; i++) {
+        const float *m = g_vp[i].mv + 12;
+        float dx = m[0] - o[0], dy = m[1] - o[1], dz = m[2] - o[2];
+        if (dx * dx + dy * dy + dz * dz >= 8.0f * 8.0f || !g_vp[i].has_bb) continue;
+        nbb++;
+        for (int corner = 0; corner < 8; corner++) { /* corners of the part's local box -> view space -> the body's frame */
+            float lc[3] = {corner & 1 ? g_vp[i].bmax[0] : g_vp[i].bmin[0], corner & 2 ? g_vp[i].bmax[1] : g_vp[i].bmin[1], corner & 4 ? g_vp[i].bmax[2] : g_vp[i].bmin[2]};
+            float pv[3];
+            for (int c = 0; c < 3; c++) pv[c] = lc[0] * g_vp[i].mv[4 * c] + lc[1] * g_vp[i].mv[4 * c + 1] + lc[2] * g_vp[i].mv[4 * c + 2] + g_vp[i].mv[12 + c] - g_veh.org[c];
+            for (int k = 0; k < 3; k++) {
+                float t = pv[0] * g_veh.ax[k][0] + pv[1] * g_veh.ax[k][1] + pv[2] * g_veh.ax[k][2];
+                if (t < g_veh.lo[k]) g_veh.lo[k] = t;
+                if (t > g_veh.hi[k]) g_veh.hi[k] = t;
+            }
+        }
+    }
+    if (!nbb) { g_veh.valid = 0; return; }
+    /* which way the model faces: the up axis and the length axis, then the height profile along the length (the hood end is lower) */
+    float bu = -1;
+    int U = 0, L = 0;
+    for (int k = 0; k < 3; k++) {
+        float a = fabsf(g_veh.ax[k][0] * up[0] + g_veh.ax[k][1] * up[1] + g_veh.ax[k][2] * up[2]);
+        if (a > bu) { bu = a; U = k; }
+    }
+    int k1 = (U + 1) % 3, k2 = (U + 2) % 3;
+    L = g_veh.hi[k1] - g_veh.lo[k1] >= g_veh.hi[k2] - g_veh.lo[k2] ? k1 : k2;
+    g_veh.L = L; g_veh.U = U;
+    g_veh.usg = (g_veh.ax[U][0] * up[0] + g_veh.ax[U][1] * up[1] + g_veh.ax[U][2] * up[2]) >= 0 ? 1.0f : -1.0f;
+    float ext = g_veh.hi[L] - g_veh.lo[L], third = ext / 3.0f, hl = -1e30f, hh = -1e30f, hmin = 1e30f;
+    for (int i = 0; i < g_nvp; i++) {
+        const float *m = g_vp[i].mv + 12;
+        float dx = m[0] - o[0], dy = m[1] - o[1], dz = m[2] - o[2];
+        if (dx * dx + dy * dy + dz * dz >= 8.0f * 8.0f) continue;
+        for (int j = 0; j < g_vp[i].ns; j++) {
+            float pv[3];
+            for (int c = 0; c < 3; c++) pv[c] = g_vp[i].smp[j][0] * g_vp[i].mv[4 * c] + g_vp[i].smp[j][1] * g_vp[i].mv[4 * c + 1] + g_vp[i].smp[j][2] * g_vp[i].mv[4 * c + 2] + g_vp[i].mv[12 + c] - g_veh.org[c];
+            float tl = pv[0] * g_veh.ax[L][0] + pv[1] * g_veh.ax[L][1] + pv[2] * g_veh.ax[L][2];
+            float tu = g_veh.usg * (pv[0] * g_veh.ax[U][0] + pv[1] * g_veh.ax[U][1] + pv[2] * g_veh.ax[U][2]);
+            if (tu < hmin) hmin = tu;
+            if (tl < g_veh.lo[L] + third && tu > hl) hl = tu;
+            if (tl > g_veh.hi[L] - third && tu > hh) hh = tu;
+        }
+    }
+    float hgt = g_veh.hi[U] - g_veh.lo[U];
+    g_veh.prof = (hl > -1e29f && hh > -1e29f && hgt > 0.5f) ? (hl - hh) / hgt : 0.0f; /* > 0: the high-L end is lower, so it is the front */
 }
 
 /* fill the parameter block for this frame, once; the camera is the game's own */
@@ -5002,36 +5182,72 @@ static int look_update(void)
         p->head[2] = LOOK_HEAD_RANGE;
         p->head[3] = LOOK_HEAD_VEIL * ramp * look_head_level() / 5.0f;
         p->head_col[0] = 1.0f; p->head_col[1] = 0.93f; p->head_col[2] = 0.78f;
-        /* the vehicle: its local forward axis (a row of Mv) projected on the horizontal plane, apex in front of its origin */
-        static int axis = -1;
-        if (axis < 0) axis = getenv("HTA_VK_HEAD_AXIS") ? atoi(getenv("HTA_VK_HEAD_AXIS")) : LOOK_HEAD_AXIS;
-        float fw[3] = {0, 0, 1}, org[3] = {0, 0, 0};
-        int have = g_veh_found_seq && g_frame_seq - g_veh_found_seq < 30;
-        if (have) {
-            const float *row = g_veh_mv + 4 * (axis >> 1);
-            float sg = (axis & 1) ? -1.0f : 1.0f, k = 0;
-            for (int i = 0; i < 3; i++) org[i] = g_veh_mv[12 + i];
-            for (int i = 0; i < 3; i++) k += sg * row[i] * v[i];
-            for (int i = 0; i < 3; i++) fw[i] = sg * row[i] - k * v[i];
-            float fl = sqrtf(fw[0] * fw[0] + fw[1] * fw[1] + fw[2] * fw[2]);
-            if (fl > 1e-4f) for (int i = 0; i < 3; i++) fw[i] /= fl; else have = 0;
-        }
-        if (!have) p->head[0] = p->head[3] = 0; /* no vehicle seen: no lights */
-        float rt3[3] = {fw[1] * v[2] - fw[2] * v[1], fw[2] * v[0] - fw[0] * v[2], fw[0] * v[1] - fw[1] * v[0]};
-        for (int i = 0; i < 2; i++) {
-            float sd = i ? LOOK_HEAD_SIDE : -LOOK_HEAD_SIDE, d3[3];
+        veh_pick(v);
+        if (getenv("HTA_VK_HEADLOG") && g_veh.valid)
+            fprintf(stderr, "head: frame %u parts %d org (%.1f %.1f %.1f) ax0 (%.2f %.2f %.2f) ax1 (%.2f %.2f %.2f) ax2 (%.2f %.2f %.2f) ext x %.1f..%.1f y %.1f..%.1f z %.1f..%.1f\n", g_last_frame, g_nvp,
+                    g_veh.org[0], g_veh.org[1], g_veh.org[2], g_veh.ax[0][0], g_veh.ax[0][1], g_veh.ax[0][2], g_veh.ax[1][0], g_veh.ax[1][1], g_veh.ax[1][2],
+                    g_veh.ax[2][0], g_veh.ax[2][1], g_veh.ax[2][2], g_veh.lo[0], g_veh.hi[0], g_veh.lo[1], g_veh.hi[1], g_veh.lo[2], g_veh.hi[2]);
+        /* heading: the longest extent of the vehicle's box is its length; the front is the end that reaches farther from the
+           origin (the model pivot sits towards the rear). Both tests give a confidence; lights fade out when it is low. */
+        static veh_t keep;
+        static uint32_t keep_seq;
+        if (g_veh.valid) { keep = g_veh; keep_seq = g_frame_seq; }
+        float conf = 0.0f, fw[3] = {0, 0, 1}, upv[3] = {0, 1, 0}, side[3] = {1, 0, 0};
+        float org[3] = {0, 0, 0}, len_lo = 0, len_hi = 0, up_lo = 0, sd_lo = 0, sd_hi = 0;
+        if (keep_seq && g_frame_seq - keep_seq < 30) {
+            const veh_t *vh = &keep;
+            float ext[3] = {vh->hi[0] - vh->lo[0], vh->hi[1] - vh->lo[1], vh->hi[2] - vh->lo[2]};
+            int L = vh->L, U = vh->U, S = 3 - L - U;
+            float bu = fabsf(vh->ax[U][0] * v[0] + vh->ax[U][1] * v[1] + vh->ax[U][2] * v[2]);
+            float second = ext[U] > ext[S] ? ext[U] : ext[S];
+            float lo = vh->lo[L], hi = vh->hi[L];
+            /* camera cue: the chase camera sits behind the vehicle (little weight: it may look from anywhere) */
+            float zh[3] = {-v[0] * v[2], -v[1] * v[2], 1.0f - v[2] * v[2]};
+            float zl = sqrtf(zh[0] * zh[0] + zh[1] * zh[1] + zh[2] * zh[2]) + 1e-6f;
+            float cam = (vh->ax[L][0] * zh[0] + vh->ax[L][1] * zh[1] + vh->ax[L][2] * zh[2]) / zl;
+            float score = -vh->prof / 0.18f + 0.6f * cam; /* the trucks' cab is the tallest end (the buggy is untested) */
+            float sgn = score >= 0 ? 1.0f : -1.0f;
+            float far_ = sgn > 0 ? hi : -lo;
+            conf = smoothstep_f(1.0f, LOOK_HEAD_CONF_LEN, ext[L] / (second > 0.1f ? second : 0.1f)) * smoothstep_f(0.2f, 0.6f, fabsf(score));
+            if (bu < 0.8f) conf = 0.0f; /* no axis is vertical: a tipped or odd model */
+            float usg = vh->usg;
             for (int c = 0; c < 3; c++) {
-                p->hpos[i][c] = org[c] + fw[c] * LOOK_HEAD_AHEAD + v[c] * LOOK_HEAD_UP + rt3[c] * sd;
+                fw[c] = sgn * vh->ax[L][c];
+                upv[c] = usg * vh->ax[U][c];
+                side[c] = vh->ax[S][c];
+                org[c] = vh->org[c];
+            }
+            len_hi = far_;
+            up_lo = usg > 0 ? vh->lo[U] : -vh->hi[U]; /* lowest point along the up direction */
+            sd_lo = vh->lo[S]; sd_hi = vh->hi[S];
+            /* the box the lamps never light */
+            for (int c = 0; c < 3; c++) p->vcen[c] = vh->org[c];
+            for (int k = 0; k < 3; k++) {
+                float mid = 0.5f * (vh->lo[k] + vh->hi[k]);
+                for (int c = 0; c < 3; c++) p->vcen[c] += vh->ax[k][c] * mid;
+                for (int c = 0; c < 3; c++) p->vax[k][c] = vh->ax[k][c];
+                p->vax[k][3] = 0.5f * (vh->hi[k] - vh->lo[k]) + LOOK_HEAD_MARGIN;
+            }
+        }
+        (void)len_lo;
+        if (conf <= 0.0f) { p->head[0] = p->head[3] = 0; }
+        else { p->head[0] *= conf; p->head[3] *= conf; }
+        p->hcos[1] = conf;
+        float wid = sd_hi - sd_lo, cs = 0.5f * (sd_hi + sd_lo);
+        for (int i = 0; i < 2; i++) {
+            float sd = cs + (i ? 1.0f : -1.0f) * LOOK_HEAD_SIDE * wid, d3[3];
+            for (int c = 0; c < 3; c++) {
+                p->hpos[i][c] = org[c] + fw[c] * (len_hi - LOOK_HEAD_BACK) + upv[c] * (up_lo + LOOK_HEAD_HEIGHT) + side[c] * sd;
                 d3[c] = fw[c] * cosf(LOOK_HEAD_PITCH) - v[c] * sinf(LOOK_HEAD_PITCH);
             }
             memcpy(p->hdir[i], d3, sizeof d3);
             p->hdir[i][3] = LOOK_HEAD_OUTER;
         }
         p->hcos[0] = LOOK_HEAD_INNER;
-        if (getenv("HTA_VK_HEADLOG") && have)
-            fprintf(stderr, "head: frame %u cands %u cnt %u dist %.1f origin (%.1f %.1f %.1f) rows x(%.2f %.2f %.2f) y(%.2f %.2f %.2f) z(%.2f %.2f %.2f) ramp %.2f\n", g_last_frame,
-                    g_veh_cands, g_veh_cnt, g_veh_dist, org[0], org[1], org[2], g_veh_mv[0], g_veh_mv[1], g_veh_mv[2], g_veh_mv[4], g_veh_mv[5], g_veh_mv[6],
-                    g_veh_mv[8], g_veh_mv[9], g_veh_mv[10], ramp);
+        if (getenv("HTA_VK_HEADLOG"))
+            fprintf(stderr, "lamps: frame %u conf %.2f head %.2f fw (%.2f %.2f %.2f) lamp0 (%.1f %.1f %.1f) lamp1 (%.1f %.1f %.1f) box c (%.1f %.1f %.1f) half %.1f %.1f %.1f ramp %.2f prof %.2f\n", g_last_frame, conf,
+                    p->head[0], fw[0], fw[1], fw[2], p->hpos[0][0], p->hpos[0][1], p->hpos[0][2], p->hpos[1][0], p->hpos[1][1], p->hpos[1][2],
+                    p->vcen[0], p->vcen[1], p->vcen[2], p->vax[0][3], p->vax[1][3], p->vax[2][3], g_look_head_on, keep.prof);
     }
     memcpy(g_look_ubo.map, p, sizeof *p);
     g_look_seq = g_frame_seq + 1;
@@ -5113,7 +5329,7 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     if (!ensure_pass()) { frame_skipped_rt++; return; }
     if (look_head_level() && !ffp_v && cur_ps && !g_post && !g_scene_done && cur_rt == backbuffer_id && g_pass_depth && rs[7] && rs[14] && !rs[27] &&
         hd_tex_class(cur_tex[0]))
-        veh_observe(count, vs);
+        veh_observe(count, vs, decl, indexed, base, start, min_index, num_vertices);
     /* L1: opaque and cut-out scene draws whose texture has a normal map get the relief variant of their pixel shader */
     int nv = 0;
     obj_t *nrm_t = NULL;
