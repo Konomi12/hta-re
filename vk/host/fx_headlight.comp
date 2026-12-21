@@ -23,7 +23,7 @@ layout(set = 0, binding = 1, rgba8) uniform image2D img;
 layout(set = 0, binding = 2, std140) uniform LookBlk {
 #endif
     vec4 proj0, proj1, sun, up, nrm, nrm2;
-    vec4 head;          // intensity (0 = off), -, range, veil on black
+    vec4 head;          // intensity (0 = off), glow of the lamps, range, veil on black
     vec4 head_col;      // colour
     vec4 hpos[2];       // view space apex
     vec4 hdir[2];       // view space unit direction, w = cos of the outer angle
@@ -47,7 +47,24 @@ void main() {
     vec3 r = P - lk.vcen.xyz;
     float m = max(max(abs(dot(r, lk.vax[0].xyz)) / lk.vax[0].w, abs(dot(r, lk.vax[1].xyz)) / lk.vax[1].w), abs(dot(r, lk.vax[2].xyz)) / lk.vax[2].w);
     float outside = smoothstep(0.92, 1.0, m);
-    if (outside <= 0.0) return;
+    // the lamps themselves: a glow where the camera can see into them
+    vec3 glow = vec3(0.0);
+    for (int i = 0; i < 2; i++) {
+        vec3 h = lk.hpos[i].xyz + lk.hdir[i].xyz * 0.25;
+        if (h.z < 0.5) continue;
+        float face = smoothstep(0.05, 0.8, dot(normalize(-h), lk.hdir[i].xyz));
+        if (face <= 0.0) continue;
+        vec2 n = vec2(h.x * pc.p00 / h.z + pc.p20, h.y * pc.p11 / h.z + pc.p21);
+        vec2 c = vec2((n.x * 0.5 + 0.5) * float(pc.w), (0.5 - n.y * 0.5) * float(pc.h));
+        float px = 0.5 * float(pc.h) * pc.p11 / h.z; // pixels per metre there
+        float q = length(vec2(p) + 0.5 - c) / px;
+        if (q > 1.6) continue;
+        ivec2 lp = ivec2(c);
+        if (lp.x < 0 || lp.y < 0 || lp.x >= int(pc.w) || lp.y >= int(pc.h)) continue;
+        if (zview(texelFetch(depth_tex, lp, 0).r) < h.z - 0.8) continue; // something stands in front of the lamp
+        glow += lk.head_col.rgb * (lk.head.y * face * (1.1 * exp(-q * q * 90.0) + 0.30 * exp(-q * q * 9.0) + 0.07 * exp(-q * q * 2.0)));
+    }
+    if (outside <= 0.0 && glow.r <= 0.001) return;
     vec3 N = depth_normal(p, P);
     if (dot(N, N) == 0.0) N = normalize(-P);
     float lit = 0.0;
@@ -60,7 +77,7 @@ void main() {
         float att = 1.0 / (1.0 + 0.05 * dist + 0.004 * dist * dist);
         att *= 1.0 - smoothstep(0.6 * lk.head.z, lk.head.z, dist);
         att *= smoothstep(1.2, 4.5, dist); // right at the lamps
-        float nl = max(dot(N, L), 0.0) * 0.85 + 0.15; // a little wrap: grass and rough ground
+        float nl = max(dot(N, L), 0.0) * 0.55 + 0.45; // wrapped: the beams graze the ground, and rough ground catches them
         float k = cone * att * nl;
 #ifndef NO_RT
         if (k > 0.002) {
@@ -73,10 +90,10 @@ void main() {
         lit += k;
     }
     lit *= outside;
-    if (lit <= 0.0) return;
+    if (lit <= 0.0 && glow.r <= 0.001) return;
     vec4 c = imageLoad(img, p);
     vec3 col = c.bgr;
-    vec3 add = col * (lk.head_col.rgb * (lit * lk.head.x)) + lk.head_col.rgb * (lit * lk.head.w); // albedo lit, plus a faint veil on black
+    vec3 add = col * (lk.head_col.rgb * (lit * lk.head.x)) + lk.head_col.rgb * (lit * lk.head.w) + glow; // albedo lit, plus a faint veil on black
     vec3 o = col + add;
     // soft shoulder: no clipping to white
     vec3 over = max(o - 0.78, 0.0);

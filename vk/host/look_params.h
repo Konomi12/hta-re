@@ -14,7 +14,7 @@ typedef struct {
     /* L1: normal maps. strength (cfg 0..10 / 5, 1 = the maps as made), ambient, sun weight, weight of the sky-light relief */
     float nrm[4];
     float nrm2[4];  /* ratio floor, ratio ceiling, tangent handedness (+1 / -1), unused */
-    /* L2: headlights (fx_headlight.comp). head: intensity (0 = off), -, range, veil on black; cones in view space */
+    /* L2: headlights (fx_headlight.comp). head: intensity (0 = off), glow of the lamps, range, veil on black; cones in view space */
     float head[4];
     float head_col[4];
     float hpos[2][4]; /* apex */
@@ -26,7 +26,7 @@ typedef struct {
     float sky[4];     /* intensity (level / 5), cloud cover, time (s), cloud opacity */
     float wrot[3][4]; /* rows: view-space direction -> world direction */
     /* L4: grass (fx_grass_gen.comp, grass.vert) */
-    float grass[4];   /* density scale (level / 5), blade card size, time (s), distance where the grass is gone */
+    float grass[4];   /* density scale (level / 5), blade height, time (s), distance where the grass is gone */
     float cam[4];     /* xyz: camera position part of the view matrix (row 3), to get world positions */
 } look_params;
 
@@ -38,8 +38,8 @@ typedef struct {
 #define LOOK_NRM_MAX 1.45f
 #define LOOK_FADE_RANGE 140.0f   /* view-space distance where the relief has faded out */
 
-#define LOOK_GRASS_SIZE 0.55f    /* blade card size in game units (a truck is about 6) */
-#define LOOK_GRASS_FAR 50.0f     /* blades are gone at this distance */
+#define LOOK_GRASS_SIZE 0.48f    /* mean blade height in game units (a truck is about 6 long) */
+#define LOOK_GRASS_FAR 75.0f     /* blades are gone at this distance */
 #define LOOK_SKY_COVER 0.52f     /* share of the sky under cloud */
 #define LOOK_SKY_CLOUD 0.75f     /* opacity of the clouds at level 5 */
 
@@ -49,13 +49,11 @@ typedef struct {
 #define LOOK_HEAD_HEIGHT 0.95f   /* above the lowest point of the box (wheels on the ground) */
 #define LOOK_HEAD_SIDE 0.30f     /* of the width, either side of the centre line */
 #define LOOK_HEAD_MARGIN 0.35f   /* the box the lamps never light is this much larger than the vehicle */
-#define LOOK_HEAD_CONF_LEN 1.15f /* ratio of the longest to the next extent from which the heading counts as known */
-#define LOOK_HEAD_CONF_ASYM 1.15f /* ratio of the front to the rear extent from the origin (which end is the front) */
 #define LOOK_HEAD_PITCH 0.06f    /* radians down */
 #define LOOK_HEAD_INNER 0.94f    /* cos of the angle with full light (20 deg) */
 #define LOOK_HEAD_OUTER 0.80f    /* cos of the angle where it ends (37 deg) */
-#define LOOK_HEAD_RANGE 45.0f
-#define LOOK_HEAD_GAIN 3.6f      /* at level 5 */
+#define LOOK_HEAD_RANGE 60.0f
+#define LOOK_HEAD_GAIN 4.2f      /* at level 5 */
 #define LOOK_HEAD_VEIL 0.08f
 #define LOOK_HEAD_FADE_FRAMES 15 /* lights on / off over about 0.25 s */
 
