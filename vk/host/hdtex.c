@@ -185,7 +185,7 @@ static uint8_t *g_vehcls;
 static char **g_vehname;
 static size_t g_nveh;
 #define CLS_SLOTS 8192
-static struct { uint32_t id; uint8_t cls; const char *name; } g_cls[CLS_SLOTS];
+static struct { uint32_t id; uint8_t cls; const char *name; uint64_t hash; float gr; } g_cls[CLS_SLOTS];
 
 static void veh_load(const char *root)
 {
@@ -203,7 +203,9 @@ static void veh_load(const char *root)
         const char *base = strrchr(last, '/');
         base = base ? base + 1 : last;
         if (!strncmp(last, "models/vehicles", 15)) cls = 1;
-        else if (!strncmp(last, "tiles/", 6)) cls = strstr(base, "grass") && !strstr(base, "rock") ? 2 : 4; /* L4: terrain tiles: grass, other */
+        else if (!strncmp(last, "tiles/", 6)) cls = !strncmp(base, "mask", 4) ? 7 /* L4: the terrain's blend mask */
+                  : strstr(base, "rock") || strstr(base, "ston") || strstr(base, "pebble") || strstr(base, "snow") || strstr(base, "water") ? 4 /* no grass on it */
+                  : strstr(base, "grass") ? 2 : strstr(base, "ground") ? 6 /* soil: grass where the colour map is green */ : 4;
         else if (strstr(last, "models/roads/")) cls = 5; /* L4: road strips */
         else if (strstr(last, "/dribs/") && (strstr(base, "grass") || strstr(base, "fern"))) cls = 3;   /* L4: the game's own blade textures */
         if (!cls) continue;
@@ -218,7 +220,7 @@ static void veh_load(const char *root)
     fclose(f);
 }
 
-static void cls_set(uint32_t id, int cls, const char *name)
+static void cls_set(uint32_t id, int cls, const char *name, uint64_t hash, float gr)
 {
     pthread_mutex_lock(&g_mx);
     uint32_t i = (id >> 3) * 2654435761u & (CLS_SLOTS - 1);
@@ -226,6 +228,8 @@ static void cls_set(uint32_t id, int cls, const char *name)
     g_cls[i].id = id;
     g_cls[i].cls = (uint8_t)cls;
     g_cls[i].name = name;
+    g_cls[i].hash = hash;
+    g_cls[i].gr = gr;
     pthread_mutex_unlock(&g_mx);
 }
 
@@ -240,6 +244,32 @@ const char *hd_tex_name(uint32_t id)
     }
     pthread_mutex_unlock(&g_mx);
     return n;
+}
+
+uint64_t hd_tex_hash(uint32_t id)
+{
+    uint64_t h = 0;
+    pthread_mutex_lock(&g_mx);
+    uint32_t i = (id >> 3) * 2654435761u & (CLS_SLOTS - 1);
+    for (int k = 0; k < 64 && g_cls[i].id; k++) {
+        if (g_cls[i].id == id) { h = g_cls[i].hash; break; }
+        i = (i + 1) & (CLS_SLOTS - 1);
+    }
+    pthread_mutex_unlock(&g_mx);
+    return h;
+}
+
+float hd_tex_greenred(uint32_t id)
+{
+    float g = 0;
+    pthread_mutex_lock(&g_mx);
+    uint32_t i = (id >> 3) * 2654435761u & (CLS_SLOTS - 1);
+    for (int k = 0; k < 64 && g_cls[i].id; k++) {
+        if (g_cls[i].id == id) { g = g_cls[i].gr; break; }
+        i = (i + 1) & (CLS_SLOTS - 1);
+    }
+    pthread_mutex_unlock(&g_mx);
+    return g;
 }
 
 int hd_tex_class(uint32_t id)
@@ -425,7 +455,19 @@ static res_t *run_job(const job_t *j)
         const char *nm = NULL;
         for (size_t i = 0; i < g_nveh; i++)
             if (g_veh[i] == hash) { cls = g_vehcls[i]; nm = g_vehname[i]; break; }
-        cls_set(j->id, cls, nm);
+        float gr = 0;
+        if (!cls && j->fmt == 827611204u && j->w == j->h && j->w >= 512) { /* DXT1, maybe the colour map of the level: mean green / mean red */
+            double r = 0, g = 0;
+            for (uint32_t y = 0; y < j->rows; y++)
+                for (uint32_t x = 0; x + 8 <= j->row; x += 8) {
+                    const uint8_t *b = (const uint8_t *)j->data + (size_t)y * j->row + x;
+                    uint32_t c0 = b[0] | b[1] << 8, c1 = b[2] | b[3] << 8;
+                    r += ((c0 >> 11) + (c1 >> 11)) / 31.0;
+                    g += (((c0 >> 5) & 63) + ((c1 >> 5) & 63)) / 63.0;
+                }
+            gr = r > 0 ? (float)(g / r) : 0;
+        }
+        cls_set(j->id, cls, nm, hash, gr);
     }
     if (in_list(g_excl, g_nexcl, hash)) {
         if (log) fprintf(stderr, "hdtex: %016llx %ux%u excluded\n", (unsigned long long)hash, j->w, j->h);

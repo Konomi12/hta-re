@@ -29,6 +29,8 @@ int hd_poll(hd_result *r, size_t max_bytes, int wait);
 int hd_busy(void); /* jobs or results outstanding */
 /* 1 if the texture (object id) was hashed as a vehicle texture (models/vehicles in the manifest), else 0 or not yet known */
 int hd_tex_class(uint32_t id);
+float hd_tex_greenred(uint32_t id); /* mean green / red of a large DXT1 texture without a class (the level's colour map), 0 = other */
+uint64_t hd_tex_hash(uint32_t id); /* content hash of a texture (0 = not hashed yet) */
 const char *hd_tex_name(uint32_t id); /* file name of a texture of a known class (tiles, roads, vehicles), else NULL */
 void hd_get_counts(hd_counts *c);
 #endif

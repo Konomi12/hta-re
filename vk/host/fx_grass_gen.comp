@@ -1,132 +1,150 @@
 #version 460
-// L4: dense grass on the terrain (docs/LOOK_PLAN.md). One thread per triangle of the terrain draws whose
-// tile is a grass tile (captured clip-space vertices). Blades are seeded from the triangle's place in the
-// WORLD (not from the draw order or the camera), so nothing pops or shimmers when the view changes; thinning
-// with distance drops blades one by one and a blade grows from nothing before it appears. Skipped: steep
-// triangles, roots on a road strip (mask pass), roots inside the player's vehicle, roots off screen.
-layout(local_size_x = 64) in;
-layout(set = 0, binding = 0, std430) readonly buffer Pos { vec4 p[]; } pos;
-layout(set = 0, binding = 1, std430) readonly buffer Idx { uint i[]; } idx;
-layout(set = 0, binding = 2, std430) readonly buffer Geoms { uvec4 g[]; } geoms; // first slot, first index, first triangle, triangles
-layout(set = 0, binding = 3, std430) writeonly buffer Inst { vec4 v[]; } inst;   // 2 vec4 per blade card
-layout(set = 0, binding = 4, std430) buffer Args { uint vcount, icount, first, finst; uint pad[8]; } args;
-layout(set = 0, binding = 5) uniform sampler2D ground; // the scene colour, read in place
-layout(set = 0, binding = 6, rg32f) uniform readonly image2D masks;  // r: view depth of the nearest road strip (0 = none), g: view depth of the grass tiles (0 = none)
-layout(set = 0, binding = 7, std140) uniform LookBlk {
+// L4: dense grass (docs/LOOK_PLAN.md). One thread per half-metre patch of a grid that is fixed in the WORLD, so blades never
+// jump when the camera or the draw order changes. Height, roads and rock come from the map drawn from above (grass_mask.*);
+// where grass grows comes from the game's own colour map of the level (green meadows, tan roads and dirt) and its grass tiles.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, std430) writeonly buffer Inst { vec4 v[]; } inst;   // 2 vec4 per blade
+layout(set = 0, binding = 1, std430) buffer Args { uint vcount, icount, first, finst; uint pad[8]; } args;
+layout(set = 0, binding = 2) uniform sampler2D ground;  // the scene colour, read in place
+layout(set = 0, binding = 3, rgba32f) uniform readonly image2D map; // r height above the camera (< -1e8: nothing), g grass tile, b road, a rock
+layout(set = 0, binding = 4) uniform sampler2D land;    // the colour map of the level
+layout(set = 0, binding = 5) uniform sampler2D depth_tex;
+layout(set = 0, binding = 6, std140) uniform LookBlk {
     vec4 proj0, proj1, sun, up, nrm, nrm2;
     vec4 head, head_col, hpos[2], hdir[2], hcos, vcen, vax[3];
     vec4 sky;
     vec4 wrot[3];
-    vec4 grass;  // density scale (level / 5), blade size, time, fade distance
-    vec4 cam;    // camera position part of the view matrix (row 3)
+    vec4 grass;  // density scale (level / 5), blade height, time, fade distance
+    vec4 cam;
 } lk;
-layout(push_constant) uniform PC { uint ngeom, ntri, maxinst, frame; float p00, p11, p20, p21; uint w, h; } pc;
+layout(push_constant) uniform PC {
+    ivec2 cell;       // world number of the first patch
+    vec2 off;         // its corner relative to the camera
+    vec2 morg;        // the map's corner relative to the camera
+    float mscale;     // map texels per metre
+    uint n, maxinst;
+    float thr;        // green / red ratio of the colour map above which it is a meadow (< 0: no colour map)
+    vec2 lscale, lcam; // world metres -> colour map; the camera's place in it
+    float jx, jy;
+    uint dbg, w, h, pad;
+} pc;
 
+const float PATCH = 0.5;
 uint pcg(uint v) { uint s = v * 747796405u + 2891336453u; uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u; return (w >> 22u) ^ w; }
 float rnd(uint v) { return float(pcg(v)) * (1.0 / 4294967296.0); }
+#define CNT(i) if (pc.dbg != 0u) atomicAdd(args.pad[i], 1u)
 
-// smooth value noise on the world (x, z), stable under any camera move
-float vnoise(vec2 p, uint salt) {
-    vec2 i = floor(p), f = fract(p);
+// value noise on whole world patches (`per` patches per cell), the same from every view
+float vnoise(ivec2 c, vec2 f0, int per, uint salt) {
+    ivec2 i = ivec2(floor(vec2(c) / float(per)));
+    vec2 f = (vec2(c - i * per) + f0) / float(per);
     f = f * f * (3.0 - 2.0 * f);
-    float a = rnd(uint(int(i.x)) * 1597334677u ^ uint(int(i.y)) * 3812015801u ^ salt);
-    float b = rnd(uint(int(i.x) + 1) * 1597334677u ^ uint(int(i.y)) * 3812015801u ^ salt);
-    float c = rnd(uint(int(i.x)) * 1597334677u ^ uint(int(i.y) + 1) * 3812015801u ^ salt);
-    float d = rnd(uint(int(i.x) + 1) * 1597334677u ^ uint(int(i.y) + 1) * 3812015801u ^ salt);
-    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+    float a = rnd(uint(i.x) * 1597334677u ^ uint(i.y) * 3812015801u ^ salt);
+    float b = rnd(uint(i.x + 1) * 1597334677u ^ uint(i.y) * 3812015801u ^ salt);
+    float d = rnd(uint(i.x) * 1597334677u ^ uint(i.y + 1) * 3812015801u ^ salt);
+    float e = rnd(uint(i.x + 1) * 1597334677u ^ uint(i.y + 1) * 3812015801u ^ salt);
+    return mix(mix(a, b, f.x), mix(d, e, f.x), f.y);
 }
+vec4 mapat(vec2 xz) {
+    ivec2 t = clamp(ivec2((xz - pc.morg) * pc.mscale), ivec2(0), imageSize(map) - 1);
+    return imageLoad(map, t);
+}
+vec3 landat(vec2 xz) { // bilinear by hand: the shared sampler is a point sampler
+    ivec2 sz = textureSize(land, 0);
+    vec2 t = fract(pc.lcam + xz * pc.lscale) * vec2(sz) - 0.5;
+    ivec2 i = ivec2(floor(t));
+    vec2 f = t - vec2(i);
+    ivec2 m = sz - 1;
+    return mix(mix(texelFetch(land, clamp(i, ivec2(0), m), 0).rgb, texelFetch(land, clamp(i + ivec2(1, 0), ivec2(0), m), 0).rgb, f.x),
+               mix(texelFetch(land, clamp(i + ivec2(0, 1), ivec2(0), m), 0).rgb, texelFetch(land, clamp(i + ivec2(1, 1), ivec2(0), m), 0).rgb, f.x), f.y);
+}
+vec3 toview(vec3 w) { return w.x * lk.wrot[0].xyz + w.y * lk.wrot[1].xyz + w.z * lk.wrot[2].xyz; }
 
 void main() {
-    uint tt = gl_GlobalInvocationID.x;
-    uint lane = tt & 3u; // four threads share a triangle
-    uint t = tt >> 2u;
-    if (t >= pc.ntri) return;
-    uint lo = 0u, hi = pc.ngeom - 1u; // last geometry whose first triangle is <= t
-    while (lo < hi) { uint mid = (lo + hi + 1u) >> 1u; if (geoms.g[mid].z <= t) lo = mid; else hi = mid - 1u; }
-    uvec4 g = geoms.g[lo];
-    uint tri = t - g.z;
-    vec3 v[3];
-    for (int k = 0; k < 3; k++) {
-        vec4 c = pos.p[g.x + idx.i[g.y + 3u * tri + uint(k)]];
-        v[k] = vec3((c.x - pc.p20 * c.w) / pc.p00, (c.y - pc.p21 * c.w) / pc.p11, c.w);
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= pc.n || id.y >= pc.n) return;
+    ivec2 cell = pc.cell + ivec2(id);
+    vec2 c0 = pc.off + vec2(id) * PATCH, cc = c0 + 0.5 * PATCH;
+    float far = lk.grass.w;
+    if (dot(cc, cc) > far * far) return;
+    vec4 m = mapat(cc);
+    if (m.r < -1e8) return;
+    vec3 V = toview(vec3(cc.x, m.r, cc.y));
+    float d = length(V);
+    if (d > far) return;
+    // frustum, one metre of margin
+    float mx = (abs(V.x * lk.proj0.x + V.z * lk.proj0.z) - V.z) / sqrt(lk.proj0.x * lk.proj0.x + 1.0);
+    float my = (abs(V.y * lk.proj0.y + V.z * lk.proj0.w) - V.z) / sqrt(lk.proj0.y * lk.proj0.y + 1.0);
+    if (V.z < -1.0 || mx > 1.0 || my > 1.2) return;
+    CNT(0);
+    // how much grass belongs here
+    float hx = mapat(cc + vec2(0.7, 0.0)).r - mapat(cc - vec2(0.7, 0.0)).r, hz = mapat(cc + vec2(0.0, 0.7)).r - mapat(cc - vec2(0.0, 0.7)).r;
+    if (max(abs(hx), abs(hz)) > 1.6) { CNT(1); return; } // cliffs, map edges
+    float want = m.g * 0.55;
+    vec3 lc = vec3(0.35);
+    if (pc.thr > 0.0) {
+        lc = landat(cc + 1.5 * (vec2(vnoise(cell, vec2(0.5), 3, 0x51u), vnoise(cell, vec2(0.5), 3, 0x52u)) - 0.5));
+        float q = lc.g / max(lc.r, 0.004);
+        float green = smoothstep(pc.thr, pc.thr * 1.07, q) * (1.0 - smoothstep(0.95, 1.1, lc.b / max(lc.g, 0.004)));
+        want = max(green, want * smoothstep(pc.thr * 0.93, pc.thr, q));
     }
-    if (v[0].z < 0.5 || v[1].z < 0.5 || v[2].z < 0.5) return;
-    vec3 cen = (v[0] + v[1] + v[2]) * (1.0 / 3.0);
-    float dist = length(cen);
-    float fade_far = lk.grass.w * (1.0 + 0.3 * max(lk.grass.x - 1.0, 0.0)); // level 10 sees farther
-    if (dist > fade_far + 6.0) return;
-    vec3 cr = cross(v[1] - v[0], v[2] - v[0]);
-    float area2 = length(cr);
-    if (!(area2 > 1e-4) || area2 > 2000.0) return;
-    vec3 n = cr / area2;
-    float nu = dot(n, lk.up.xyz);
-    if (abs(nu) < 0.80) return; // slopes and cliffs
-    // the triangle's place in the world: stable seed
-    vec3 rel = cen - lk.cam.xyz;
-    vec3 wc = vec3(dot(rel, lk.wrot[0].xyz), dot(rel, lk.wrot[1].xyz), dot(rel, lk.wrot[2].xyz));
-    ivec3 q = ivec3(floor(wc * 40.0 + 0.5));
-    uint seed = pcg(uint(q.x) * 73856093u ^ uint(q.z) * 19349663u ^ uint(q.y) * 83492791u);
-    float area = 0.5 * area2;
-    float perm2 = 40.0 * lk.grass.x; // blade cards per square unit at full density
-    uint kmax = min(uint(ceil(area * perm2)), uint(192.0 * max(lk.grass.x, 1.0)));
+    want *= 1.0 - m.a * 0.92;
+    if (want < 0.02) { CNT(2); return; }
+    // roads and paving: thinner and shorter over the last 1.5 m
+    float clear_ = 1.0;
+    for (int k = 0; k < 12; k++) {
+        float a = 0.5235988 * float(k), r = k % 3 == 0 ? 0.45 : k % 3 == 1 ? 0.95 : 1.5;
+        vec4 t = mapat(cc + r * vec2(cos(a), sin(a)));
+        if (t.b > 0.5) clear_ = min(clear_, r * 0.5);
+    }
+    if (m.b > 0.5) { CNT(3); return; }
+    // clumps and thin spots
+    float big = vnoise(cell, vec2(0.5), 17, 0x1234u), mid = vnoise(cell, vec2(0.5), 5, 0x5678u);
+    float lush = smoothstep(0.18, 0.62, 0.55 * big + 0.45 * mid);
+    want *= clear_ * mix(0.25, 1.0, lush);
+    // fewer and wider blades with distance: about the same cover
+    float q = pow(clamp(8.0 / max(d, 0.1), 0.0, 1.0), 1.35);
+    float dens = 340.0 * PATCH * PATCH * min(lk.grass.x, 2.0) ;
+    float nb = dens * want * q;
+    uint cnt = uint(ceil(nb));
+    uint seed = pcg(uint(cell.x) * 73856093u ^ uint(cell.y) * 19349663u);
+    float edge = 1.0 - smoothstep(0.65, 1.0, d / far);
+    float tall = (0.55 + 0.75 * mid) * mix(0.85, 1.0, lush) * mix(0.75, 1.0, clear_);
     bool box = lk.vax[0].w > 0.0;
-    for (uint k = lane; k < kmax; k += 4u) {
+    vec3 fall = lc * 0.62; // ground colour where the root is hidden: colour map times a mean tile
+    for (uint k = 0u; k < cnt; k++) {
         uint s = pcg(seed + k * 2654435761u);
-        float a = rnd(s), b = rnd(s ^ 0x9e3779b9u);
-        if (a + b > 1.0) { a = 1.0 - a; b = 1.0 - b; }
-        vec3 P = v[0] + a * (v[1] - v[0]) + b * (v[2] - v[0]);
-        float d = length(P);
-        float r = rnd(s ^ 0x85ebca6bu);
-        float lod = 1.0 + 1.2 * smoothstep(0.15 * fade_far, 0.8 * fade_far, d);
-        float keep = (1.0 - smoothstep(0.55 * fade_far, fade_far, d)) / (lod * lod); // share of the blades that stay at this distance
-        if (keep <= r) continue; // (cheap test first: most far blades end here)
-        vec3 relp = P - lk.cam.xyz;
-        vec2 wp = vec2(dot(relp, lk.wrot[0].xyz), dot(relp, lk.wrot[2].xyz)); // world x, z
-        // clumps: the grass comes in patches with bare ground between them
-        float clump = vnoise(wp * 0.16, 0x1234u) * 0.65 + vnoise(wp * 0.55, 0x5678u) * 0.35;
-        keep *= smoothstep(0.22, 0.38, clump);
-        if (keep <= r) continue;
-        // on screen (with a margin)
-        float ix = (P.x * pc.p00 + P.z * pc.p20) / P.z, iy = (P.y * pc.p11 + P.z * pc.p21) / P.z;
-        if (abs(ix) > 1.08 || abs(iy) > 1.12) continue;
-        if (box) { // never grass inside the player's vehicle (a little larger than its box)
+        vec2 xz = c0 + PATCH * vec2(rnd(s), rnd(s ^ 0x9e3779b9u));
+        vec4 t = mapat(xz);
+        if (t.r < -1e8 || t.b > 0.5) continue;
+        // height: bilinear over the map (0.15 m texels)
+        vec2 mt = (xz - pc.morg) * pc.mscale - 0.5;
+        ivec2 mi = ivec2(floor(mt));
+        vec2 mf = mt - vec2(mi);
+        vec4 hs = vec4(imageLoad(map, mi).r, imageLoad(map, mi + ivec2(1, 0)).r, imageLoad(map, mi + ivec2(0, 1)).r, imageLoad(map, mi + ivec2(1, 1)).r);
+        float h = min(min(hs.x, hs.y), min(hs.z, hs.w)) < -1e8 ? t.r : mix(mix(hs.x, hs.y, mf.x), mix(hs.z, hs.w, mf.x), mf.y);
+        vec3 P = toview(vec3(xz.x, h, xz.y));
+        if (P.z < 0.3) continue;
+        if (box) { // not inside the player's vehicle
             vec3 rr = P - lk.vcen.xyz;
-            float m = max(max(abs(dot(rr, lk.vax[0].xyz)) / lk.vax[0].w, abs(dot(rr, lk.vax[1].xyz)) / lk.vax[1].w), abs(dot(rr, lk.vax[2].xyz)) / lk.vax[2].w);
-            if (m < 1.25) continue;
+            float mm = max(max(abs(dot(rr, lk.vax[0].xyz)) / lk.vax[0].w, abs(dot(rr, lk.vax[1].xyz)) / lk.vax[1].w), abs(dot(rr, lk.vax[2].xyz)) / lk.vax[2].w);
+            if (mm < 0.95) continue;
         }
-        ivec2 pix = ivec2(int((ix * 0.5 + 0.5) * float(pc.w)), int((0.5 - iy * 0.5) * float(pc.h)));
-        pix = clamp(pix, ivec2(0), ivec2(int(pc.w) - 1, int(pc.h) - 1));
-        // edges: the grass thins and shrinks over ~2.5 m towards roads and the border of the grass tiles; the
-        // distance is read from the two masks on rings around the root, with the ring radii bent by world noise
-        float wob = 0.65 + 0.7 * vnoise(wp * 0.45, 0x9abcu);
-        float pxm = 0.5 * float(pc.w) * pc.p00 / P.z; // pixels per metre at this depth
-        float tol = 0.6 + 0.03 * P.z;
-        float dedge = 9.0;
-        vec2 m0 = imageLoad(masks, pix).rg;
-        if (m0.x > 0.0 && abs(m0.x - P.z) < tol) continue; // on the road itself
-        for (int ring = 0; ring < 3; ring++) {
-            float rm = (0.45 + 0.9 * float(ring)) * wob; // metres
-            for (int j = 0; j < 8; j++) {
-                float ang = 0.7853982 * float(j) + 0.4 * float(ring);
-                ivec2 tp = pix + ivec2(int(round(cos(ang) * rm * pxm)), int(round(sin(ang) * rm * pxm)));
-                if (tp.x < 0 || tp.y < 0 || tp.x >= int(pc.w) || tp.y >= int(pc.h)) continue;
-                vec2 m = imageLoad(masks, tp).rg;
-                bool road = m.x > 0.0 && abs(m.x - P.z) < tol + rm; // along the ground the depth moves with the distance
-                bool off = !(m.y > 0.0); // not the same grass surface: another tile, an object, the sky
-                if (road || off) dedge = min(dedge, rm);
-            }
+        // the ground's colour under the blade, when that ground is visible
+        vec2 ndc = vec2((P.x * lk.proj0.x + P.z * lk.proj0.z) / P.z, (P.y * lk.proj0.y + P.z * lk.proj0.w) / P.z);
+        vec3 gc = fall;
+        ivec2 px = ivec2((ndc.x * 0.5 + 0.5) * float(pc.w), (0.5 - ndc.y * 0.5) * float(pc.h));
+        if (px.x >= 0 && px.y >= 0 && px.x < int(pc.w) && px.y < int(pc.h)) {
+            float z = lk.proj1.y / (texelFetch(depth_tex, px, 0).r - lk.proj1.x); // clip z = view z * p22 + p32
+            if (abs(z - P.z) < 0.3 + 0.04 * P.z) gc = texelFetch(ground, px, 0).rgb;
         }
-        float edge = smoothstep(0.3, 2.2 * wob, dedge);
-        if (edge * keep * 1.2 <= rnd(s ^ 0x3c6ef372u)) continue; // density ramps down to the edge
-        vec3 gc = texelFetch(ground, pix, 0).rgb;
-        float hv = vnoise(wp * 0.9, 0xdef0u), hv2 = vnoise(wp * 0.37, 0x2468u);
-        gc *= vec3(1.0 + 0.16 * (hv - 0.5) + 0.10 * (hv2 - 0.5), 1.0 + 0.12 * (hv2 - 0.5), 1.0 - 0.14 * (hv - 0.5)) * (0.88 + 0.24 * hv2);
-        float hgt = 0.6 + 0.8 * vnoise(wp * 0.7, 0x1357u); // +-40 % per clump
-        float grow = clamp((keep - r) * 5.0, 0.0, 1.0);
-        float size = grow * hgt * (0.9 + 0.2 * rnd(s ^ 0x27d4eb2fu)) * (0.45 + 0.55 * edge) * lod;
+        float rk = float(k) + 0.5;
+        float grow = clamp((nb - rk) * 0.5 + 0.35, 0.0, 1.0); // the last ones are still small: no popping
+        float size = tall * grow * edge * (0.65 + 0.7 * rnd(s ^ 0x27d4eb2fu));
+        if (size < 0.08) continue;
         uint slot = atomicAdd(args.icount, 1u);
         if (slot >= pc.maxinst) return;
-        inst.v[2u * slot] = vec4(P, rnd(s ^ 0xc2b2ae35u) * 6.2831853);
+        inst.v[2u * slot] = vec4(P, rnd(s ^ 0xc2b2ae35u));
         inst.v[2u * slot + 1u] = vec4(gc, size);
     }
 }

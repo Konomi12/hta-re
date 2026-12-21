@@ -63,9 +63,9 @@ enum { GRADE_OFF, GRADE_NATURAL, GRADE_WARM, GRADE_COOL, GRADE_FILE, GRADE_COUNT
 #define GRADE_DEFAULT GRADE_NATURAL
 #define HDTEX_DEFAULT 1
 #define NRM_DEFAULT 5
-#define HEAD_DEFAULT 0   /* off until the live heading bug is fixed (v0.6.1) */
+#define HEAD_DEFAULT 5
 #define SKY_DEFAULT 5
-#define GRASS_DEFAULT 0  /* off until the live range and look are fixed (v0.6.1) */
+#define GRASS_DEFAULT 5
 static int look_grass_level(void);
 static int look_sky_level(void);
 static int look_nrm_level(void);
@@ -277,6 +277,15 @@ static uint32_t mem_type(uint32_t bits, VkMemoryPropertyFlags want)
     return 0;
 }
 
+/* memory for read-backs: the CPU reads it, so it must be cached (reading write-combined memory takes ~0.6 s per 1440p frame) */
+static uint32_t mem_type_readback(uint32_t bits)
+{
+    const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    for (uint32_t i = 0; i < memprops.memoryTypeCount; i++)
+        if ((bits & (1u << i)) && (memprops.memoryTypes[i].propertyFlags & want) == want) return i;
+    return mem_type(bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+}
+
 typedef struct {
     VkBuffer buf;
     VkDeviceMemory mem;
@@ -295,6 +304,7 @@ static buffer_t make_buffer(VkDeviceSize size, VkBufferUsageFlags usage, int hos
     VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size,
                                .memoryTypeIndex = mem_type(mr.memoryTypeBits, host ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
                                                                                     : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+    if (host && usage == VK_BUFFER_USAGE_TRANSFER_DST_BIT) ai.memoryTypeIndex = mem_type_readback(mr.memoryTypeBits);
     VkMemoryAllocateFlagsInfo af = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
     if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ai.pNext = &af;
     CHECK(vkAllocateMemory(dev, &ai, NULL, &b.mem));
@@ -1879,6 +1889,7 @@ static void write_ppm(const char *path, const uint8_t *bgra, uint32_t w, uint32_
     if (!f) return;
     fprintf(f, "P6\n%u %u\n255\n", w, h);
     uint8_t *row = malloc(w * 3);
+    setvbuf(f, NULL, _IOFBF, 1 << 20);
     for (uint32_t y = 0; y < h; y++) {
         for (uint32_t x = 0; x < w; x++) {
             const uint8_t *p = bgra + (y * w + x) * 4;
@@ -2468,7 +2479,7 @@ static int g_rtdbg_pending;
 #define RT_KIND_GRASS 4  /* L4: terrain layers / roads without a depth write: captured for the grass only, never in a BLAS */
 #define RT_BLAS 3        /* scene, cut-outs, receivers */
 #define RT_MAX_WALL 64u  /* wall triangles kept for the shaders */
-typedef struct { uint32_t first_slot, nverts, first_index, nindices, kind, tex, alpha, gcls; } rt_geom; /* gcls: 1 grass terrain tile, 2 road strip (L4) */ /* tex/alpha: cut-outs */
+typedef struct { uint32_t first_slot, nverts, first_index, nindices, kind, tex, alpha, gcls; } rt_geom; /* L4 gcls: 1 grass tile, 2 road strip, 4 other terrain, 8 rock / paved terrain */ /* tex/alpha: cut-outs */
 /* textures of this frame's cut-outs (index = rt_geom.tex); the views stay alive until the frame is done */
 static VkImageView g_cut_view[RT_MAX_TEXTURES];
 static VkSampler g_cut_samp[RT_MAX_TEXTURES];
@@ -2548,19 +2559,32 @@ static int rt_cut_texture(int stage)
 /* Called for every draw right before it is recorded (all skip paths are behind us). Fills the vertex
    push constants: rt[0] = first slot (-1: do not write), rt[1] = first gl_VertexIndex, rt[2] = slots,
    rt[3] = texcoord set to capture for a cut-out (-1: none). */
+static uint32_t g_gr_land_id; static uint64_t g_gr_land_seq; static float g_gr_land_uv[2]; /* L4: the level's colour map */
 static void rt_capture_draw(int32_t rt[4], uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_t count,
                             uint32_t min_index, uint32_t num_vertices, int ffp_v, const obj_t *ib, const obj_t *vs, const obj_t *ps)
 {
     rt[0] = rt[3] = -1;
     rt[1] = rt[2] = 0;
     /* L4: which terrain layer / road strip this is (texture classes from hdtex.c) */
-    uint32_t gcls = 0;
-    if (look_grass_level() && !ffp_v)
-        for (int sg = 0; sg < 4; sg++) {
-            int cl = cur_tex[sg] ? hd_tex_class(cur_tex[sg]) : 0;
-            if (cl == 2) gcls |= 1;
-            else if (cl == 5) gcls |= 2;
+    if (getenv("HTA_VK_TILELOG") && g_last_frame == (uint32_t)atoi(getenv("HTA_VK_TILELOG")) && !ffp_v) {
+        int any = 0;
+        for (int sg = 0; sg < 8; sg++) { int cl = cur_tex[sg] ? hd_tex_class(cur_tex[sg]) : 0; if (cl == 2 || cl == 4 || cl == 5) any = 1; }
+        if (any) {
+            fprintf(stderr, "tile: tris %u z %u zw %u zf %u blend %u %u>%u atest %u vs %s ps %s :", count, rs[7], rs[14], rs[23], rs[27], rs[19], rs[20], rs[15], vs ? vs->sbase : "-", ps ? ps->sbase : "-");
+            for (int sg = 0; sg < 8; sg++) if (cur_tex[sg]) { const char *nm = hd_tex_name(cur_tex[sg]); obj_t *to = get_obj(cur_tex[sg], 3, 0); fprintf(stderr, " %d=%d/%s/%016llx/%ux%u", sg, hd_tex_class(cur_tex[sg]), nm ? nm : "?", (unsigned long long)hd_tex_hash(cur_tex[sg]), to ? to->img.w : 0, to ? to->img.h : 0); }
+            fprintf(stderr, "\n");
         }
+    }
+    uint32_t gcls = 0;
+    if (look_grass_level() && !ffp_v) {
+        int c0 = cur_tex[0] ? hd_tex_class(cur_tex[0]) : 0, c1 = cur_tex[1] ? hd_tex_class(cur_tex[1]) : 0;
+        if (c0 == 5 || c1 == 5) gcls = 2;
+        else if (rs[14] && !rs[27] && (c0 == 7 || c1 == 2 || c1 == 4 || c1 == 6)) { /* the opaque layer of a terrain tile */
+            gcls = c1 == 2 ? 1 : c1 == 4 ? 8 : 4;
+            /* the third texture is the colour map of the whole level, addressed by world x, z times constant 9 */
+            if (c0 == 7 && cur_tex[2] && vsc[9][0] != 0) { g_gr_land_id = cur_tex[2]; g_gr_land_uv[0] = vsc[9][0]; g_gr_land_uv[1] = vsc[9][1]; g_gr_land_seq = g_frame_seq; }
+        }
+    }
     /* opaque scene geometry: back buffer before the end of the scene, depth tested and written, triangles */
     if (!g_rt_geo || g_scene_done || g_post || cur_rt != backbuffer_id || !g_pass_depth || ffp_v == 2 || !rs[7] || pt < 4 || pt > 6)
         return;
@@ -4436,14 +4460,14 @@ static void fx_headlight(void)
    2. a compute pass seeds blade cards on the captured terrain triangles of grass tiles and writes the instances,
    3. one indirect draw puts them into the scene colour and depth (before the motion vectors are made, so DLSS gets
       the camera motion of the grass from its depth like the rest of the static scene). */
-#define GR_MAXI 262144u
-#define GR_MAXGEOM 4096u
+#define GR_MAXI 393216u
+#define GR_MAP 1024u      /* the map from above: texels, metres per texel */
+#define GR_TEXEL 0.15625f
 static VkPipeline g_gr_gen_pipe, g_gr_mask_pipe, g_gr_gmask_pipe, g_gr_blade_pipe;
 static VkPipelineLayout g_gr_gen_layout, g_gr_mask_layout, g_gr_blade_layout;
 static VkDescriptorSet g_gr_gen_set, g_gr_mask_set, g_gr_blade_set;
-static buffer_t g_gr_geoms, g_gr_inst, g_gr_args;
+static buffer_t g_gr_inst, g_gr_args;
 static image_t g_gr_mask, g_gr_mdepth;
-static uint32_t g_gr_stat_tris, g_gr_stat_inst; /* of the last frame (HTA_VK_GRASSLOG) */
 
 static void gr_graphics(const char *vs_spv, const char *fs_spv, const VkDescriptorType *types, uint32_t n, uint32_t push, VkFormat cfmt, VkColorComponentFlags wmask,
                         int depth_stencil, VkCompareOp cmp, VkPipeline *pipe, VkPipelineLayout *layout, VkDescriptorSet *set)
@@ -4495,7 +4519,7 @@ static void gr_graphics(const char *vs_spv, const char *fs_spv, const VkDescript
 
 static void gr_begin(VkImageView cv, VkImageView dv, int clear, uint32_t w, uint32_t h, int stencil) /* clear: 1 colour, 2 depth */
 {
-    VkClearValue cc = {.color = {{0, 0, 0, 0}}}, dc = {.depthStencil = {1.0f, 0}};
+    VkClearValue cc = {.color = {{-1e9f, 0, 0, 0}}} /* the map: no ground */, dc = {.depthStencil = {1.0f, 0}};
     VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = cv, .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                                     .loadOp = (clear & 1) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .clearValue = cc};
     VkRenderingAttachmentInfo da = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = dv, .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
@@ -4513,77 +4537,73 @@ static void fx_grass(void)
 {
     image_t *di = main_ds ? depth_target(main_ds) : NULL;
     if (!look_grass_level() || !color.img || !di || di->w < bb_w || di->h < bb_h || !g_rt_geo || !g_rt_ngeom || !look_update()) return;
-    /* the lists: grass terrain (triangles) and road strips (draws) */
-    uint32_t ng = 0, ntri = 0, nroad = 0;
-    uint32_t *gl = NULL;
-    if (!g_gr_geoms.buf) g_gr_geoms = make_buffer(GR_MAXGEOM * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 1);
-    gl = (uint32_t *)g_gr_geoms.map;
+    uint32_t nt = 0, nroad = 0;
     for (uint32_t i = 0; i < g_rt_ngeom; i++) {
-        const rt_geom *g = &g_rt_geoms[i];
-        if ((g->gcls & 1) && g->kind != RT_KIND_CUTOUT && ng < GR_MAXGEOM) {
-            gl[4 * ng] = g->first_slot; gl[4 * ng + 1] = g->first_index; gl[4 * ng + 2] = ntri; gl[4 * ng + 3] = g->nindices / 3;
-            ntri += g->nindices / 3;
-            ng++;
-        }
-        if (g->gcls & 2) nroad++;
+        if (g_rt_geoms[i].gcls & 13) nt++;
+        if (g_rt_geoms[i].gcls & 2) nroad++;
     }
-    g_gr_stat_tris = ntri;
-    if (g_gr_args.map) g_gr_stat_inst = ((uint32_t *)g_gr_args.map)[1];
-    if (getenv("HTA_VK_GRASSLOG") && g_gr_args.map && g_last_frame % 20 == 0) fprintf(stderr, "grass: frame %u geoms %u grass draws %u triangles %u road draws %u, blade cards last frame %u\n", g_last_frame, g_rt_ngeom, ng, ntri, nroad, g_gr_stat_inst);
-    if (!ng || !ntri) return;
-    const VkDescriptorType SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, UB = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    static int log = -1;
+    if (log < 0) log = getenv("HTA_VK_GRASSLOG") != NULL;
+    obj_t *lt = g_gr_land_seq == g_frame_seq ? get_obj(g_gr_land_id, 3, 0) : NULL;
+    float gr = lt ? hd_tex_greenred(g_gr_land_id) : 0;
+    /* a meadow is clearly greener than the mean of the map (which follows the time of day), or simply green */
+    float thr = gr > 0 ? (gr * 1.04f < 0.96f ? gr * 1.04f : 0.96f) : -1.0f;
+    if (log && g_gr_args.map && g_last_frame % 20 == 0) {
+        const uint32_t *c_ = (const uint32_t *)g_gr_args.map;
+        fprintf(stderr, "grass: frame %u terrain draws %u road draws %u colour map %d ratio %.3f | last frame: blades %u, patches in view %u, cliff %u, not a meadow %u, road %u\n",
+                g_last_frame, nt, nroad, lt != NULL, gr, c_[1], c_[4], c_[5], c_[6], c_[7]);
+    }
+    if (!nt || !lt || !lt->img.img) return;
+    const VkDescriptorType SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, UB = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                           TX = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     if (!g_gr_gen_pipe) {
-        VkDescriptorType tg[8] = {SB, SB, SB, SB, SB, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, SI, UB};
-        rt_compute("fx_grass_gen.spv", tg, 8, 40, &g_gr_gen_pipe, &g_gr_gen_layout, &g_gr_gen_set, VK_NULL_HANDLE);
-        VkDescriptorType tm[2] = {SB, SB};
-        gr_graphics("grass_mask.vert.spv", "grass_mask.frag.spv", tm, 2, 12, VK_FORMAT_R32G32_SFLOAT, VK_COLOR_COMPONENT_R_BIT, 0, VK_COMPARE_OP_LESS, &g_gr_mask_pipe, &g_gr_mask_layout, &g_gr_mask_set);
-        VkPipelineLayout l2; VkDescriptorSet s2; /* same shaders, writes the green channel (grass tiles) */
-        gr_graphics("grass_mask.vert.spv", "grass_mask.frag.spv", tm, 2, 12, VK_FORMAT_R32G32_SFLOAT, VK_COLOR_COMPONENT_G_BIT, 0, VK_COMPARE_OP_LESS, &g_gr_gmask_pipe, &l2, &s2);
+        VkDescriptorType tg[7] = {SB, SB, TX, SI, TX, TX, UB};
+        rt_compute("fx_grass_gen.spv", tg, 7, 80, &g_gr_gen_pipe, &g_gr_gen_layout, &g_gr_gen_set, VK_NULL_HANDLE);
+        VkDescriptorType tm[3] = {SB, SB, UB};
+        gr_graphics("grass_mask.vert.spv", "grass_mask.frag.spv", tm, 3, 24, VK_FORMAT_R32G32B32A32_SFLOAT,
+                    VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_A_BIT, 0, VK_COMPARE_OP_LESS, &g_gr_mask_pipe, &g_gr_mask_layout, &g_gr_mask_set);
+        VkPipelineLayout l2; VkDescriptorSet s2; /* same shaders, only the road channel, no depth test against the terrain it lies on */
+        gr_graphics("grass_mask.vert.spv", "grass_mask.frag.spv", tm, 3, 24, VK_FORMAT_R32G32B32A32_SFLOAT, VK_COLOR_COMPONENT_B_BIT, 0, VK_COMPARE_OP_ALWAYS, &g_gr_gmask_pipe, &l2, &s2);
         VkDescriptorType tb[2] = {SB, UB};
         gr_graphics("grass.vert.spv", "grass.frag.spv", tb, 2, 36, VK_FORMAT_B8G8R8A8_UNORM, 0xF, 1, VK_COMPARE_OP_LESS_OR_EQUAL, &g_gr_blade_pipe, &g_gr_blade_layout, &g_gr_blade_set);
         g_gr_inst = make_buffer((VkDeviceSize)GR_MAXI * 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, 0);
         g_gr_args = make_buffer(64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1);
-    }
-    if (!g_gr_mask.img || g_gr_mask.w != bb_w || g_gr_mask.h != bb_h) {
-        image_retire(&g_gr_mask);
-        image_retire(&g_gr_mdepth);
+        memset(g_gr_args.map, 0, 64);
         VkComponentMapping id = SWZ_ID;
-        g_gr_mask = make_image(VK_FORMAT_R32G32_SFLOAT, bb_w, bb_h, 1, 0, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
-                               VK_IMAGE_ASPECT_COLOR_BIT, id);
-        g_gr_mdepth = make_image(VK_FORMAT_D32_SFLOAT, bb_w, bb_h, 1, 0, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, id);
+        g_gr_mask = make_image(VK_FORMAT_R32G32B32A32_SFLOAT, GR_MAP, GR_MAP, 1, 0, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, id);
+        g_gr_mdepth = make_image(VK_FORMAT_D32_SFLOAT, GR_MAP, GR_MAP, 1, 0, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, id);
     }
     end_pass();
     int timed = g_lt_on > 0 && g_lt_q && !look_head_level() && !look_sky_level(); /* timed as the headlight pass when that is off */
     if (timed) { vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_lt_q, 2); g_lt_head = 1; }
     if (!g_rt_ready) rt_capture_finish(); /* normally done by scene_end already (it copies the indices) */
-    int stage = getenv("HTA_VK_GRASSSTAGE") ? atoi(getenv("HTA_VK_GRASSSTAGE")) : 9; /* profiling: stop after 1 masks, 2 colour, 3 instances */
+    int stage = getenv("HTA_VK_GRASSSTAGE") ? atoi(getenv("HTA_VK_GRASSSTAGE")) : 9; /* profiling: stop after 1 map, 3 blades made */
     float hx = 1.0f / bb_w, hy = -1.0f / bb_h;
     if (g_dlss_on) { hx += 2.0f * g_jx / bb_w; hy -= 2.0f * g_jy / bb_h; }
-    /* what the vertex shaders wrote, and the indices, are read by vertex and compute shaders */
+    /* where the camera is in the world, and the map's corner on whole texels of the world */
+    double cw[3], half = 0.5 * GR_MAP * GR_TEXEL;
+    for (int j = 0; j < 3; j++) { cw[j] = 0; for (int c = 0; c < 3; c++) cw[j] -= (double)g_cam_view[12 + c] * g_cam_view[j * 4 + c]; }
+    float ox = (float)(floor((cw[0] - half) / GR_TEXEL) * GR_TEXEL - cw[0]), oz = (float)(floor((cw[2] - half) / GR_TEXEL) * GR_TEXEL - cw[2]);
+    VkDescriptorBufferInfo lbi = {g_look_ubo.buf, 0, sizeof(look_params)};
+    /* what the vertex shaders wrote, and the indices, are read by vertex shaders */
     rt_barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                VK_ACCESS_2_SHADER_READ_BIT);
-    /* 1. the road mask */
+    /* 1. terrain and roads from above */
     to_layout(fcb, &g_gr_mask, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     to_layout(fcb, &g_gr_mdepth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     rt_ao_write_set(g_gr_mask_set, 0, SB, VK_NULL_HANDLE, g_rt_pos.buf);
     rt_ao_write_set(g_gr_mask_set, 1, SB, VK_NULL_HANDLE, g_rt_idx.buf);
-    gr_begin(g_gr_mask.view, g_gr_mdepth.view, 3, bb_w, bb_h, 0);
-    for (int pass = 0; pass < 2; pass++) { /* 0: road strips (red), 1: the grass tiles (green), the same view depth */
-        if (pass == 1) {
-            vkCmdEndRendering(fcb);
-            rt_barrier(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                       VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
-                       VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT);
-            gr_begin(g_gr_mask.view, g_gr_mdepth.view, 2, bb_w, bb_h, 0);
-        }
-        if (pass == 0 && !nroad) continue;
+    VkWriteDescriptorSet wm = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_gr_mask_set, .dstBinding = 2, .descriptorCount = 1, .descriptorType = UB, .pBufferInfo = &lbi};
+    vkUpdateDescriptorSets(dev, 1, &wm, 0, NULL);
+    gr_begin(g_gr_mask.view, g_gr_mdepth.view, 3, GR_MAP, GR_MAP, 0);
+    for (int pass = 0; pass < 2; pass++) { /* 0: terrain, 1: road strips */
+        if (pass && !nroad) continue;
         vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_GRAPHICS, pass ? g_gr_gmask_pipe : g_gr_mask_pipe);
         vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_gr_mask_layout, 0, 1, &g_gr_mask_set, 0, NULL);
         for (uint32_t i = 0; i < g_rt_ngeom; i++) {
             const rt_geom *g = &g_rt_geoms[i];
-            if (!(g->gcls & (pass ? 1 : 2))) continue;
-            struct { uint32_t slot; float hx, hy; } pm = {g->first_slot, hx, hy};
+            if (!(g->gcls & (pass ? 2 : 13))) continue;
+            struct { uint32_t slot; float ox, oz, size, grass, block; } pm = {g->first_slot, ox, oz, GR_MAP * GR_TEXEL, g->gcls & 1 ? 1.0f : 0.0f, g->gcls & 8 ? 1.0f : 0.0f};
             vkCmdPushConstants(fcb, g_gr_mask_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pm, &pm);
             vkCmdDraw(fcb, g->nindices, 1, g->first_index, 0);
         }
@@ -4591,33 +4611,43 @@ static void fx_grass(void)
     vkCmdEndRendering(fcb);
     to_layout(fcb, &g_gr_mask, VK_IMAGE_LAYOUT_GENERAL);
     if (stage == 1) goto fin;
-    /* 2. the ground colour and the instances */
+    /* 2. the blades */
     to_layout(fcb, &color, VK_IMAGE_LAYOUT_GENERAL); /* the generator reads the scene colour in place */
-    if (stage == 2) goto fin;
-    uint32_t args0[12] = {12, 0, 0, 0};
+    VkImageView dview = rt_depth_view(di);
+    to_layout(fcb, di, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (lt->img.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) to_layout(fcb, &lt->img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    uint32_t args0[12] = {15, 0, 0, 0};
     vkCmdUpdateBuffer(fcb, g_gr_args.buf, 0, sizeof args0, args0);
     rt_barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
-    rt_ao_write_set(g_gr_gen_set, 0, SB, VK_NULL_HANDLE, g_rt_pos.buf);
-    rt_ao_write_set(g_gr_gen_set, 1, SB, VK_NULL_HANDLE, g_rt_idx.buf);
-    rt_ao_write_set(g_gr_gen_set, 2, SB, VK_NULL_HANDLE, g_gr_geoms.buf);
-    rt_ao_write_set(g_gr_gen_set, 3, SB, VK_NULL_HANDLE, g_gr_inst.buf);
-    rt_ao_write_set(g_gr_gen_set, 4, SB, VK_NULL_HANDLE, g_gr_args.buf);
-    rt_ao_write_set(g_gr_gen_set, 5, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, color.view, VK_NULL_HANDLE);
-    rt_ao_write_set(g_gr_gen_set, 6, SI, g_gr_mask.view, VK_NULL_HANDLE);
-    VkDescriptorBufferInfo lbi = {g_look_ubo.buf, 0, sizeof(look_params)};
-    VkWriteDescriptorSet wu = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_gr_gen_set, .dstBinding = 7, .descriptorCount = 1, .descriptorType = UB, .pBufferInfo = &lbi};
+    rt_ao_write_set(g_gr_gen_set, 0, SB, VK_NULL_HANDLE, g_gr_inst.buf);
+    rt_ao_write_set(g_gr_gen_set, 1, SB, VK_NULL_HANDLE, g_gr_args.buf);
+    rt_ao_write_set(g_gr_gen_set, 2, TX, color.view, VK_NULL_HANDLE);
+    rt_ao_write_set(g_gr_gen_set, 3, SI, g_gr_mask.view, VK_NULL_HANDLE);
+    VkDescriptorImageInfo tii[2] = {{rt_sampler(), lt->img.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, {rt_sampler(), dview, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+    for (uint32_t k = 0; k < 2; k++) {
+        VkWriteDescriptorSet wt = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_gr_gen_set, .dstBinding = 4 + k, .descriptorCount = 1, .descriptorType = TX, .pImageInfo = &tii[k]};
+        vkUpdateDescriptorSets(dev, 1, &wt, 0, NULL);
+    }
+    VkWriteDescriptorSet wu = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_gr_gen_set, .dstBinding = 6, .descriptorCount = 1, .descriptorType = UB, .pBufferInfo = &lbi};
     vkUpdateDescriptorSets(dev, 1, &wu, 0, NULL);
-    struct { uint32_t ngeom, ntri, maxi, frame; float p00, p11, p20, p21; uint32_t w, h; } pg = {
-        ng, ntri, GR_MAXI, (uint32_t)g_frame_seq, g_cam_proj[0], g_cam_proj[5], g_cam_proj[8], g_cam_proj[9], bb_w, bb_h};
+    const float patch = 0.5f;
+    uint32_t n = 2 * (uint32_t)ceilf(g_look.grass[3] / patch) + 2;
+    double lu = cw[0] * g_gr_land_uv[0], lv = cw[2] * g_gr_land_uv[1];
+    struct { int32_t cx, cz; float offx, offz, mx, mz, mscale; uint32_t n, maxi; float thr, lsx, lsz, lcx, lcz, jx, jy; uint32_t dbg, w, h, pad; } pg = {
+        (int32_t)floor(cw[0] / patch) - (int32_t)(n / 2), (int32_t)floor(cw[2] / patch) - (int32_t)(n / 2), 0, 0, ox, oz, 1.0f / GR_TEXEL, n, GR_MAXI, thr,
+        g_gr_land_uv[0], g_gr_land_uv[1], (float)(lu - floor(lu)), (float)(lv - floor(lv)), 0, 0, (uint32_t)log, bb_w, bb_h, 0};
+    pg.offx = (float)(pg.cx * (double)patch - cw[0]);
+    pg.offz = (float)(pg.cz * (double)patch - cw[2]);
+    _Static_assert(sizeof pg == 80, "push constants of fx_grass_gen.comp");
     vkCmdBindPipeline(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_gr_gen_pipe);
     vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_gr_gen_layout, 0, 1, &g_gr_gen_set, 0, NULL);
     vkCmdPushConstants(fcb, g_gr_gen_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pg, &pg);
-    vkCmdDispatch(fcb, (ntri * 4 + 63) / 64, 1, 1);
+    vkCmdDispatch(fcb, (n + 7) / 8, (n + 7) / 8, 1);
     rt_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
                VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
     if (stage == 3) goto fin;
-    /* 3. the blades into the scene */
+    /* 3. into the scene colour and depth */
     to_layout(fcb, &color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     to_layout(fcb, di, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     rt_ao_write_set(g_gr_blade_set, 0, SB, VK_NULL_HANDLE, g_gr_inst.buf);
@@ -5001,7 +5031,8 @@ static void end_frame(uint32_t frame)
         }
         if (snap.buf) {
             char path[1024];
-            snprintf(path, sizeof path, "%s/out/live_%06u.ppm", g_root, frame);
+            const char *sd_ = getenv("HTA_VK_SNAPDIR"); /* another folder for the snapshots (tests on a full disk) */
+            snprintf(path, sizeof path, "%s%s/live_%06u.ppm", sd_ ? sd_ : g_root, sd_ ? "" : "/out", frame);
             write_ppm(path, snap.map, bb_w, bb_h);
             free_buffer(&snap);
             if (g_post && g_final.img) { /* DLSS output (TRANSFER_SRC already) */
@@ -5012,7 +5043,7 @@ static void end_frame(uint32_t frame)
                 end_once(cb);
                 uint8_t *px = o.map;
                 for (size_t k = 0; k < (size_t)g_final.w * g_final.h; k++) { uint8_t t = px[k * 4]; px[k * 4] = px[k * 4 + 2]; px[k * 4 + 2] = t; }
-                snprintf(path, sizeof path, "%s/out/live_%06u_dlss.ppm", g_root, frame);
+                snprintf(path, sizeof path, "%s%s/live_%06u_dlss.ppm", sd_ ? sd_ : g_root, sd_ ? "" : "/out", frame);
                 write_ppm(path, o.map, g_final.w, g_final.h);
                 free_buffer(&o);
             }
@@ -5024,7 +5055,7 @@ static void end_frame(uint32_t frame)
                 end_once(cb);
                 uint8_t *px = o.map; /* RGBA -> BGRA for write_ppm */
                 for (size_t k = 0; k < (size_t)g_fsr_out.w * g_fsr_out.h; k++) { uint8_t t = px[k * 4]; px[k * 4] = px[k * 4 + 2]; px[k * 4 + 2] = t; }
-                snprintf(path, sizeof path, "%s/out/live_%06u_fsr.ppm", g_root, frame);
+                snprintf(path, sizeof path, "%s%s/live_%06u_fsr.ppm", sd_ ? sd_ : g_root, sd_ ? "" : "/out", frame);
                 write_ppm(path, o.map, g_fsr_out.w, g_fsr_out.h);
                 free_buffer(&o);
             }
@@ -5136,7 +5167,9 @@ static void end_frame(uint32_t frame)
         free_buffer(&fin);
     }
     snprintf(path, sizeof path, "%s/vk_frame_%06u.ppm", g_outdir, frame);
-    write_ppm(path, rb.map, bb_w, bb_h);
+    static uint32_t out_from = ~0u;
+    if (out_from == ~0u) out_from = getenv("HTA_VK_OUTFROM") ? (uint32_t)atoi(getenv("HTA_VK_OUTFROM")) : 0; /* write only frames from this number on */
+    if (frame >= out_from) write_ppm(path, rb.map, bb_w, bb_h);
     free_buffer(&rb);
     fcb = VK_NULL_HANDLE;
     fprintf(stderr, "frame %u: drawn %d, skipped: fixed-function %d, render-target %d, other %d -> %s\n", frame, frame_draws,
@@ -5353,111 +5386,99 @@ static void veh_observe(uint32_t count, const obj_t *vs, const obj_t *decl, int 
     if (!ok) return;
     float d = sqrtf(mv[12] * mv[12] + mv[13] * mv[13] + mv[14] * mv[14]);
     if (mv[14] < 0.5f || d > 40.0f) return;
+    if (getenv("HTA_VK_VEHPROBE") && g_last_frame % 40 == 0) fprintf(stderr, "vehprobe: frame %u tex %08x cls %d %s count %u dist %.1f z %.1f\n", g_last_frame, cur_tex[0], hd_tex_class(cur_tex[0]), hd_tex_name(cur_tex[0]) ? hd_tex_name(cur_tex[0]) : "-", count, d, mv[14]);
     veh_part *vp_ = &g_vp[g_nvp++];
     memcpy(vp_->mv, mv, sizeof mv);
     vp_->count = count;
     vp_->has_bb = veh_bbox(decl, indexed, base, start, count, min_index, num_vertices, vp_->bmin, vp_->bmax, &vp_->ns, vp_->smp);
 }
 
-/* The vehicle of this frame: origin, unit axes (view space) of the body, extents along them (min / max, from the origin) */
-typedef struct { int valid; float org[3], ax[3][3], lo[3], hi[3]; float conf; int L, U; float usg, prof; } veh_t;
+/* The player's vehicle this frame: origin, unit axes (view space) of the body, extents along them (from the origin).
+   The models are built with local x = side, y = up, z = forward, so the heading needs no guessing (checked live: standing with
+   the camera going round, driving, and turning). */
+typedef struct { int valid; float org[3], ax[3][3], lo[3], hi[3]; } veh_t;
 static veh_t g_veh;
+static float veh_dot(const float *a, const float *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+static void veh_axis(const float *m, int k, float *o) /* row vectors: row k of the matrix is where local axis k points */
+{
+    float l = sqrtf(veh_dot(m + 4 * k, m + 4 * k));
+    for (int c = 0; c < 3; c++) o[c] = m[4 * k + c] / (l > 1e-6f ? l : 1.0f);
+}
+static void veh_grow(const veh_part *p)
+{
+    for (int corner = 0; corner < 8; corner++) { /* corners of the part's local box -> view space -> the body's frame */
+        float lc[3] = {corner & 1 ? p->bmax[0] : p->bmin[0], corner & 2 ? p->bmax[1] : p->bmin[1], corner & 4 ? p->bmax[2] : p->bmin[2]}, pv[3];
+        for (int c = 0; c < 3; c++) pv[c] = lc[0] * p->mv[c] + lc[1] * p->mv[4 + c] + lc[2] * p->mv[8 + c] + p->mv[12 + c] - g_veh.org[c];
+        for (int k = 0; k < 3; k++) {
+            float t = veh_dot(pv, g_veh.ax[k]);
+            if (t < g_veh.lo[k]) g_veh.lo[k] = t;
+            if (t > g_veh.hi[k]) g_veh.hi[k] = t;
+        }
+    }
+}
 static void veh_pick(const float *up)
 {
+    static float zlast; /* how far away the camera keeps the player's vehicle */
     memset(&g_veh, 0, sizeof g_veh);
-    int best = -1;
+    int best = -1, body = -1;
     float bs = 1e30f;
+    uint32_t bc = 0;
+    /* The camera goes round the player's vehicle: the origin of its body stays on the middle line of the view, whatever else drives
+       past. Only upright parts (turrets, wheels and effects are turned about). */
     for (int i = 0; i < g_nvp; i++) {
         const float *m = g_vp[i].mv;
-        float nx = m[12] / m[14] * g_cam_proj[0] + g_cam_proj[8], ny = m[13] / m[14] * g_cam_proj[5] + g_cam_proj[9];
-        float sc = hypotf(nx, (ny + 0.25f) * 0.7f) + 0.01f * m[14]; /* the camera follows the player: lower middle of the screen */
+        float y[3];
+        veh_axis(m, 1, y);
+        if (!g_vp[i].has_bb || g_vp[i].count < 100 || veh_dot(y, up) < 0.6f || fabsf(m[12]) > 2.0f) continue;
+        float sc = fabsf(m[12]) + 0.03f * m[14] + (zlast > 0 ? 0.15f * fabsf(m[14] - zlast) : 0);
         if (sc < bs) { bs = sc; best = i; }
     }
-    if (best < 0) return;
+    if (best < 0) { zlast = 0; return; }
     if (getenv("HTA_VK_HEAD_OTHER")) { /* test aid: the nearest other vehicle instead of the player's */
-        float po[3] = {g_vp[best].mv[12], g_vp[best].mv[13], g_vp[best].mv[14]}, bs2 = 1e30f;
+        const float *po = g_vp[best].mv + 12;
+        float bs2 = 1e30f;
         int b2 = -1;
         for (int i = 0; i < g_nvp; i++) {
             const float *m = g_vp[i].mv;
             float dx = m[12] - po[0], dy = m[13] - po[1], dz = m[14] - po[2];
-            if (dx * dx + dy * dy + dz * dz < 15.0f * 15.0f) continue;
+            if (dx * dx + dy * dy + dz * dz < 15.0f * 15.0f || g_vp[i].count < 100 || !g_vp[i].has_bb) continue;
             if (m[14] < bs2) { bs2 = m[14]; b2 = i; }
         }
         if (b2 < 0) return;
         best = b2;
     }
+    zlast = zlast > 0 ? zlast + 0.2f * (g_vp[best].mv[14] - zlast) : g_vp[best].mv[14];
+    float fz[3], fy[3];
+    veh_axis(g_vp[best].mv, 2, fz);
+    veh_axis(g_vp[best].mv, 1, fy);
     const float *o = g_vp[best].mv + 12;
-    int body = -1;
-    uint32_t bc = 0;
-    for (int i = 0; i < g_nvp; i++) {
-        const float *m = g_vp[i].mv + 12;
-        float dx = m[0] - o[0], dy = m[1] - o[1], dz = m[2] - o[2];
-        /* the body is the biggest part whose frame stands upright (turrets, wheels and effects are turned about) */
-        float ua = 0;
-        for (int k = 0; k < 3; k++) {
-            float a = fabsf(g_vp[i].mv[k] * up[0] + g_vp[i].mv[4 + k] * up[1] + g_vp[i].mv[8 + k] * up[2]) /
-                      sqrtf(g_vp[i].mv[k] * g_vp[i].mv[k] + g_vp[i].mv[4 + k] * g_vp[i].mv[4 + k] + g_vp[i].mv[8 + k] * g_vp[i].mv[8 + k] + 1e-12f);
-            if (a > ua) ua = a;
-        }
-        if (ua > 0.93f && dx * dx + dy * dy + dz * dz < 8.0f * 8.0f && g_vp[i].count > bc) { bc = g_vp[i].count; body = i; }
+#define VEH_NEAR(m, r) ((m[12] - o[0]) * (m[12] - o[0]) + (m[13] - o[1]) * (m[13] - o[1]) + (m[14] - o[2]) * (m[14] - o[2]) < (r) * (r))
+    int same[128];
+    for (int i = 0; i < g_nvp; i++) { /* the parts that sit on the same frame: cab, bed, load */
+        const float *m = g_vp[i].mv;
+        float z[3], y[3];
+        veh_axis(m, 2, z);
+        veh_axis(m, 1, y);
+        same[i] = g_vp[i].has_bb && VEH_NEAR(m, 8.0f) && veh_dot(z, fz) > 0.995f && veh_dot(y, fy) > 0.995f;
+        if (same[i] && VEH_NEAR(m, 0.6f) && g_vp[i].count > bc) { bc = g_vp[i].count; body = i; }
     }
     if (body < 0) return;
-    const float *bm = g_vp[body].mv;
     g_veh.valid = 1;
     for (int k = 0; k < 3; k++) {
-        /* the rotation comes out transposed from Mv = WVP * inverse(P): the local axis k is column k (checked: the up axis is
-           perpendicular to the ground in view space, the length axis is horizontal) */
-        float l = sqrtf(bm[k] * bm[k] + bm[4 + k] * bm[4 + k] + bm[8 + k] * bm[8 + k]);
-        for (int c = 0; c < 3; c++) g_veh.ax[k][c] = bm[4 * c + k] / (l > 1e-6f ? l : 1.0f);
+        veh_axis(g_vp[body].mv, k, g_veh.ax[k]);
         g_veh.lo[k] = 1e30f; g_veh.hi[k] = -1e30f;
     }
-    for (int c = 0; c < 3; c++) g_veh.org[c] = bm[12 + c];
-    int nbb = 0;
-    for (int i = 0; i < g_nvp; i++) {
-        const float *m = g_vp[i].mv + 12;
-        float dx = m[0] - o[0], dy = m[1] - o[1], dz = m[2] - o[2];
-        if (dx * dx + dy * dy + dz * dz >= 8.0f * 8.0f || !g_vp[i].has_bb) continue;
-        nbb++;
-        for (int corner = 0; corner < 8; corner++) { /* corners of the part's local box -> view space -> the body's frame */
-            float lc[3] = {corner & 1 ? g_vp[i].bmax[0] : g_vp[i].bmin[0], corner & 2 ? g_vp[i].bmax[1] : g_vp[i].bmin[1], corner & 4 ? g_vp[i].bmax[2] : g_vp[i].bmin[2]};
-            float pv[3];
-            for (int c = 0; c < 3; c++) pv[c] = lc[0] * g_vp[i].mv[4 * c] + lc[1] * g_vp[i].mv[4 * c + 1] + lc[2] * g_vp[i].mv[4 * c + 2] + g_vp[i].mv[12 + c] - g_veh.org[c];
-            for (int k = 0; k < 3; k++) {
-                float t = pv[0] * g_veh.ax[k][0] + pv[1] * g_veh.ax[k][1] + pv[2] * g_veh.ax[k][2];
-                if (t < g_veh.lo[k]) g_veh.lo[k] = t;
-                if (t > g_veh.hi[k]) g_veh.hi[k] = t;
-            }
-        }
+    memcpy(g_veh.org, g_vp[body].mv + 12, 12);
+    for (int i = 0; i < g_nvp; i++) if (same[i]) veh_grow(&g_vp[i]);
+    float lo[3], hi[3];
+    memcpy(lo, g_veh.lo, 12); memcpy(hi, g_veh.hi, 12);
+    for (int i = 0; i < g_nvp; i++) { /* wheels, turret: turned about, but their origin is on the vehicle */
+        if (same[i] || !g_vp[i].has_bb) continue;
+        float r[3] = {g_vp[i].mv[12] - g_veh.org[0], g_vp[i].mv[13] - g_veh.org[1], g_vp[i].mv[14] - g_veh.org[2]};
+        int in = 1;
+        for (int k = 0; k < 3; k++) { float t = veh_dot(r, g_veh.ax[k]); if (t < lo[k] - 0.7f || t > hi[k] + 0.7f) in = 0; }
+        if (in) veh_grow(&g_vp[i]);
     }
-    if (!nbb) { g_veh.valid = 0; return; }
-    /* which way the model faces: the up axis and the length axis, then the height profile along the length (the hood end is lower) */
-    float bu = -1;
-    int U = 0, L = 0;
-    for (int k = 0; k < 3; k++) {
-        float a = fabsf(g_veh.ax[k][0] * up[0] + g_veh.ax[k][1] * up[1] + g_veh.ax[k][2] * up[2]);
-        if (a > bu) { bu = a; U = k; }
-    }
-    int k1 = (U + 1) % 3, k2 = (U + 2) % 3;
-    L = g_veh.hi[k1] - g_veh.lo[k1] >= g_veh.hi[k2] - g_veh.lo[k2] ? k1 : k2;
-    g_veh.L = L; g_veh.U = U;
-    g_veh.usg = (g_veh.ax[U][0] * up[0] + g_veh.ax[U][1] * up[1] + g_veh.ax[U][2] * up[2]) >= 0 ? 1.0f : -1.0f;
-    float ext = g_veh.hi[L] - g_veh.lo[L], third = ext / 3.0f, hl = -1e30f, hh = -1e30f, hmin = 1e30f;
-    for (int i = 0; i < g_nvp; i++) {
-        const float *m = g_vp[i].mv + 12;
-        float dx = m[0] - o[0], dy = m[1] - o[1], dz = m[2] - o[2];
-        if (dx * dx + dy * dy + dz * dz >= 8.0f * 8.0f) continue;
-        for (int j = 0; j < g_vp[i].ns; j++) {
-            float pv[3];
-            for (int c = 0; c < 3; c++) pv[c] = g_vp[i].smp[j][0] * g_vp[i].mv[4 * c] + g_vp[i].smp[j][1] * g_vp[i].mv[4 * c + 1] + g_vp[i].smp[j][2] * g_vp[i].mv[4 * c + 2] + g_vp[i].mv[12 + c] - g_veh.org[c];
-            float tl = pv[0] * g_veh.ax[L][0] + pv[1] * g_veh.ax[L][1] + pv[2] * g_veh.ax[L][2];
-            float tu = g_veh.usg * (pv[0] * g_veh.ax[U][0] + pv[1] * g_veh.ax[U][1] + pv[2] * g_veh.ax[U][2]);
-            if (tu < hmin) hmin = tu;
-            if (tl < g_veh.lo[L] + third && tu > hl) hl = tu;
-            if (tl > g_veh.hi[L] - third && tu > hh) hh = tu;
-        }
-    }
-    float hgt = g_veh.hi[U] - g_veh.lo[U];
-    g_veh.prof = (hl > -1e29f && hh > -1e29f && hgt > 0.5f) ? (hl - hh) / hgt : 0.0f; /* > 0: the high-L end is lower, so it is the front */
 }
 
 /* fill the parameter block for this frame, once; the camera is the game's own */
@@ -5504,12 +5525,14 @@ static int look_update(void)
         static float ramp;
         static uint32_t ramp_seq;
         float want = (g_day >= 0 && look_head_level()) ? 1.0f - smoothstep_f(0.15f, 0.85f, g_day) : 0.0f;
+        if (look_head_level() && getenv("HTA_VK_HEAD_FORCE")) want = 1.0f; /* test aid: lamps on in daylight */
         if (ramp_seq + 1 != g_frame_seq) ramp = want; /* after a break: no fade from an old state */
         ramp_seq = g_frame_seq;
         float step_ = 1.0f / LOOK_HEAD_FADE_FRAMES;
         ramp += ramp < want ? (want - ramp < step_ ? want - ramp : step_) : -(ramp - want < step_ ? ramp - want : step_);
         g_look_head_on = ramp;
         p->head[0] = LOOK_HEAD_GAIN * look_head_level() / 5.0f * ramp;
+        p->head[1] = ramp * (0.4f + 0.12f * look_head_level());
         p->head[2] = LOOK_HEAD_RANGE;
         p->head[3] = LOOK_HEAD_VEIL * ramp * look_head_level() / 5.0f;
         p->head_col[0] = 1.0f; p->head_col[1] = 0.93f; p->head_col[2] = 0.78f;
@@ -5518,39 +5541,30 @@ static int look_update(void)
             fprintf(stderr, "head: frame %u parts %d org (%.1f %.1f %.1f) ax0 (%.2f %.2f %.2f) ax1 (%.2f %.2f %.2f) ax2 (%.2f %.2f %.2f) ext x %.1f..%.1f y %.1f..%.1f z %.1f..%.1f\n", g_last_frame, g_nvp,
                     g_veh.org[0], g_veh.org[1], g_veh.org[2], g_veh.ax[0][0], g_veh.ax[0][1], g_veh.ax[0][2], g_veh.ax[1][0], g_veh.ax[1][1], g_veh.ax[1][2],
                     g_veh.ax[2][0], g_veh.ax[2][1], g_veh.ax[2][2], g_veh.lo[0], g_veh.hi[0], g_veh.lo[1], g_veh.hi[1], g_veh.lo[2], g_veh.hi[2]);
-        /* heading: the longest extent of the vehicle's box is its length; the front is the end that reaches farther from the
-           origin (the model pivot sits towards the rear). Both tests give a confidence; lights fade out when it is low. */
         static veh_t keep;
         static uint32_t keep_seq;
-        if (g_veh.valid) { keep = g_veh; keep_seq = g_frame_seq; }
-        float conf = 0.0f, fw[3] = {0, 0, 1}, upv[3] = {0, 1, 0}, side[3] = {1, 0, 0};
-        float org[3] = {0, 0, 0}, len_lo = 0, len_hi = 0, up_lo = 0, sd_lo = 0, sd_hi = 0;
-        if (keep_seq && g_frame_seq - keep_seq < 30) {
-            const veh_t *vh = &keep;
-            float ext[3] = {vh->hi[0] - vh->lo[0], vh->hi[1] - vh->lo[1], vh->hi[2] - vh->lo[2]};
-            int L = vh->L, U = vh->U, S = 3 - L - U;
-            float bu = fabsf(vh->ax[U][0] * v[0] + vh->ax[U][1] * v[1] + vh->ax[U][2] * v[2]);
-            float second = ext[U] > ext[S] ? ext[U] : ext[S];
-            float lo = vh->lo[L], hi = vh->hi[L];
-            /* camera cue: the chase camera sits behind the vehicle (little weight: it may look from anywhere) */
-            float zh[3] = {-v[0] * v[2], -v[1] * v[2], 1.0f - v[2] * v[2]};
-            float zl = sqrtf(zh[0] * zh[0] + zh[1] * zh[1] + zh[2] * zh[2]) + 1e-6f;
-            float cam = (vh->ax[L][0] * zh[0] + vh->ax[L][1] * zh[1] + vh->ax[L][2] * zh[2]) / zl;
-            float score = -vh->prof / 0.18f + 0.6f * cam; /* the trucks' cab is the tallest end (the buggy is untested) */
-            float sgn = score >= 0 ? 1.0f : -1.0f;
-            float far_ = sgn > 0 ? hi : -lo;
-            conf = smoothstep_f(1.0f, LOOK_HEAD_CONF_LEN, ext[L] / (second > 0.1f ? second : 0.1f)) * smoothstep_f(0.2f, 0.6f, fabsf(score));
-            if (bu < 0.8f) conf = 0.0f; /* no axis is vertical: a tipped or odd model */
-            float usg = vh->usg;
-            for (int c = 0; c < 3; c++) {
-                fw[c] = sgn * vh->ax[L][c];
-                upv[c] = usg * vh->ax[U][c];
-                side[c] = vh->ax[S][c];
-                org[c] = vh->org[c];
+        static float wprev[3], along; /* log: how well the way the vehicle moves agrees with its heading */
+        if (g_veh.valid) {
+            keep = g_veh;
+            float wpos[3], dw[3], f = 0;
+            for (int j = 0; j < 3; j++) {
+                wpos[j] = 0;
+                for (int c = 0; c < 3; c++) wpos[j] += (g_veh.org[c] - g_cam_view[12 + c]) * g_cam_view[j * 4 + c];
+                dw[j] = keep_seq + 1 == g_frame_seq ? wpos[j] - wprev[j] : 0;
+                for (int c = 0; c < 3; c++) f += dw[j] * g_veh.ax[2][c] * g_cam_view[j * 4 + c];
             }
-            len_hi = far_;
-            up_lo = usg > 0 ? vh->lo[U] : -vh->hi[U]; /* lowest point along the up direction */
-            sd_lo = vh->lo[S]; sd_hi = vh->hi[S];
+            float l = sqrtf(veh_dot(dw, dw));
+            if (l > 0.03f && l < 8.0f) along += 0.1f * (f / l - along);
+            memcpy(wprev, wpos, sizeof wprev);
+            keep_seq = g_frame_seq;
+        }
+        float conf = 0.0f, fw[3] = {0, 0, 1}, upv[3] = {0, 1, 0}, side[3] = {1, 0, 0};
+        float org[3] = {0, 0, 0}, len_hi = 0, up_lo = 0, sd_lo = 0, sd_hi = 0;
+        if (keep_seq && g_frame_seq - keep_seq < 8) {
+            const veh_t *vh = &keep;
+            conf = 1.0f;
+            memcpy(side, vh->ax[0], 12); memcpy(upv, vh->ax[1], 12); memcpy(fw, vh->ax[2], 12); memcpy(org, vh->org, 12);
+            len_hi = vh->hi[2]; up_lo = vh->lo[1]; sd_lo = vh->lo[0]; sd_hi = vh->hi[0];
             /* the box the lamps never light */
             for (int c = 0; c < 3; c++) p->vcen[c] = vh->org[c];
             for (int k = 0; k < 3; k++) {
@@ -5560,25 +5574,28 @@ static int look_update(void)
                 p->vax[k][3] = 0.5f * (vh->hi[k] - vh->lo[k]) + LOOK_HEAD_MARGIN;
             }
         }
-        (void)len_lo;
-        if (conf <= 0.0f) { p->head[0] = p->head[3] = 0; }
-        else { p->head[0] *= conf; p->head[3] *= conf; }
+        if (conf <= 0.0f) { p->head[0] = p->head[1] = p->head[3] = 0; }
         p->hcos[1] = conf;
         float wid = sd_hi - sd_lo, cs = 0.5f * (sd_hi + sd_lo);
         for (int i = 0; i < 2; i++) {
             float sd = cs + (i ? 1.0f : -1.0f) * LOOK_HEAD_SIDE * wid, d3[3];
             for (int c = 0; c < 3; c++) {
                 p->hpos[i][c] = org[c] + fw[c] * (len_hi - LOOK_HEAD_BACK) + upv[c] * (up_lo + LOOK_HEAD_HEIGHT) + side[c] * sd;
-                d3[c] = fw[c] * cosf(LOOK_HEAD_PITCH) - v[c] * sinf(LOOK_HEAD_PITCH);
+                d3[c] = fw[c] * cosf(LOOK_HEAD_PITCH) - upv[c] * sinf(LOOK_HEAD_PITCH);
             }
             memcpy(p->hdir[i], d3, sizeof d3);
             p->hdir[i][3] = LOOK_HEAD_OUTER;
         }
         p->hcos[0] = LOOK_HEAD_INNER;
-        if (getenv("HTA_VK_HEADLOG"))
-            fprintf(stderr, "lamps: frame %u conf %.2f head %.2f fw (%.2f %.2f %.2f) lamp0 (%.1f %.1f %.1f) lamp1 (%.1f %.1f %.1f) box c (%.1f %.1f %.1f) half %.1f %.1f %.1f ramp %.2f prof %.2f\n", g_last_frame, conf,
+        if (getenv("HTA_VK_HEADLOG") && (!g_live || g_last_frame % 90 == 0)) {
+            float wf[3], wo[3];
+            for (int j = 0; j < 3; j++) { wf[j] = wo[j] = 0; for (int c = 0; c < 3; c++) { wf[j] += fw[c] * g_cam_view[j * 4 + c]; wo[j] += (org[c] - g_cam_view[12 + c]) * g_cam_view[j * 4 + c]; } }
+            fprintf(stderr, "world: frame %u fw (%.2f %.2f) pos (%.2f %.2f) cam fwd (%.2f %.2f)\n", g_last_frame, wf[0], wf[2], wo[0], wo[2], g_cam_view[2], g_cam_view[10]);
+        }
+        if (getenv("HTA_VK_HEADLOG") && (!g_live || g_last_frame % 90 == 0))
+            fprintf(stderr, "lamps: moves along the heading %.2f day %.2f valid %d nvp %d frame %u conf %.2f head %.2f fw (%.2f %.2f %.2f) lamp0 (%.1f %.1f %.1f) lamp1 (%.1f %.1f %.1f) box c (%.1f %.1f %.1f) half %.1f %.1f %.1f ramp %.2f\n", along, g_day, g_veh.valid, g_nvp, g_last_frame, conf,
                     p->head[0], fw[0], fw[1], fw[2], p->hpos[0][0], p->hpos[0][1], p->hpos[0][2], p->hpos[1][0], p->hpos[1][1], p->hpos[1][2],
-                    p->vcen[0], p->vcen[1], p->vcen[2], p->vax[0][3], p->vax[1][3], p->vax[2][3], g_look_head_on, keep.prof);
+                    p->vcen[0], p->vcen[1], p->vcen[2], p->vax[0][3], p->vax[1][3], p->vax[2][3], g_look_head_on);
     }
     memcpy(g_look_ubo.map, p, sizeof *p);
     g_look_seq = g_frame_seq + 1;
@@ -5659,7 +5676,7 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     }
     if (!ensure_pass()) { frame_skipped_rt++; return; }
     if ((look_head_level() || look_grass_level()) && !ffp_v && cur_ps && !g_post && !g_scene_done && cur_rt == backbuffer_id && g_pass_depth && rs[7] && rs[14] && !rs[27] &&
-        hd_tex_class(cur_tex[0]) == 1)
+        (hd_tex_class(cur_tex[0]) == 1 || getenv("HTA_VK_VEHPROBE")))
         veh_observe(count, vs, decl, indexed, base, start, min_index, num_vertices);
     /* L1: opaque and cut-out scene draws whose texture has a normal map get the relief variant of their pixel shader */
     int nv = 0;
