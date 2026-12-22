@@ -19,6 +19,14 @@ for i in $(seq 50); do [ -e /dev/shm/hta_vk_ring ] && break; sleep 0.1; done
 sleep 0.5   # host writes game/hta_vk.cfg (render size for the chosen F1 quality) on start
 python3 tools/apply_render_scale.py
 cd "$HTA_GAME_DIR"
-HTA_STREAM=live HTA_STREAM_PERF=1 umu-run ./hta.exe
+HTA_STREAM=live HTA_STREAM_PERF=1 umu-run ./hta.exe &
+GAME=$!
+# closing the window ends the host only; the game would go on without a picture
+wait -n "$HOST" "$GAME"
+if ! kill -0 $HOST 2>/dev/null; then
+    for i in $(seq 6); do kill -0 $GAME 2>/dev/null || break; sleep 0.5; done
+    kill -0 $GAME 2>/dev/null && pkill -x hta.exe
+    for i in $(seq 20); do kill -0 $GAME 2>/dev/null || break; sleep 0.5; done
+fi
 kill $HOST 2>/dev/null
 wait $HOST 2>/dev/null

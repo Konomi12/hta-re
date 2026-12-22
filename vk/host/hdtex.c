@@ -190,8 +190,13 @@ static struct { uint32_t id; uint8_t cls; const char *name; uint64_t hash; float
 static void veh_load(const char *root)
 {
     char path[1300];
-    snprintf(path, sizeof path, "%s/out/texrep/manifest.tsv", root);
+    /* the list in the repository (hash, name), so that it also works without a texture dump of one's own */
+    snprintf(path, sizeof path, "%s/vk/host/texclass.tsv", root);
     FILE *f = fopen(path, "r");
+    if (!f) {
+        snprintf(path, sizeof path, "%s/out/texrep/manifest.tsv", root);
+        f = fopen(path, "r");
+    }
     if (!f) return;
     char line[2048];
     while (fgets(line, sizeof line, f)) {
@@ -205,6 +210,7 @@ static void veh_load(const char *root)
         if (!strncmp(last, "models/vehicles", 15)) cls = 1;
         else if (!strncmp(last, "tiles/", 6)) cls = !strncmp(base, "mask", 4) ? 7 /* L4: the terrain's blend mask */
                   : strstr(base, "rock") || strstr(base, "ston") || strstr(base, "pebble") || strstr(base, "snow") || strstr(base, "water") ? 4 /* no grass on it */
+                  : strstr(base, "ground_fall") || strstr(last, "region2/grass_3.") ? 8 /* ploughed fields: only crops */
                   : strstr(base, "grass") ? 2 : strstr(base, "ground") ? 6 /* soil: grass where the colour map is green */ : 4;
         else if (strstr(last, "models/roads/")) cls = 5; /* L4: road strips */
         else if (strstr(last, "/dribs/") && (strstr(base, "grass") || strstr(base, "fern"))) cls = 3;   /* L4: the game's own blade textures */

@@ -266,3 +266,14 @@ gracza, jeśli mają większą część.
 - **L4, zasięg ~3 m.** Generator odrzucał każdy trójkąt terenu z wierzchołkiem za kamerą (czyli cały teren przy graczu) i miał limit 192 kęp na duży trójkąt; zostawało 0–160 kęp. Nowa wersja: mapa terenu z góry (1024², 0,16 m/teksel: wysokość, drogi, skała) i siatka świata co 0,5 m, każde źdźbło to osobna geometria. Miejsce trawy bierze się z mapy kolorów poziomu (tekstura 2 terenu): zieleń/czerwień powyżej średniej mapy, która zmienia się z porą dnia. Zasięg 75 m. Koszt na żywo: średnio ok. 0,15 ms/klatkę (średnio 40 tys. źdźbeł, maks. 112 tys.).
 - **Narzędzia.** `tools/live_test.sh <zapis> <sekundy> <katalog>`: bezobsługowy test na żywo (ustawienia użytkownika wracają na miejsce). Odczyt obrazu z GPU używa pamięci buforowanej: odtworzenie 137 s -> 6 s. `HTA_VK_OUTFROM`, `HTA_VK_SNAPDIR`, `HTA_VK_TILELOG`.
 - **Znane:** raz na kilkanaście odtworzeń sterownik NVIDIA (620.85.02, libnvidia-gpucomp) przerwał proces przy zamykaniu (SIGILL), po zapisaniu wyniku; 6 powtórek bez błędu. Sprawdzony tylko region 1; w pozostałych próg zieleni jest nieprzetestowany.
+
+## Po teście użytkownika 2026-12-22 — v0.7.1
+
+- Reflektory: zamiast jednego promienia cienia szukana jest wysokość nad ziemią (0–1,7 m), z której widać lampę. Drobne załamania terenu
+  tylko lekko przyciemniają, ściany i auta zasłaniają. Obiekty bliżej niż 2,5 m od lampy nie rzucają cienia.
+- Niebo: hash szumu chmur na liczbach całkowitych (ułamkowy dawał na NVIDIA szwy między komórkami; na lavapipe niewidoczne).
+- Trawa: płytki `ground_fall*` i `region2/grass_3` to pola uprawne (klasa 8, gcls 16) — bez trawy. Potwierdzone pozycjami upraw z `grass.xml`
+  (chunk 3: komórka, liczba typów, 0; potem typ, liczba, n × 6 float: x, y, z, skala, cos, sin; siatka płytek przesunięta o pół kratki).
+- Trawa pod autem rośnie, ale niska; źdźbła z zasłoniętym korzeniem biorą kolor najbliższej widocznej ziemi (była ciemna obwódka).
+- `vk/host/texclass.tsv` (hash → nazwa) jest w repo i w paczce: bez niego v0.7.0 nie rozpoznawała aut ani terenu bez własnego zrzutu tekstur.
+- Zamknięcie okna kończy też `hta.exe`.

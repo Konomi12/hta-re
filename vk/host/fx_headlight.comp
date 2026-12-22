@@ -37,6 +37,33 @@ layout(push_constant) uniform PC { float p00, p11, p20, p21, p22, p32, jx, jy; u
 #include "rt_common.glsl"
 #endif
 
+#ifndef NO_RT
+// How much of a lamp is seen from P. The terrain is made of large flat triangles and the lamps sit low, so a plain shadow
+// ray turns every small crease or road edge into a black wall. Instead: how far above P must one go to see the lamp? A few
+// centimetres (a crease) barely dims the light, SOFT_H and more (a wall, a car, a hill) blocks it.
+const float SOFT_H = 1.7;
+bool lamp_seen(vec3 P, vec3 lamp, float lift, out vec3 o, out vec3 L, out float tmax) {
+    o = P + lk.up.xyz * lift;
+    L = lamp - o;
+    float dist = length(L);
+    L /= dist;
+    tmax = max(dist - 2.5, 0.1); // the lamp sits in the vehicle's front: not into it, nor into a plank at the bumper (huge wedges)
+    return trace(o, L, 0.03, tmax, MASK_SCENE, false) < 0.0;
+}
+float lamp_vis(vec3 P, vec3 N, vec3 lamp) {
+    vec3 o, L, b = P + N * 0.06;
+    float tmax;
+    if (lamp_seen(b, lamp, 0.0, o, L, tmax)) return transmittance(o, L, 0.03, tmax);
+    if (!lamp_seen(b, lamp, SOFT_H, o, L, tmax)) return 0.0;
+    float T = transmittance(o, L, 0.03, tmax), lo = 0.0, hi = SOFT_H;
+    for (int i = 0; i < 5; i++) {
+        float m = 0.5 * (lo + hi);
+        if (lamp_seen(b, lamp, m, o, L, tmax)) hi = m; else lo = m;
+    }
+    return T * (1.0 - smoothstep(0.0, 1.0, 0.5 * (lo + hi) / SOFT_H));
+}
+#endif
+
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     if (p.x >= int(pc.w) || p.y >= int(pc.h)) return;
@@ -81,10 +108,7 @@ void main() {
         float k = cone * att * nl;
 #ifndef NO_RT
         if (k > 0.002) {
-            vec3 o = P + N * 0.06;
-            float tmax = max(dist - 1.0, 0.1); // the lamp sits in the vehicle's front: do not trace into it
-            if (trace(o, L, 0.03, tmax, MASK_SCENE, false) >= 0.0) k = 0.0;
-            else k *= transmittance(o, L, 0.03, tmax);
+            k *= lamp_vis(P, N, lk.hpos[i].xyz);
         }
 #endif
         lit += k;

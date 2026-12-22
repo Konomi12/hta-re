@@ -987,12 +987,13 @@ static void hd_init(void)
     const char *e = getenv("HTA_VK_HDTEX");
     g_hd_on = e ? atoi(e) != 0 : g_set.hdtex;
     int dump = getenv("HTA_VK_TEXDUMP") && atoi(getenv("HTA_VK_TEXDUMP"));
-    g_hd_on = g_hd_on || dump;
+    int want = g_hd_on || dump;
+    g_hd_on = want || look_head_level() || look_grass_level(); /* those two only need to know which texture is which */
     if (!g_hd_on) return;
     g_hd_sync = getenv("HTA_VK_HDSYNC") != NULL; /* tests: wait for the replacements, same image every run */
     g_hd_limit = (size_t)(getenv("HTA_VK_HDTEX_MB") ? atoi(getenv("HTA_VK_HDTEX_MB")) : 3072) << 20;
     if (e && !atoi(e)) g_hd_limit = 0; /* dump only */
-    else if (!e && !g_set.hdtex) g_hd_limit = 0;
+    else if (!want) g_hd_limit = 0;
     hd_normals(look_nrm_level() > 0);
     hd_start(g_root, dump);
 }
@@ -2479,7 +2480,7 @@ static int g_rtdbg_pending;
 #define RT_KIND_GRASS 4  /* L4: terrain layers / roads without a depth write: captured for the grass only, never in a BLAS */
 #define RT_BLAS 3        /* scene, cut-outs, receivers */
 #define RT_MAX_WALL 64u  /* wall triangles kept for the shaders */
-typedef struct { uint32_t first_slot, nverts, first_index, nindices, kind, tex, alpha, gcls; } rt_geom; /* L4 gcls: 1 grass tile, 2 road strip, 4 other terrain, 8 rock / paved terrain */ /* tex/alpha: cut-outs */
+typedef struct { uint32_t first_slot, nverts, first_index, nindices, kind, tex, alpha, gcls; } rt_geom; /* L4 gcls: 1 grass tile, 2 road strip, 4 other terrain, 8 rock / paved terrain, 16 ploughed field */ /* tex/alpha: cut-outs */
 /* textures of this frame's cut-outs (index = rt_geom.tex); the views stay alive until the frame is done */
 static VkImageView g_cut_view[RT_MAX_TEXTURES];
 static VkSampler g_cut_samp[RT_MAX_TEXTURES];
@@ -2579,8 +2580,8 @@ static void rt_capture_draw(int32_t rt[4], uint32_t pt, int indexed, int32_t bas
     if (look_grass_level() && !ffp_v) {
         int c0 = cur_tex[0] ? hd_tex_class(cur_tex[0]) : 0, c1 = cur_tex[1] ? hd_tex_class(cur_tex[1]) : 0;
         if (c0 == 5 || c1 == 5) gcls = 2;
-        else if (rs[14] && !rs[27] && (c0 == 7 || c1 == 2 || c1 == 4 || c1 == 6)) { /* the opaque layer of a terrain tile */
-            gcls = c1 == 2 ? 1 : c1 == 4 ? 8 : 4;
+        else if (rs[14] && !rs[27] && (c0 == 7 || c1 == 2 || c1 == 4 || c1 == 6 || c1 == 8)) { /* the opaque layer of a terrain tile */
+            gcls = c1 == 2 ? 1 : c1 == 4 ? 8 : c1 == 8 ? 16 : 4;
             /* the third texture is the colour map of the whole level, addressed by world x, z times constant 9 */
             if (c0 == 7 && cur_tex[2] && vsc[9][0] != 0) { g_gr_land_id = cur_tex[2]; g_gr_land_uv[0] = vsc[9][0]; g_gr_land_uv[1] = vsc[9][1]; g_gr_land_seq = g_frame_seq; }
         }
@@ -4539,7 +4540,7 @@ static void fx_grass(void)
     if (!look_grass_level() || !color.img || !di || di->w < bb_w || di->h < bb_h || !g_rt_geo || !g_rt_ngeom || !look_update()) return;
     uint32_t nt = 0, nroad = 0;
     for (uint32_t i = 0; i < g_rt_ngeom; i++) {
-        if (g_rt_geoms[i].gcls & 13) nt++;
+        if (g_rt_geoms[i].gcls & 29) nt++;
         if (g_rt_geoms[i].gcls & 2) nroad++;
     }
     static int log = -1;
@@ -4602,8 +4603,8 @@ static void fx_grass(void)
         vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_gr_mask_layout, 0, 1, &g_gr_mask_set, 0, NULL);
         for (uint32_t i = 0; i < g_rt_ngeom; i++) {
             const rt_geom *g = &g_rt_geoms[i];
-            if (!(g->gcls & (pass ? 2 : 13))) continue;
-            struct { uint32_t slot; float ox, oz, size, grass, block; } pm = {g->first_slot, ox, oz, GR_MAP * GR_TEXEL, g->gcls & 1 ? 1.0f : 0.0f, g->gcls & 8 ? 1.0f : 0.0f};
+            if (!(g->gcls & (pass ? 2 : 29))) continue;
+            struct { uint32_t slot; float ox, oz, size, grass, block; } pm = {g->first_slot, ox, oz, GR_MAP * GR_TEXEL, g->gcls & 1 ? 1.0f : 0.0f, g->gcls & 16 ? 2.0f : g->gcls & 8 ? 1.0f : 0.0f};
             vkCmdPushConstants(fcb, g_gr_mask_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pm, &pm);
             vkCmdDraw(fcb, g->nindices, 1, g->first_index, 0);
         }

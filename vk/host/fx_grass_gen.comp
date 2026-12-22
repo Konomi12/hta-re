@@ -6,7 +6,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0, std430) writeonly buffer Inst { vec4 v[]; } inst;   // 2 vec4 per blade
 layout(set = 0, binding = 1, std430) buffer Args { uint vcount, icount, first, finst; uint pad[8]; } args;
 layout(set = 0, binding = 2) uniform sampler2D ground;  // the scene colour, read in place
-layout(set = 0, binding = 3, rgba32f) uniform readonly image2D map; // r height above the camera (< -1e8: nothing), g grass tile, b road, a rock
+layout(set = 0, binding = 3, rgba32f) uniform readonly image2D map; // r height above the camera (< -1e8: nothing), g grass tile, b road, a rock (1) or field (2)
 layout(set = 0, binding = 4) uniform sampler2D land;    // the colour map of the level
 layout(set = 0, binding = 5) uniform sampler2D depth_tex;
 layout(set = 0, binding = 6, std140) uniform LookBlk {
@@ -60,6 +60,19 @@ vec3 landat(vec2 xz) { // bilinear by hand: the shared sampler is a point sample
 }
 vec3 toview(vec3 w) { return w.x * lk.wrot[0].xyz + w.y * lk.wrot[1].xyz + w.z * lk.wrot[2].xyz; }
 
+// the scene's colour at a point of the ground, if that point is what the camera sees there
+bool ground_at(vec3 P, out vec3 c) {
+    c = vec3(0.0);
+    if (P.z < 0.3) return false;
+    vec2 ndc = vec2((P.x * lk.proj0.x + P.z * lk.proj0.z) / P.z, (P.y * lk.proj0.y + P.z * lk.proj0.w) / P.z);
+    ivec2 px = ivec2(floor(vec2((ndc.x * 0.5 + 0.5) * float(pc.w), (0.5 - ndc.y * 0.5) * float(pc.h))));
+    if (px.x < 0 || px.y < 0 || px.x >= int(pc.w) || px.y >= int(pc.h)) return false;
+    float z = lk.proj1.y / (texelFetch(depth_tex, px, 0).r - lk.proj1.x); // clip z = view z * p22 + p32
+    if (abs(z - P.z) >= 0.3 + 0.04 * P.z) return false;
+    c = texelFetch(ground, px, 0).rgb;
+    return true;
+}
+
 void main() {
     uvec2 id = gl_GlobalInvocationID.xy;
     if (id.x >= pc.n || id.y >= pc.n) return;
@@ -77,6 +90,8 @@ void main() {
     float my = (abs(V.y * lk.proj0.y + V.z * lk.proj0.w) - V.z) / sqrt(lk.proj0.y * lk.proj0.y + 1.0);
     if (V.z < -1.0 || mx > 1.0 || my > 1.2) return;
     CNT(0);
+    // ploughed fields: only the game's own crops grow there
+    if (mapat(cc + 1.2 * (vec2(vnoise(cell, vec2(0.5), 2, 0x61u), vnoise(cell, vec2(0.5), 2, 0x62u)) - 0.5)).a > 1.5) { CNT(2); return; }
     // how much grass belongs here
     float hx = mapat(cc + vec2(0.7, 0.0)).r - mapat(cc - vec2(0.7, 0.0)).r, hz = mapat(cc + vec2(0.0, 0.7)).r - mapat(cc - vec2(0.0, 0.7)).r;
     if (max(abs(hx), abs(hz)) > 1.6) { CNT(1); return; } // cliffs, map edges
@@ -88,7 +103,7 @@ void main() {
         float green = smoothstep(pc.thr, pc.thr * 1.07, q) * (1.0 - smoothstep(0.95, 1.1, lc.b / max(lc.g, 0.004)));
         want = max(green, want * smoothstep(pc.thr * 0.93, pc.thr, q));
     }
-    want *= 1.0 - m.a * 0.92;
+    want *= 1.0 - min(m.a, 1.0) * 0.92;
     if (want < 0.02) { CNT(2); return; }
     // roads and paving: thinner and shorter over the last 1.5 m
     float clear_ = 1.0;
@@ -125,22 +140,36 @@ void main() {
         float h = min(min(hs.x, hs.y), min(hs.z, hs.w)) < -1e8 ? t.r : mix(mix(hs.x, hs.y, mf.x), mix(hs.z, hs.w, mf.x), mf.y);
         vec3 P = toview(vec3(xz.x, h, xz.y));
         if (P.z < 0.3) continue;
-        if (box) { // not inside the player's vehicle
+        float low = 1.0;
+        if (box) { // under the player's vehicle: short enough to stay below the chassis
             vec3 rr = P - lk.vcen.xyz;
-            float mm = max(max(abs(dot(rr, lk.vax[0].xyz)) / lk.vax[0].w, abs(dot(rr, lk.vax[1].xyz)) / lk.vax[1].w), abs(dot(rr, lk.vax[2].xyz)) / lk.vax[2].w);
-            if (mm < 0.95) continue;
+            float mm = max(abs(dot(rr, lk.vax[0].xyz)) / lk.vax[0].w, abs(dot(rr, lk.vax[2].xyz)) / lk.vax[2].w);
+            float hh = dot(rr, lk.vax[1].xyz) / lk.vax[1].w;
+            if (mm < 1.0 && hh > 0.0 && hh < 1.0) continue;
+            if (hh <= 0.0) low = mix(0.5, 1.0, smoothstep(0.85, 1.1, mm));
         }
         // the ground's colour under the blade, when that ground is visible
-        vec2 ndc = vec2((P.x * lk.proj0.x + P.z * lk.proj0.z) / P.z, (P.y * lk.proj0.y + P.z * lk.proj0.w) / P.z);
         vec3 gc = fall;
-        ivec2 px = ivec2((ndc.x * 0.5 + 0.5) * float(pc.w), (0.5 - ndc.y * 0.5) * float(pc.h));
-        if (px.x >= 0 && px.y >= 0 && px.x < int(pc.w) && px.y < int(pc.h)) {
-            float z = lk.proj1.y / (texelFetch(depth_tex, px, 0).r - lk.proj1.x); // clip z = view z * p22 + p32
-            if (abs(z - P.z) < 0.3 + 0.04 * P.z) gc = texelFetch(ground, px, 0).rgb;
+        if (!ground_at(P, gc)) { // root hidden (behind the vehicle, a fence) or off the screen: the nearest ground that is visible
+            vec3 sum = vec3(0.0);
+            float ns = 0.0;
+            for (int ring = 0; ring < 4 && ns == 0.0; ring++) {
+                float rr = ring == 0 ? 0.8 : ring == 1 ? 2.0 : ring == 2 ? 4.0 : 7.0;
+                for (int j = 0; j < 8; j++) {
+                    float a = 0.7853982 * (float(j) + 0.5 * float(ring & 1));
+                    vec2 q2 = xz + rr * vec2(cos(a), sin(a));
+                    vec4 t2 = mapat(q2);
+                    vec3 g2;
+                    if (t2.r < -1e8 || t2.b > 0.5 || !ground_at(toview(vec3(q2.x, t2.r, q2.y)), g2)) continue;
+                    sum += g2;
+                    ns += 1.0;
+                }
+            }
+            if (ns > 0.0) gc = sum / ns;
         }
         float rk = float(k) + 0.5;
         float grow = clamp((nb - rk) * 0.5 + 0.35, 0.0, 1.0); // the last ones are still small: no popping
-        float size = tall * grow * edge * (0.65 + 0.7 * rnd(s ^ 0x27d4eb2fu));
+        float size = tall * grow * edge * low * (0.65 + 0.7 * rnd(s ^ 0x27d4eb2fu));
         if (size < 0.08) continue;
         uint slot = atomicAdd(args.icount, 1u);
         if (slot >= pc.maxinst) return;

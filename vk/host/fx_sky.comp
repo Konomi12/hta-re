@@ -29,11 +29,18 @@ layout(push_constant) uniform PC { float p00, p11, p20, p21, p22, p32, jx, jy; u
 bool is_sky(vec3 dir, float z) { return z >= 9.0e4 || z > 1000.0; }
 #endif
 
-float hash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+// integer hash: a fractional one gave neighbouring cells slightly different values for their shared corner (seams in the clouds)
+float hash(ivec2 c) {
+    uint v = uint(c.x) * 1597334677u ^ uint(c.y) * 3812015801u;
+    v = v * 747796405u + 2891336453u;
+    v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+    return float((v >> 22u) ^ v) * (1.0 / 4294967296.0);
+}
 float vnoise(vec2 p) {
-    vec2 i = floor(p), f = fract(p);
+    vec2 fl = floor(p), f = p - fl;
+    ivec2 i = ivec2(fl);
     f = f * f * (3.0 - 2.0 * f);
-    return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+    return mix(mix(hash(i), hash(i + ivec2(1, 0)), f.x), mix(hash(i + ivec2(0, 1)), hash(i + ivec2(1, 1)), f.x), f.y);
 }
 float fbm(vec2 p) {
     float a = 0.5, s = 0.0;
