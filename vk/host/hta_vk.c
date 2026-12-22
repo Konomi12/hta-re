@@ -6014,7 +6014,7 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     if ((look_head_level() || look_grass_level()) && !ffp_v && cur_ps && !g_post && !g_scene_done && cur_rt == backbuffer_id && g_pass_depth && rs[7] && rs[14] && !rs[27] &&
         (hd_tex_class(cur_tex[0]) == 1 || getenv("HTA_VK_VEHPROBE")))
         veh_observe(count, vs, decl, indexed, base, start, min_index, num_vertices);
-    if (look_flora_level() && !ffp_v && cur_ps && !g_post && !g_scene_done && cur_rt == backbuffer_id && g_pass_depth && rs[15] && hd_tex_class(cur_tex[0]) == 10) flora_observe();
+    if (look_flora_level() && !ffp_v && cur_ps && !g_post && !g_scene_done && cur_rt == backbuffer_id && g_pass_depth && rs[15] && vs && ps && !strncmp(vs->sbase, "vs_19c78f1c", 11) && !strncmp(ps->sbase, "ps_b48b0356", 11)) flora_observe(); /* the game's tree shader (tree_nolights.fx) */
     /* L1: opaque and cut-out scene draws whose texture has a normal map get the relief variant of their pixel shader */
     int nv = 0;
     obj_t *nrm_t = NULL;
