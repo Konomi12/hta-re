@@ -48,8 +48,8 @@ void main() {
     clip.xy += vec2(pc.hx, pc.hy) * clip.w;
     gl_Position = clip;
     // colour: the ground's, dark at the foot, light and a little greener or drier at the tip
-    float far = smoothstep(0.35, 1.0, d / lk.grass.w);
+    float far = smoothstep(0.5, 1.0, d / lk.grass.w);
     vec3 tint = r3 > 0.86 ? vec3(1.22, 1.08, 0.80) : mix(vec3(0.93, 1.03, 0.82), vec3(1.05, 1.07, 0.86), r2);
     float shade = mix(mix(0.95, 0.60, smoothstep(0.35, 0.95, c.w)), 1.32, t) * /* short, sparse blades have no dark foot */ (0.86 + 0.28 * r1);
-    col = c.rgb * mix(vec3(shade) * tint, vec3(1.0), far * 0.7);
+    col = c.rgb * mix(vec3(shade) * tint, vec3(1.0), far * 0.6);
 }

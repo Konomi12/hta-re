@@ -212,6 +212,7 @@ static void veh_load(const char *root)
                   : strstr(base, "rock") || strstr(base, "ston") || strstr(base, "pebble") || strstr(base, "snow") || strstr(base, "water") ? 4 /* no grass on it */
                   : strstr(base, "ground_fall") || strstr(last, "region2/grass_3.") ? 8 /* ploughed fields: only crops */
                   : strstr(base, "grass") ? 2 : strstr(base, "ground") ? 6 /* soil: grass where the colour map is green */ : 4;
+        else if (!strncmp(last, "maps/", 5)) cls = 9; /* the colour map of a level; the name kept is the level's folder */
         else if (strstr(last, "models/roads/")) cls = 5; /* L4: road strips */
         else if (strstr(last, "/dribs/") && (strstr(base, "grass") || strstr(base, "fern"))) cls = 3;   /* L4: the game's own blade textures */
         if (!cls) continue;
@@ -219,7 +220,8 @@ static void veh_load(const char *root)
         g_vehcls = realloc(g_vehcls, g_nveh + 1);
         g_vehcls[g_nveh] = (uint8_t)cls;
         g_vehname = realloc(g_vehname, (g_nveh + 1) * sizeof *g_vehname);
-        g_vehname[g_nveh] = strdup(base);
+        g_vehname[g_nveh] = strdup(cls == 9 ? last + 5 : base);
+        if (cls == 9) { char *sl = strchr(g_vehname[g_nveh], '/'); if (sl) *sl = 0; }
         { char *nl = strchr(g_vehname[g_nveh], '\n'); if (nl) *nl = 0; char *sc = strchr(g_vehname[g_nveh], ';'); if (sc) *sc = 0; }
         g_veh[g_nveh++] = strtoull(line, NULL, 16);
     }
@@ -462,7 +464,7 @@ static res_t *run_job(const job_t *j)
         for (size_t i = 0; i < g_nveh; i++)
             if (g_veh[i] == hash) { cls = g_vehcls[i]; nm = g_vehname[i]; break; }
         float gr = 0;
-        if (!cls && j->fmt == 827611204u && j->w == j->h && j->w >= 512) { /* DXT1, maybe the colour map of the level: mean green / mean red */
+        if ((!cls || cls == 9) && j->fmt == 827611204u && j->w == j->h && j->w >= 512) { /* DXT1, maybe the colour map of the level: mean green / mean red */
             double r = 0, g = 0;
             for (uint32_t y = 0; y < j->rows; y++)
                 for (uint32_t x = 0; x + 8 <= j->row; x += 8) {

@@ -4461,7 +4461,7 @@ static void fx_headlight(void)
    2. a compute pass seeds blade cards on the captured terrain triangles of grass tiles and writes the instances,
    3. one indirect draw puts them into the scene colour and depth (before the motion vectors are made, so DLSS gets
       the camera motion of the grass from its depth like the rest of the static scene). */
-#define GR_MAXI 393216u
+#define GR_MAXI 524288u
 #define GR_MAP 1024u      /* the map from above: texels, metres per texel */
 #define GR_TEXEL 0.15625f
 static VkPipeline g_gr_gen_pipe, g_gr_mask_pipe, g_gr_gmask_pipe, g_gr_blade_pipe;
@@ -4534,6 +4534,116 @@ static void gr_begin(VkImageView cv, VkImageView dv, int clear, uint32_t w, uint
     vkCmdSetScissor(fcb, 0, 1, &sc);
 }
 
+/* Ploughed fields of the level, from the player's own game files: the tile grid (level.tile; a tile is centred on a grid point) and
+   the place of every crop plant (grass.xml). One bit per GR_FCELL metres. word 0: cells per side (0: unknown level), bits from word 1 */
+#define GR_FCELL 2
+#define GR_FMAX 4096u
+static buffer_t g_gr_field;
+static uint32_t g_gr_field_side;
+static void ecb_chunk(const uint8_t *d, size_t n, uint32_t want, const uint8_t **p, size_t *len) /* want 0: the largest */
+{
+    *p = NULL; *len = 0;
+    if (!d || n < 12 || memcmp(d, "ecbnt,t", 7)) return;
+    uint32_t cnt; memcpy(&cnt, d + 8, 4);
+    for (uint32_t i = 0; i < cnt && 12 + 16 * (size_t)(i + 1) <= n; i++) {
+        uint32_t h[4]; memcpy(h, d + 12 + 16 * i, 16);
+        if ((uint64_t)h[2] + h[1] > n) continue;
+        if (want ? h[0] == want : h[1] > *len) { *p = d + h[2]; *len = h[1]; if (want) return; }
+    }
+}
+static void field_set(uint32_t *b, uint32_t side, int x, int z)
+{
+    if (x < 0 || z < 0 || x >= (int)side || z >= (int)side) return;
+    uint32_t k = (uint32_t)z * side + (uint32_t)x;
+    b[1 + (k >> 5)] |= 1u << (k & 31);
+}
+static void field_load(const char *level)
+{
+    static char cur[64] = "?";
+    if (!strcmp(cur, level)) return;
+    snprintf(cur, sizeof cur, "%s", level);
+    size_t bytes = 4 + (size_t)GR_FMAX * GR_FMAX / 8;
+    vkDeviceWaitIdle(dev); /* once per level */
+    if (!g_gr_field.buf) g_gr_field = make_buffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0);
+    uint32_t *b = calloc(1, bytes);
+    const char *gd = getenv("HTA_GAME_DIR");
+    char path[1400];
+    size_t n = 0, len = 0;
+    const uint8_t *p;
+    uint32_t cells = 0, plants = 0;
+    if (level[0]) {
+        if (gd) snprintf(path, sizeof path, "%s/data/maps/%s/level.tile", gd, level); else snprintf(path, sizeof path, "%s/game/data/maps/%s/level.tile", g_root, level);
+        uint8_t *d = read_file(path, &n);
+        ecb_chunk(d, d ? n : 0, 0, &p, &len);
+        uint32_t w = 0;
+        if (p && len > 8) memcpy(&w, p, 4);
+        if (w >= 16 && w * 32 / GR_FCELL <= GR_FMAX && (size_t)w * w * 4 + 8 < len) {
+            uint32_t side = w * 32 / GR_FCELL, q = 32 / GR_FCELL;
+            const uint8_t *g = p + len - (size_t)w * w * 4;
+            uint8_t isf[256] = {0};
+            uint32_t k = 0; /* names in the order of the tile numbers */
+            for (const uint8_t *c = p + 4; c + 4 < g && k < 256; c++)
+                if (!strncasecmp((const char *)c, ".dds", 4)) {
+                    const uint8_t *a = c;
+                    while (a > p && a[-1] >= 32 && a[-1] < 127) a--;
+                    char nm[128];
+                    snprintf(nm, sizeof nm, "%.*s", (int)(c - a), a);
+                    isf[k++] = strcasestr(nm, "ground_fall") || strcasestr(nm, "region2\\grass_3") ? 1 : 0;
+                }
+            b[0] = side;
+            for (uint32_t z = 0; z < side; z++)
+                for (uint32_t x = 0; x < side; x++) {
+                    uint32_t tx = (x + q / 2) / q, tz = (z + q / 2) / q;
+                    if (tx < w && tz < w && isf[g[((size_t)tz * w + tx) * 4]]) { field_set(b, side, (int)x, (int)z); cells++; }
+                }
+        }
+        free(d);
+        if (gd) snprintf(path, sizeof path, "%s/data/maps/%s/grass.xml", gd, level); else snprintf(path, sizeof path, "%s/game/data/maps/%s/grass.xml", g_root, level);
+        d = b[0] ? read_file(path, &n) : NULL;
+        const uint8_t *h1, *h2, *h3; size_t l1, l2, l3;
+        ecb_chunk(d, d ? n : 0, 1, &h1, &l1); ecb_chunk(d, d ? n : 0, 2, &h2, &l2); ecb_chunk(d, d ? n : 0, 3, &h3, &l3);
+        if (h1 && h2 && h3 && l1 >= 8) {
+            uint32_t nm, nc; memcpy(&nm, h1, 4); memcpy(&nc, h1 + 4, 4);
+            uint8_t crop[256] = {0};
+            size_t o = 0;
+            for (uint32_t i = 0; i < nm && i < 256 && o < l2; i++) {
+                size_t sl = strnlen((const char *)h2 + o, l2 - o);
+                char t[256]; snprintf(t, sizeof t, "%.*s", (int)sl, h2 + o);
+                crop[i] = strcasestr(t, "spud") || strcasestr(t, "tomato") ? 1 : 0;
+                o += sl + 1;
+            }
+            o = 0;
+            for (uint32_t c = 0; c < nc && o + 12 <= l3; c++) { /* cell, kinds, 0; then per kind: model, count, count x (x y z scale cos sin) */
+                uint32_t nt; memcpy(&nt, h3 + o + 4, 4); o += 12;
+                for (uint32_t t = 0; t < nt && o + 8 <= l3; t++) {
+                    uint32_t m, cnt; memcpy(&m, h3 + o, 4); memcpy(&cnt, h3 + o + 4, 4); o += 8;
+                    if (cnt > (l3 - o) / 24) { c = nc; break; }
+                    if (m < 256 && crop[m])
+                        for (uint32_t i = 0; i < cnt; i++) {
+                            float f[3]; memcpy(f, h3 + o + 24 * (size_t)i, 12);
+                            int x = (int)floorf(f[0] / GR_FCELL), z = (int)floorf(f[2] / GR_FCELL);
+                            for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) field_set(b, b[0], x + dx, z + dz);
+                            plants++;
+                        }
+                    o += 24 * (size_t)cnt;
+                }
+            }
+        }
+        free(d);
+    }
+    /* in the card's own memory: reading it over the bus for every patch cost 0.8 ms per frame */
+    buffer_t st = make_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1);
+    memcpy(st.map, b, bytes);
+    g_gr_field_side = b[0];
+    free(b);
+    VkCommandBuffer cb = begin_once();
+    VkBufferCopy cp = {0, 0, bytes};
+    vkCmdCopyBuffer(cb, st.buf, g_gr_field.buf, 1, &cp);
+    end_once(cb);
+    free_buffer(&st);
+    fprintf(stderr, "grass: level '%s': fields %u x %d m cells, %u crop plants\n", level, cells, GR_FCELL, plants);
+}
+
 static void fx_grass(void)
 {
     image_t *di = main_ds ? depth_target(main_ds) : NULL;
@@ -4558,8 +4668,8 @@ static void fx_grass(void)
     const VkDescriptorType SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, UB = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                            TX = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     if (!g_gr_gen_pipe) {
-        VkDescriptorType tg[7] = {SB, SB, TX, SI, TX, TX, UB};
-        rt_compute("fx_grass_gen.spv", tg, 7, 80, &g_gr_gen_pipe, &g_gr_gen_layout, &g_gr_gen_set, VK_NULL_HANDLE);
+        VkDescriptorType tg[8] = {SB, SB, TX, SI, TX, TX, UB, SB};
+        rt_compute("fx_grass_gen.spv", tg, 8, 80, &g_gr_gen_pipe, &g_gr_gen_layout, &g_gr_gen_set, VK_NULL_HANDLE);
         VkDescriptorType tm[3] = {SB, SB, UB};
         gr_graphics("grass_mask.vert.spv", "grass_mask.frag.spv", tm, 3, 24, VK_FORMAT_R32G32B32A32_SFLOAT,
                     VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_A_BIT, 0, VK_COMPARE_OP_LESS, &g_gr_mask_pipe, &g_gr_mask_layout, &g_gr_mask_set);
@@ -4574,6 +4684,11 @@ static void fx_grass(void)
         g_gr_mask = make_image(VK_FORMAT_R32G32B32A32_SFLOAT, GR_MAP, GR_MAP, 1, 0, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT, id);
         g_gr_mdepth = make_image(VK_FORMAT_D32_SFLOAT, GR_MAP, GR_MAP, 1, 0, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, id);
     }
+    { /* a colour map that is not in the list (a blend of two times of day): keep the level */
+        const char *lv = hd_tex_class(g_gr_land_id) == 9 ? hd_tex_name(g_gr_land_id) : NULL;
+        if (lv) field_load(lv);
+        else if (!g_gr_field.buf) field_load("");
+    }
     end_pass();
     int timed = g_lt_on > 0 && g_lt_q && !look_head_level() && !look_sky_level(); /* timed as the headlight pass when that is off */
     if (timed) { vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_lt_q, 2); g_lt_head = 1; }
@@ -4582,20 +4697,29 @@ static void fx_grass(void)
     float hx = 1.0f / bb_w, hy = -1.0f / bb_h;
     if (g_dlss_on) { hx += 2.0f * g_jx / bb_w; hy -= 2.0f * g_jy / bb_h; }
     /* where the camera is in the world, and the map's corner on whole texels of the world */
-    double cw[3], half = 0.5 * GR_MAP * GR_TEXEL;
+    double cw[3];
     for (int j = 0; j < 3; j++) { cw[j] = 0; for (int c = 0; c < 3; c++) cw[j] -= (double)g_cam_view[12 + c] * g_cam_view[j * 4 + c]; }
-    float ox = (float)(floor((cw[0] - half) / GR_TEXEL) * GR_TEXEL - cw[0]), oz = (float)(floor((cw[2] - half) / GR_TEXEL) * GR_TEXEL - cw[2]);
+    VkImageView dview = rt_depth_view(di);
     VkDescriptorBufferInfo lbi = {g_look_ubo.buf, 0, sizeof(look_params)};
     /* what the vertex shaders wrote, and the indices, are read by vertex shaders */
     rt_barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                VK_ACCESS_2_SHADER_READ_BIT);
+    /* two rounds: blades up to LOOK_GRASS_NEAR from a fine map, then sparser and larger tufts up to LOOK_GRASS_FAR from a coarse one */
+    for (int cas = 0; cas < 2; cas++) {
+    const float texel = cas ? 4.0f * GR_TEXEL : GR_TEXEL, patch = cas ? 2.0f : 0.5f, reach = cas ? g_look.grass[3] : LOOK_GRASS_NEAR;
+    double half = 0.5 * GR_MAP * texel;
+    float ox = (float)(floor((cw[0] - half) / texel) * texel - cw[0]), oz = (float)(floor((cw[2] - half) / texel) * texel - cw[2]);
+    if (cas) rt_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                        VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
     /* 1. terrain and roads from above */
     to_layout(fcb, &g_gr_mask, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     to_layout(fcb, &g_gr_mdepth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+    if (!cas) {
     rt_ao_write_set(g_gr_mask_set, 0, SB, VK_NULL_HANDLE, g_rt_pos.buf);
     rt_ao_write_set(g_gr_mask_set, 1, SB, VK_NULL_HANDLE, g_rt_idx.buf);
     VkWriteDescriptorSet wm = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_gr_mask_set, .dstBinding = 2, .descriptorCount = 1, .descriptorType = UB, .pBufferInfo = &lbi};
     vkUpdateDescriptorSets(dev, 1, &wm, 0, NULL);
+    }
     gr_begin(g_gr_mask.view, g_gr_mdepth.view, 3, GR_MAP, GR_MAP, 0);
     for (int pass = 0; pass < 2; pass++) { /* 0: terrain, 1: road strips */
         if (pass && !nroad) continue;
@@ -4604,7 +4728,7 @@ static void fx_grass(void)
         for (uint32_t i = 0; i < g_rt_ngeom; i++) {
             const rt_geom *g = &g_rt_geoms[i];
             if (!(g->gcls & (pass ? 2 : 29))) continue;
-            struct { uint32_t slot; float ox, oz, size, grass, block; } pm = {g->first_slot, ox, oz, GR_MAP * GR_TEXEL, g->gcls & 1 ? 1.0f : 0.0f, g->gcls & 16 ? 2.0f : g->gcls & 8 ? 1.0f : 0.0f};
+            struct { uint32_t slot; float ox, oz, size, grass, block; } pm = {g->first_slot, ox, oz, GR_MAP * texel, g->gcls & 1 ? 1.0f : 0.0f, (g->gcls & 16) && !g_gr_field_side ? 2.0f : g->gcls & 8 ? 1.0f : 0.0f};
             vkCmdPushConstants(fcb, g_gr_mask_layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof pm, &pm);
             vkCmdDraw(fcb, g->nindices, 1, g->first_index, 0);
         }
@@ -4614,13 +4738,14 @@ static void fx_grass(void)
     if (stage == 1) goto fin;
     /* 2. the blades */
     to_layout(fcb, &color, VK_IMAGE_LAYOUT_GENERAL); /* the generator reads the scene colour in place */
-    VkImageView dview = rt_depth_view(di);
     to_layout(fcb, di, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     if (lt->img.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) to_layout(fcb, &lt->img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     uint32_t args0[12] = {15, 0, 0, 0};
-    vkCmdUpdateBuffer(fcb, g_gr_args.buf, 0, sizeof args0, args0);
+    if (!cas) vkCmdUpdateBuffer(fcb, g_gr_args.buf, 0, sizeof args0, args0);
     rt_barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT);
+    if (!cas) {
+    rt_ao_write_set(g_gr_gen_set, 7, SB, VK_NULL_HANDLE, g_gr_field.buf);
     rt_ao_write_set(g_gr_gen_set, 0, SB, VK_NULL_HANDLE, g_gr_inst.buf);
     rt_ao_write_set(g_gr_gen_set, 1, SB, VK_NULL_HANDLE, g_gr_args.buf);
     rt_ao_write_set(g_gr_gen_set, 2, TX, color.view, VK_NULL_HANDLE);
@@ -4632,12 +4757,12 @@ static void fx_grass(void)
     }
     VkWriteDescriptorSet wu = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = g_gr_gen_set, .dstBinding = 6, .descriptorCount = 1, .descriptorType = UB, .pBufferInfo = &lbi};
     vkUpdateDescriptorSets(dev, 1, &wu, 0, NULL);
-    const float patch = 0.5f;
-    uint32_t n = 2 * (uint32_t)ceilf(g_look.grass[3] / patch) + 2;
+    }
+    uint32_t n = 2 * (uint32_t)ceilf(reach / patch) + 2;
     double lu = cw[0] * g_gr_land_uv[0], lv = cw[2] * g_gr_land_uv[1];
     struct { int32_t cx, cz; float offx, offz, mx, mz, mscale; uint32_t n, maxi; float thr, lsx, lsz, lcx, lcz, jx, jy; uint32_t dbg, w, h, pad; } pg = {
-        (int32_t)floor(cw[0] / patch) - (int32_t)(n / 2), (int32_t)floor(cw[2] / patch) - (int32_t)(n / 2), 0, 0, ox, oz, 1.0f / GR_TEXEL, n, GR_MAXI, thr,
-        g_gr_land_uv[0], g_gr_land_uv[1], (float)(lu - floor(lu)), (float)(lv - floor(lv)), 0, 0, (uint32_t)log, bb_w, bb_h, 0};
+        (int32_t)floor(cw[0] / patch) - (int32_t)(n / 2), (int32_t)floor(cw[2] / patch) - (int32_t)(n / 2), 0, 0, ox, oz, 1.0f / texel, n, GR_MAXI, thr,
+        g_gr_land_uv[0], g_gr_land_uv[1], (float)(lu - floor(lu)), (float)(lv - floor(lv)), 0, 0, (uint32_t)log, bb_w, bb_h, (uint32_t)cas};
     pg.offx = (float)(pg.cx * (double)patch - cw[0]);
     pg.offz = (float)(pg.cz * (double)patch - cw[2]);
     _Static_assert(sizeof pg == 80, "push constants of fx_grass_gen.comp");
@@ -4645,6 +4770,7 @@ static void fx_grass(void)
     vkCmdBindDescriptorSets(fcb, VK_PIPELINE_BIND_POINT_COMPUTE, g_gr_gen_layout, 0, 1, &g_gr_gen_set, 0, NULL);
     vkCmdPushConstants(fcb, g_gr_gen_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pg, &pg);
     vkCmdDispatch(fcb, (n + 7) / 8, (n + 7) / 8, 1);
+    } /* rounds */
     rt_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_WRITE_BIT, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
                VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
     if (stage == 3) goto fin;
@@ -5588,6 +5714,7 @@ static int look_update(void)
             p->hdir[i][3] = LOOK_HEAD_OUTER;
         }
         p->hcos[0] = LOOK_HEAD_INNER;
+            p->hcos[2] = g_dlss_on ? (float)(g_frame_seq % 64) : 0.0f; /* the grain of the soft shadows moves only when DLSS averages it */
         if (getenv("HTA_VK_HEADLOG") && (!g_live || g_last_frame % 90 == 0)) {
             float wf[3], wo[3];
             for (int j = 0; j < 3; j++) { wf[j] = wo[j] = 0; for (int c = 0; c < 3; c++) { wf[j] += fw[c] * g_cam_view[j * 4 + c]; wo[j] += (org[c] - g_cam_view[12 + c]) * g_cam_view[j * 4 + c]; } }
@@ -6609,5 +6736,7 @@ int main(int argc, char **argv)
     if (g_lt_hn) fprintf(stderr, "looktime: headlight pass %.3f ms/frame over %u frames\n", g_lt_hsum / g_lt_hn, g_lt_hn);
     if (look_nrm_level()) fprintf(stderr, "look: relief %d/10: %u draws, %u shader variants, last sun day %.2f\n", look_nrm_level(), g_look_draws, g_look_variants, rt_day());
     vkDeviceWaitIdle(dev);
-    return 0;
+    /* no exit handlers: they unload the driver while its own threads still run (a crash now and then after all the work was done) */
+    fflush(NULL);
+    _exit(0);
 }

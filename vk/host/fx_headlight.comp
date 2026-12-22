@@ -38,29 +38,28 @@ layout(push_constant) uniform PC { float p00, p11, p20, p21, p22, p32, jx, jy; u
 #endif
 
 #ifndef NO_RT
-// How much of a lamp is seen from P. The terrain is made of large flat triangles and the lamps sit low, so a plain shadow
-// ray turns every small crease or road edge into a black wall. Instead: how far above P must one go to see the lamp? A few
-// centimetres (a crease) barely dims the light, SOFT_H and more (a wall, a car, a hill) blocks it.
-const float SOFT_H = 1.7;
-bool lamp_seen(vec3 P, vec3 lamp, float lift, out vec3 o, out vec3 L, out float tmax) {
-    o = P + lk.up.xyz * lift;
-    L = lamp - o;
-    float dist = length(L);
-    L /= dist;
-    tmax = max(dist - 2.5, 0.1); // the lamp sits in the vehicle's front: not into it, nor into a plank at the bumper (huge wedges)
-    return trace(o, L, 0.03, tmax, MASK_SCENE, false) < 0.0;
-}
-float lamp_vis(vec3 P, vec3 N, vec3 lamp) {
-    vec3 o, L, b = P + N * 0.06;
-    float tmax;
-    if (lamp_seen(b, lamp, 0.0, o, L, tmax)) return transmittance(o, L, 0.03, tmax);
-    if (!lamp_seen(b, lamp, SOFT_H, o, L, tmax)) return 0.0;
-    float T = transmittance(o, L, 0.03, tmax), lo = 0.0, hi = SOFT_H;
-    for (int i = 0; i < 5; i++) {
-        float m = 0.5 * (lo + hi);
-        if (lamp_seen(b, lamp, m, o, L, tmax)) hi = m; else lo = m;
+// How much of a lamp is seen from P: LAMP_N rays to points spread over the lamp, so shadows get softer away from what casts
+// them. The terrain is made of large flat triangles and the lamps sit low; a ray from the ground itself turns every small crease
+// into a black wall. So each ray starts at another height above P (0 .. SOFT_H): a crease hides the lamp from the lowest ones
+// only, a wall from all.
+const float SOFT_H = 1.7, LAMP_R = 0.42;
+const int LAMP_N = 10;
+float lamp_vis(vec3 P, vec3 N, vec3 lamp, ivec2 px, int which) {
+    vec3 b = P + N * 0.06, D = normalize(lamp - P);
+    vec3 sx = normalize(cross(lk.up.xyz, D)), sy = cross(D, sx);
+    vec2 q = vec2(px) + 5.588238 * lk.hcos.z + float(which) * 37.0;
+    float g = fract(52.9829189 * fract(dot(q, vec2(0.06711056, 0.00583715)))); // interleaved gradient noise
+    float sum = 0.0;
+    for (int i = 0; i < LAMP_N; i++) {
+        float u = (float(i) + g) / float(LAMP_N);
+        float a = 6.2831853 * (float(i) * 0.6180340 + g), r = LAMP_R * sqrt(fract(float(i) * 0.7548777 + g));
+        float lift = SOFT_H * (0.5 - sin(asin(1.0 - 2.0 * u) / 3.0)); // inverse of smoothstep: few rays from high up
+        vec3 o = b + lk.up.xyz * lift, L = lamp + sx * (r * cos(a)) + sy * (r * sin(a)) - o;
+        float dist = length(L), tmax = max(dist - 2.5, 0.1); // not into the vehicle's own front, nor into a plank at the bumper
+        L /= dist;
+        if (trace(o, L, 0.03, tmax, MASK_SCENE, false) < 0.0) sum += transmittance(o, L, 0.03, tmax);
     }
-    return T * (1.0 - smoothstep(0.0, 1.0, 0.5 * (lo + hi) / SOFT_H));
+    return sum / float(LAMP_N);
 }
 #endif
 
@@ -108,7 +107,7 @@ void main() {
         float k = cone * att * nl;
 #ifndef NO_RT
         if (k > 0.002) {
-            k *= lamp_vis(P, N, lk.hpos[i].xyz);
+            k *= lamp_vis(P, N, lk.hpos[i].xyz, p, i);
         }
 #endif
         lit += k;

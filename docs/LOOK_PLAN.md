@@ -277,3 +277,11 @@ gracza, jeśli mają większą część.
 - Trawa pod autem rośnie, ale niska; źdźbła z zasłoniętym korzeniem biorą kolor najbliższej widocznej ziemi (była ciemna obwódka).
 - `vk/host/texclass.tsv` (hash → nazwa) jest w repo i w paczce: bez niego v0.7.0 nie rozpoznawała aut ani terenu bez własnego zrzutu tekstur.
 - Zamknięcie okna kończy też `hta.exe`.
+
+### Druga tura uwag — v0.7.2
+
+- Pola: siatka `level.tile` (płytka jest wyśrodkowana na węźle siatki, nie wypełnia kratki) + pozycje upraw z `grass.xml`, bit na 2 m, w pamięci karty.
+  Poziom rozpoznawany po mapie kolorów (`maps/…` w `texclass.tsv`, klasa 9). Poprzednia klasyfikacja po nieprzezroczystej warstwie była przesunięta.
+- Trawa w dwóch rundach: źdźbła do 75 m (mapa 0,16 m/teksel), kępy 45–240 m (0,63 m/teksel, kratka 2 m). Razem ok. 0,7 ms na RTX 5080.
+- Reflektory: lampa o promieniu 0,42 m, 10 promieni na lampę z różnych wysokości; ziarno zmienia się co klatkę tylko przy DLSS.
+- Wyjście z programu przez `_exit`: wątek sterownika NVIDIA działał jeszcze po wyładowaniu biblioteki (sporadyczny SIGSEGV/SIGILL po zakończeniu pracy).

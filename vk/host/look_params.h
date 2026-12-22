@@ -39,7 +39,8 @@ typedef struct {
 #define LOOK_FADE_RANGE 140.0f   /* view-space distance where the relief has faded out */
 
 #define LOOK_GRASS_SIZE 0.48f    /* mean blade height in game units (a truck is about 6 long) */
-#define LOOK_GRASS_FAR 75.0f     /* blades are gone at this distance */
+#define LOOK_GRASS_NEAR 75.0f    /* single blades up to here */
+#define LOOK_GRASS_FAR 240.0f    /* tufts are gone at this distance */
 #define LOOK_SKY_COVER 0.52f     /* share of the sky under cloud */
 #define LOOK_SKY_CLOUD 0.75f     /* opacity of the clouds at level 5 */
 
