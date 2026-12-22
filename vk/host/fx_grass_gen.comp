@@ -17,7 +17,7 @@ layout(set = 0, binding = 6, std140) uniform LookBlk {
     vec4 grass;  // density scale (level / 5), blade height, time, fade distance
     vec4 cam;
 } lk;
-layout(set = 0, binding = 7, std430) readonly buffer Field { uint side; uint bits[]; } field; // ploughed fields, a bit per 2 m
+layout(set = 0, binding = 7, std430) readonly buffer Field { uint side; uint cells[]; } field; // field_load in hta_vk.c: 16 bits per 2 m
 layout(push_constant) uniform PC {
     ivec2 cell;       // world number of the first patch
     vec2 off;         // its corner relative to the camera
@@ -32,11 +32,22 @@ layout(push_constant) uniform PC {
 
 const float NEAR = 75.0; // LOOK_GRASS_NEAR
 float PATCH = pc.far_ != 0u ? 2.0 : 0.5;
-bool is_field(vec2 w) { // world metres
-    ivec2 c = ivec2(floor(w * 0.5));
-    if (field.side == 0u || any(lessThan(c, ivec2(0))) || any(greaterThanEqual(c, ivec2(field.side)))) return false;
+uint cell_at(ivec2 c) {
+    if (any(lessThan(c, ivec2(0))) || any(greaterThanEqual(c, ivec2(field.side)))) return 0u;
     uint k = uint(c.y) * field.side + uint(c.x);
-    return (field.bits[k >> 5u] >> (k & 31u) & 1u) != 0u;
+    return field.cells[k >> 1u] >> ((k & 1u) * 16u) & 0xffffu;
+}
+bool is_field(vec2 w) { return field.side != 0u && (cell_at(ivec2(floor(w * 0.5))) & 0x4000u) != 0u; } // world metres
+vec2 grassy(vec2 w) { // x: ground and wild plants, y: wild plants alone; bilinear
+    vec2 t = w * 0.5 - 0.5;
+    ivec2 i = ivec2(floor(t));
+    vec2 f = t - vec2(i), s = vec2(0.0);
+    for (int k = 0; k < 4; k++) {
+        ivec2 o = ivec2(k & 1, k >> 1);
+        uint c = cell_at(i + o);
+        s += vec2(float(c & 127u), float(c >> 7u & 127u)) / 127.0 * (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y);
+    }
+    return s;
 }
 uint pcg(uint v) { uint s = v * 747796405u + 2891336453u; uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u; return (w >> 22u) ^ w; }
 float rnd(uint v) { return float(pcg(v)) * (1.0 / 4294967296.0); }
@@ -52,6 +63,22 @@ float vnoise(ivec2 c, vec2 f0, int per, uint salt) {
     float d = rnd(uint(i.x) * 1597334677u ^ uint(i.y + 1) * 3812015801u ^ salt);
     float e = rnd(uint(i.x + 1) * 1597334677u ^ uint(i.y + 1) * 3812015801u ^ salt);
     return mix(mix(a, b, f.x), mix(d, e, f.x), f.y);
+}
+// tussocks: x = how far inside one (0..1), y = its own random number
+vec2 tussock(vec2 w) {
+    vec2 g = w / 1.7;
+    ivec2 i = ivec2(floor(g));
+    vec2 best = vec2(0.0);
+    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        ivec2 c = i + ivec2(x, y);
+        uint h = pcg(uint(c.x) * 1597334677u ^ uint(c.y) * 3812015801u ^ 0x3c6ef372u);
+        float a = rnd(h ^ 0x11u);
+        if (a < 0.42) continue; // no tussock here
+        vec2 o = vec2(c) + vec2(rnd(h ^ 0x22u), rnd(h ^ 0x33u)) - g;
+        float t = 1.0 - length(o) / (0.28 + 0.42 * rnd(h ^ 0x44u));
+        if (t > best.x) best = vec2(t, a);
+    }
+    return best;
 }
 vec4 mapat(vec2 xz) {
     ivec2 t = clamp(ivec2((xz - pc.morg) * pc.mscale), ivec2(0), imageSize(map) - 1);
@@ -121,26 +148,47 @@ void main() {
     if (max(abs(hx), abs(hz)) > 1.6) { CNT(1); return; } // cliffs, map edges
     float want = m.g * 0.55;
     vec3 lc = vec3(0.35);
-    if (pc.thr > 0.0) {
+    if (pc.thr > 0.0 && field.side != 0u) { // the level is known: what grows is a smooth mix, the colour only thins it out
+        vec3 s = vec3(0.0);
+        for (int k = 0; k < 5; k++) { // the colour map has a texel per 4 m: average over it
+            vec3 c = landat(cc + 3.0 * vec2(k == 1 ? 1.0 : k == 2 ? -1.0 : 0.0, k == 3 ? 1.0 : k == 4 ? -1.0 : 0.0));
+            if (k == 0) lc = c;
+            s += c;
+        }
+        float q = s.g / max(s.r, 0.004);
+        vec2 g = grassy((vec2(cell0) + 0.5) * PATCH + wob);
+        want = smoothstep(pc.thr * 0.87, pc.thr * 1.05, q) * g.x + 0.35 * g.y * smoothstep(pc.thr * 0.74, pc.thr * 0.92, q);
+        want = min(want, 1.0) * (1.0 - smoothstep(1.0, 1.15, s.b / max(s.g, 0.004)));
+    } else if (pc.thr > 0.0) {
         lc = landat(cc + 1.5 * (vec2(vnoise(cell, vec2(0.5), 3, 0x51u), vnoise(cell, vec2(0.5), 3, 0x52u)) - 0.5));
         float q = lc.g / max(lc.r, 0.004);
         float green = smoothstep(pc.thr, pc.thr * 1.07, q) * (1.0 - smoothstep(0.95, 1.1, lc.b / max(lc.g, 0.004)));
         want = max(green, want * smoothstep(pc.thr * 0.93, pc.thr, q));
     }
-    want *= 1.0 - min(m.a, 1.0) * 0.92;
+    if (field.side == 0u) want *= 1.0 - min(m.a, 1.0) * 0.92;
     if (want < 0.02) { CNT(2); return; }
-    // roads and paving: thinner and shorter over the last 1.5 m
-    float clear_ = 1.0;
+    // roads and paving: a ragged edge. Here the plants keep a few metres off, there they grow over the side of the road
+    bool on = m.b > 0.5;
+    float sd = on ? 9.0 : 4.0;
     for (int k = 0; k < 12; k++) {
-        float a = 0.5235988 * float(k), r = k % 3 == 0 ? 0.45 : k % 3 == 1 ? 0.95 : 1.5;
+        float a = 0.5235988 * float(k), r = k % 3 == 0 ? 0.6 : k % 3 == 1 ? 1.6 : 3.0;
         vec4 t = mapat(cc + r * vec2(cos(a), sin(a)));
-        if (t.b > 0.5) clear_ = min(clear_, r * 0.5);
+        if (t.r > -1e8 && (t.b > 0.5) != on) sd = min(sd, r);
     }
-    if (m.b > 0.5) { CNT(3); return; }
+    if (on) sd = -sd;
+    float rag = 0.45 * vnoise(cell, vec2(0.5), 3, 0xa11u) + 0.55 * vnoise(cell, vec2(0.5), 13, 0xa12u);
+    float over = mix(-3.0, 1.9, smoothstep(0.22, 0.78, rag)); // metres the plants are ahead of the edge
+    float clear_ = smoothstep(-0.3, 1.8, sd + over);
+    if (clear_ < 0.02) { CNT(3); return; }
     // clumps and thin spots
     float big = vnoise(cell, vec2(0.5), 17, 0x1234u), mid = vnoise(cell, vec2(0.5), 5, 0x5678u);
     float lush = smoothstep(0.18, 0.62, 0.55 * big + 0.45 * mid);
-    want *= clear_ * mix(0.25, 1.0, lush);
+    want *= clear_ * mix(0.6, 1.0, lush);
+    // nobody mows here: overgrown and trodden places, dried-out patches, weeds
+    float wild = smoothstep(0.30, 0.68, 0.6 * vnoise(cell, vec2(0.5), 53, 0x9a1u) + 0.4 * vnoise(cell, vec2(0.5), 23, 0x9a2u));
+    float dry = smoothstep(0.50, 0.78, 0.6 * vnoise(cell, vec2(0.5), 31, 0x9b1u) + 0.4 * vnoise(cell, vec2(0.5), 9, 0x9b2u));
+    float weed = smoothstep(0.62, 0.80, vnoise(cell, vec2(0.5), 11, 0x9c1u));
+    float flat_ = smoothstep(0.72, 0.86, vnoise(cell, vec2(0.5), 7, 0x9d1u)) * (1.0 - wild); // trodden or lain on
     // fewer and wider blades with distance: about the same cover
     float q = pow(clamp(8.0 / max(d, 0.1), 0.0, 1.0), 1.35);
     float dens = 340.0 * PATCH * PATCH * min(lk.grass.x, 2.0) ;
@@ -149,17 +197,30 @@ void main() {
     uint seed = pcg(uint(cell.x) * 73856093u ^ uint(cell.y) * 19349663u ^ pc.far_ * 0x5bd1e995u);
     float edge = 1.0 - smoothstep(0.65, 1.0, d / far);
     if (pc.far_ != 0u) edge *= smoothstep(0.6, 0.95, d / NEAR) * (1.0 + 0.9 * smoothstep(NEAR, 200.0, d)); // takes over from the blades; taller tufts, or they vanish
-    float tall = (0.55 + 0.75 * mid) * mix(0.85, 1.0, lush) * mix(0.75, 1.0, clear_);
+    float tall = (0.55 + 0.75 * mid) * mix(0.85, 1.0, lush) * mix(0.6, 1.0, clear_) * mix(0.4, 1.0, smoothstep(0.0, 0.75, want)); // thin grass is short: the edges fade into the ground
     bool box = lk.vax[0].w > 0.0;
     vec3 fall = lc * 0.62; // ground colour where the root is hidden: colour map times a mean tile
     for (uint k = 0u; k < cnt; k++) {
         uint s = pcg(seed + k * 2654435761u);
         float grow = clamp((nb - float(k) - 0.5) * 0.5 + 0.35, 0.0, 1.0); // the last ones are still small: no popping
         float size0 = tall * grow * edge * (0.65 + 0.7 * rnd(s ^ 0x27d4eb2fu));
+        vec2 fr = vec2(rnd(s), rnd(s ^ 0x9e3779b9u)), xz = c0 + PATCH * fr;
+        // what grows: 0 grass, 1 dry grass, 2 a dead stalk with its seed head, 3 a broad-leaved weed, 4 flattened grass
+        float kr = rnd(s ^ 0x51ed270bu), kr2 = rnd(s ^ 0x1b873593u), kind = kr2 < 0.06 + 0.62 * dry ? 1.0 : 0.0;
+        vec2 tu = tussock((vec2(cell0) + fr) * PATCH);
+        float in_ = smoothstep(0.0, 0.55, tu.x);
+        if (pc.far_ == 0u) {
+            if (in_ < 0.5 && rnd(s ^ 0x7ed55d16u) < 0.12 + 0.28 * (1.0 - wild)) continue; // thin between the tussocks
+            size0 *= mix(mix(0.42, 0.78, wild), mix(1.0, 1.75, wild) * (0.7 + 0.6 * tu.y), in_);
+            if (tu.y > 0.80 && in_ > 0.3 && kr2 < 0.75) kind = 1.0; // a whole tussock gone dry
+            if (kr2 < flat_ * 0.7) kind = 4.0;
+            if (kr < 0.35 * weed) { kind = 3.0; size0 *= 0.85; }
+            else if (kr > 0.988 - 0.022 * wild - 0.02 * dry) { kind = 2.0; size0 = max(size0, tall * grow * edge) * 1.7; }
+        } else size0 *= mix(0.65, 1.35, wild) * (0.7 + 0.6 * kr);
         if (size0 < 0.08) continue;
-        vec2 xz = c0 + PATCH * vec2(rnd(s), rnd(s ^ 0x9e3779b9u));
+        size0 = min(size0, 2.7);
         vec4 t = mapat(xz);
-        if (t.r < -1e8 || t.b > 0.5) continue;
+        if (t.r < -1e8 || (t.b > 0.5 && over <= 0.0)) continue;
         // height: bilinear over the map (0.15 m texels)
         vec2 mt = (xz - pc.morg) * pc.mscale - 0.5;
         ivec2 mi = ivec2(floor(mt));
@@ -168,6 +229,7 @@ void main() {
         float h = min(min(hs.x, hs.y), min(hs.z, hs.w)) < -1e8 ? t.r : mix(mix(hs.x, hs.y, mf.x), mix(hs.z, hs.w, mf.x), mf.y);
         vec3 P = toview(vec3(xz.x, h, xz.y));
         if (P.z < 0.3) continue;
+        size0 *= smoothstep(1.5, 5.0 + 1.5 * size0, length(P)); // never a curtain right in front of the camera
         float low = 1.0;
         if (box) { // under the player's vehicle: short enough to stay below the chassis
             vec3 rr = P - lk.vcen.xyz;
@@ -199,7 +261,7 @@ void main() {
         }
         uint slot = atomicAdd(args.icount, 1u);
         if (slot >= pc.maxinst) return;
-        inst.v[2u * slot] = vec4(P, rnd(s ^ 0xc2b2ae35u));
+        inst.v[2u * slot] = vec4(P, kind + min(rnd(s ^ 0xc2b2ae35u), 0.999));
         inst.v[2u * slot + 1u] = vec4(gc, size);
     }
 }

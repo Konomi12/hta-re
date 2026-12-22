@@ -4,7 +4,7 @@
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_nonuniform_qualifier : require
 #endif
-// L2: the player's headlights as two real spot lights (docs/LOOK_PLAN.md). One pass over the colour buffer
+// L2: the player's headlights as two real spot lights, and one wider light for each other vehicle that drives (docs/LOOK_PLAN.md). One pass over the colour buffer
 // after the scene (before the fog): the view-space position and normal come from the depth buffer, the
 // albedo is taken to be the colour the game drew, so the light multiplies it. The cones are made on the
 // CPU (look_update) in view space; with ray query each lamp gets a shadow ray (leaf cards let part of the
@@ -30,6 +30,10 @@ layout(set = 0, binding = 2, std140) uniform LookBlk {
     vec4 hcos;          // x = cos of the inner angle, y = confidence
     vec4 vcen;          // the player's vehicle: box centre
     vec4 vax[3];        // box axes, w = half extent
+    vec4 sky, wrot[3], grass, cam;
+    vec4 onum;          // the other vehicles: how many
+    vec4 opos[6];       // between their lamps, w = intensity
+    vec4 odir[6];       // w = half the distance between the lamps
 } lk;
 layout(push_constant) uniform PC { float p00, p11, p20, p21, p22, p32, jx, jy; uint w, h, nwall, pad; } pc;
 #include "rt_depth.glsl"
@@ -38,13 +42,12 @@ layout(push_constant) uniform PC { float p00, p11, p20, p21, p22, p32, jx, jy; u
 #endif
 
 #ifndef NO_RT
-// How much of a lamp is seen from P: LAMP_N rays to points spread over the lamp, so shadows get softer away from what casts
+// How much of a lamp is seen from P: `LAMP_N` rays to points spread over the lamp, so shadows get softer away from what casts
 // them. The terrain is made of large flat triangles and the lamps sit low; a ray from the ground itself turns every small crease
 // into a black wall. So each ray starts at another height above P (0 .. SOFT_H): a crease hides the lamp from the lowest ones
 // only, a wall from all.
 const float SOFT_H = 1.7, LAMP_R = 0.42;
-const int LAMP_N = 10;
-float lamp_vis(vec3 P, vec3 N, vec3 lamp, ivec2 px, int which) {
+float lamp_vis(vec3 P, vec3 N, vec3 lamp, ivec2 px, int which, int LAMP_N) {
     vec3 b = P + N * 0.06, D = normalize(lamp - P);
     vec3 sx = normalize(cross(lk.up.xyz, D)), sy = cross(D, sx);
     vec2 q = vec2(px) + 5.588238 * lk.hcos.z + float(which) * 37.0;
@@ -72,10 +75,10 @@ void main() {
     // never light the vehicle itself
     vec3 r = P - lk.vcen.xyz;
     float m = max(max(abs(dot(r, lk.vax[0].xyz)) / lk.vax[0].w, abs(dot(r, lk.vax[1].xyz)) / lk.vax[1].w), abs(dot(r, lk.vax[2].xyz)) / lk.vax[2].w);
-    float outside = smoothstep(0.92, 1.0, m);
+    float outside = lk.vax[0].w > 0.0 ? smoothstep(0.92, 1.0, m) : 0.0;
     // the lamps themselves: a glow where the camera can see into them
     vec3 glow = vec3(0.0);
-    for (int i = 0; i < 2; i++) {
+    if (lk.head.y > 0.0) for (int i = 0; i < 2; i++) {
         vec3 h = lk.hpos[i].xyz + lk.hdir[i].xyz * 0.25;
         if (h.z < 0.5) continue;
         float face = smoothstep(0.05, 0.8, dot(normalize(-h), lk.hdir[i].xyz));
@@ -90,11 +93,29 @@ void main() {
         if (zview(texelFetch(depth_tex, lp, 0).r) < h.z - 0.8) continue; // something stands in front of the lamp
         glow += lk.head_col.rgb * (lk.head.y * face * (1.1 * exp(-q * q * 90.0) + 0.30 * exp(-q * q * 9.0) + 0.07 * exp(-q * q * 2.0)));
     }
-    if (outside <= 0.0 && glow.r <= 0.001) return;
+    // the other vehicles' beams that reach this pixel
+    int no = int(lk.onum.x);
+    float ok_[6];
+    bool any_ = false;
+    for (int i = 0; i < no; i++) {
+        vec3 L = lk.opos[i].xyz - P;
+        float dist = length(L);
+        ok_[i] = 0.0;
+        if (dist >= lk.head.z) continue;
+        // two lamps seen as one: up close the light starts from the nearer of them
+        vec3 sd = normalize(cross(lk.up.xyz, lk.odir[i].xyz));
+        vec3 q = L - sd * clamp(dot(L, sd), -lk.odir[i].w, lk.odir[i].w);
+        float cs = dot(-normalize(q), lk.odir[i].xyz);
+        float a = smoothstep(lk.hdir[0].w, lk.hcos.x, cs) / (1.0 + 0.05 * dist + 0.004 * dist * dist);
+        a *= (1.0 - smoothstep(0.6 * lk.head.z, lk.head.z, dist)) * smoothstep(0.8, 3.0, dist) * lk.opos[i].w * 1.6;
+        ok_[i] = a;
+        any_ = any_ || a > 0.004;
+    }
+    if (outside <= 0.0 && glow.r <= 0.001 && !any_) return;
     vec3 N = depth_normal(p, P);
     if (dot(N, N) == 0.0) N = normalize(-P);
     float lit = 0.0;
-    for (int i = 0; i < 2; i++) {
+    if (outside > 0.0 && lk.head.x > 0.0) for (int i = 0; i < 2; i++) {
         vec3 L = lk.hpos[i].xyz - P;
         float dist = length(L);
         L /= dist;
@@ -107,16 +128,27 @@ void main() {
         float k = cone * att * nl;
 #ifndef NO_RT
         if (k > 0.002) {
-            k *= lamp_vis(P, N, lk.hpos[i].xyz, p, i);
+            k *= lamp_vis(P, N, lk.hpos[i].xyz, p, i, 10);
         }
 #endif
         lit += k;
     }
     lit *= outside;
-    if (lit <= 0.0 && glow.r <= 0.001) return;
+    float lo = 0.0;
+    for (int i = 0; i < no; i++) {
+        float k = ok_[i];
+        if (k <= 0.004) continue;
+        vec3 L = normalize(lk.opos[i].xyz - P);
+        k *= max(dot(N, L), 0.0) * 0.55 + 0.45;
+#ifndef NO_RT
+        k *= lamp_vis(P, N, lk.opos[i].xyz, p, i + 2, 5);
+#endif
+        lo += k;
+    }
+    if (lit <= 0.0 && lo <= 0.0 && glow.r <= 0.001) return;
     vec4 c = imageLoad(img, p);
     vec3 col = c.bgr;
-    vec3 add = col * (lk.head_col.rgb * (lit * lk.head.x)) + lk.head_col.rgb * (lit * lk.head.w) + glow; // albedo lit, plus a faint veil on black
+    vec3 add = col * (lk.head_col.rgb * (lit * lk.head.x)) + lk.head_col.rgb * (lit * lk.head.w + lo * 0.019) + lk.head_col.rgb * lo * col + glow; // albedo lit, plus a faint veil on black
     vec3 o = col + add;
     // soft shoulder: no clipping to white
     vec3 over = max(o - 0.78, 0.0);

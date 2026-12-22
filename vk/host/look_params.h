@@ -5,6 +5,8 @@
 #ifndef LOOK_PARAMS_H
 #define LOOK_PARAMS_H
 
+#define LOOK_OTHERS 6 /* also in fx_headlight.comp */
+
 typedef struct {
     /* camera, from the game's own projection (view space z points forward) */
     float proj0[4]; /* p00, p11, p20, p21 */
@@ -28,6 +30,10 @@ typedef struct {
     /* L4: grass (fx_grass_gen.comp, grass.vert) */
     float grass[4];   /* density scale (level / 5), blade height, time (s), distance where the grass is gone */
     float cam[4];     /* xyz: camera position part of the view matrix (row 3), to get world positions */
+    /* L2: the other vehicles, one cone each */
+    float onum[4];               /* x: how many are lit */
+    float opos[LOOK_OTHERS][4];  /* view space: between the lamps; w = intensity */
+    float odir[LOOK_OTHERS][4];  /* unit direction, w = half the distance between the lamps */
 } look_params;
 
 #define LOOK_NRM_AMBIENT 0.45f   /* light that does not depend on the surface direction, in the ratio */
@@ -56,6 +62,8 @@ typedef struct {
 #define LOOK_HEAD_RANGE 60.0f
 #define LOOK_HEAD_GAIN 4.2f      /* at level 5 */
 #define LOOK_HEAD_VEIL 0.08f
+#define LOOK_OTHER_SEEN 140.0f   /* other vehicles have headlights up to this distance from the camera */
+#define LOOK_OTHER_IDLE 1800     /* frames without moving after which theirs go out: wrecks and parked cars stay dark */
 #define LOOK_HEAD_FADE_FRAMES 15 /* lights on / off over about 0.25 s */
 
 #endif

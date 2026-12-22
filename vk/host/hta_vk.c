@@ -4399,7 +4399,7 @@ static VkDescriptorSet g_head_set[2];
 static void fx_headlight(void)
 {
     image_t *di = main_ds ? depth_target(main_ds) : NULL;
-    if (!look_head_level() || !color.img || !di || di->w < bb_w || di->h < bb_h || !look_update() || !(g_look_head_on > 0.001f) || !(g_look.hcos[1] > 0.0f)) return;
+    if (!look_head_level() || !color.img || !di || di->w < bb_w || di->h < bb_h || !look_update() || !(g_look_head_on > 0.001f) || !(g_look.hcos[1] > 0.0f || g_look.onum[0] > 0.0f)) return;
     int rt = g_rt_supported && g_rt_tlas_ready;
     if (getenv("HTA_VK_HEADLOG")) fprintf(stderr, "headlight pass: frame %u rt %d\n", g_last_frame, rt);
     const VkDescriptorType SB = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SI = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, TX = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -4534,8 +4534,9 @@ static void gr_begin(VkImageView cv, VkImageView dv, int clear, uint32_t w, uint
     vkCmdSetScissor(fcb, 0, 1, &sc);
 }
 
-/* Ploughed fields of the level, from the player's own game files: the tile grid (level.tile; a tile is centred on a grid point) and
-   the place of every crop plant (grass.xml). One bit per GR_FCELL metres. word 0: cells per side (0: unknown level), bits from word 1 */
+/* How much grass belongs where, from the player's own game files: the tile grid (level.tile; a tile is centred on a grid point), the
+   place of every wild plant and of every crop plant (grass.xml). 16 bits per GR_FCELL metres, smooth: bits 0-6 grass (kind of ground or
+   wild plants, whichever says more), 7-13 wild plants alone, 14 ploughed field. word 0: cells per side (0: unknown level) */
 #define GR_FCELL 2
 #define GR_FMAX 4096u
 static buffer_t g_gr_field;
@@ -4551,21 +4552,47 @@ static void ecb_chunk(const uint8_t *d, size_t n, uint32_t want, const uint8_t *
         if (want ? h[0] == want : h[1] > *len) { *p = d + h[2]; *len = h[1]; if (want) return; }
     }
 }
-static void field_set(uint32_t *b, uint32_t side, int x, int z)
+static void field_set(uint16_t *c, uint32_t side, int x, int z)
 {
-    if (x < 0 || z < 0 || x >= (int)side || z >= (int)side) return;
-    uint32_t k = (uint32_t)z * side + (uint32_t)x;
-    b[1 + (k >> 5)] |= 1u << (k & 31);
+    if (x >= 0 && z >= 0 && x < (int)side && z < (int)side) c[(size_t)z * side + (size_t)x] |= 1u << 14;
+}
+/* how grassy a kind of ground is, by its file name */
+static float tile_grass(const char *n)
+{
+    static const struct { const char *k; float w; } t[] = {
+        {"rocks_ground", 0.12f}, {"rocks_grass", 0.35f}, {"water", 0}, {"rock", 0}, {"crag", 0}, {"tech", 0}, {"concrete", 0}, {"pebble", 0.15f}, {"snow", 0.3f},
+        {"ston", 0.05f}, {"leaf_brown", 0.8f}, {"sandgrass", 0.5f}, {"grass", 1}, {"swamp", 0.6f}, {"ground_dried", 0.55f}, {"ground_waste", 0.3f}, {"ground", 0.4f}};
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++) if (strcasestr(n, t[i].k)) return t[i].w;
+    return 0;
+}
+/* three box blurs, about a Gaussian */
+static void blur(float *a, float *tmp, uint32_t n, int r)
+{
+    for (int pass = 0; pass < 6; pass++) { /* rows into the transposed copy and back: both directions, three times */
+        for (uint32_t y = 0; y < n; y++) {
+            float sum = 0;
+            const float *in = a + (size_t)y * n;
+            for (int x = -r; x <= r; x++) sum += in[x < 0 ? 0 : x];
+            for (uint32_t x = 0; x < n; x++) {
+                tmp[(size_t)x * n + y] = sum / (2 * r + 1);
+                int o = (int)x - r, p = (int)x + r + 1;
+                sum += in[p >= (int)n ? n - 1 : (uint32_t)p] - in[o < 0 ? 0 : o];
+            }
+        }
+        float *t = a; a = tmp; tmp = t;
+    }
 }
 static void field_load(const char *level)
 {
     static char cur[64] = "?";
     if (!strcmp(cur, level)) return;
     snprintf(cur, sizeof cur, "%s", level);
-    size_t bytes = 4 + (size_t)GR_FMAX * GR_FMAX / 8;
+    size_t bytes = 4 + (size_t)GR_FMAX * GR_FMAX * 2;
     vkDeviceWaitIdle(dev); /* once per level */
     if (!g_gr_field.buf) g_gr_field = make_buffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0);
     uint32_t *b = calloc(1, bytes);
+    uint16_t *cell = (uint16_t *)(b + 1);
+    float *wild = NULL, *ground = NULL;
     const char *gd = getenv("HTA_GAME_DIR");
     char path[1400];
     size_t n = 0, len = 0;
@@ -4581,6 +4608,7 @@ static void field_load(const char *level)
             uint32_t side = w * 32 / GR_FCELL, q = 32 / GR_FCELL;
             const uint8_t *g = p + len - (size_t)w * w * 4;
             uint8_t isf[256] = {0};
+            float gw[256] = {0};
             uint32_t k = 0; /* names in the order of the tile numbers */
             for (const uint8_t *c = p + 4; c + 4 < g && k < 256; c++)
                 if (!strncasecmp((const char *)c, ".dds", 4)) {
@@ -4588,13 +4616,23 @@ static void field_load(const char *level)
                     while (a > p && a[-1] >= 32 && a[-1] < 127) a--;
                     char nm[128];
                     snprintf(nm, sizeof nm, "%.*s", (int)(c - a), a);
-                    isf[k++] = strcasestr(nm, "ground_fall") || strcasestr(nm, "region2\\grass_3") ? 1 : 0;
+                    isf[k] = strcasestr(nm, "ground_fall") || strcasestr(nm, "region2\\grass_3") ? 1 : 0;
+                    const char *bs = strrchr(nm, '\\');
+                    gw[k++] = tile_grass(bs ? bs + 1 : nm);
                 }
             b[0] = side;
+            ground = malloc((size_t)side * side * 4); wild = calloc((size_t)side * side, 4);
             for (uint32_t z = 0; z < side; z++)
                 for (uint32_t x = 0; x < side; x++) {
                     uint32_t tx = (x + q / 2) / q, tz = (z + q / 2) / q;
-                    if (tx < w && tz < w && isf[g[((size_t)tz * w + tx) * 4]]) { field_set(b, side, (int)x, (int)z); cells++; }
+                    if (tx < w && tz < w && isf[g[((size_t)tz * w + tx) * 4]]) { field_set(cell, side, (int)x, (int)z); cells++; }
+                    /* between the four grid points around, as the game blends the tiles */
+                    float fx = (x + 0.5f) / q, fz = (z + 0.5f) / q;
+                    uint32_t x0 = (uint32_t)fx, z0 = (uint32_t)fz, x1 = x0 + 1 < w ? x0 + 1 : x0, z1 = z0 + 1 < w ? z0 + 1 : z0;
+                    fx -= x0; fz -= z0;
+#define GW(a, c) gw[g[((size_t)(c) * w + (a)) * 4]]
+                    ground[(size_t)z * side + x] = (GW(x0, z0) * (1 - fx) + GW(x1, z0) * fx) * (1 - fz) + (GW(x0, z1) * (1 - fx) + GW(x1, z1) * fx) * fz;
+#undef GW
                 }
         }
         free(d);
@@ -4618,11 +4656,14 @@ static void field_load(const char *level)
                 for (uint32_t t = 0; t < nt && o + 8 <= l3; t++) {
                     uint32_t m, cnt; memcpy(&m, h3 + o, 4); memcpy(&cnt, h3 + o + 4, 4); o += 8;
                     if (cnt > (l3 - o) / 24) { c = nc; break; }
-                    if (m < 256 && crop[m])
                         for (uint32_t i = 0; i < cnt; i++) {
                             float f[3]; memcpy(f, h3 + o + 24 * (size_t)i, 12);
                             int x = (int)floorf(f[0] / GR_FCELL), z = (int)floorf(f[2] / GR_FCELL);
-                            for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) field_set(b, b[0], x + dx, z + dz);
+                            if (m >= 256 || !crop[m]) {
+                                if (x >= 0 && z >= 0 && x < (int)b[0] && z < (int)b[0]) wild[(size_t)z * b[0] + (size_t)x] += 1.0f;
+                                continue;
+                            }
+                            for (int dz = -1; dz <= 1; dz++) for (int dx = -1; dx <= 1; dx++) field_set(cell, b[0], x + dx, z + dz);
                             plants++;
                         }
                     o += 24 * (size_t)cnt;
@@ -4631,7 +4672,18 @@ static void field_load(const char *level)
         }
         free(d);
     }
-    /* in the card's own memory: reading it over the bus for every patch cost 0.8 ms per frame */
+    if (b[0]) {
+        uint32_t side = b[0];
+        float *tmp = malloc((size_t)side * side * 4);
+        blur(wild, tmp, side, 3);
+        for (size_t i = 0; i < (size_t)side * side; i++) {
+            float p1 = 1 - expf(-wild[i] / (GR_FCELL * GR_FCELL) / 0.012f), a = ground[i] > 0.9f * p1 ? ground[i] : 0.9f * p1;
+            cell[i] = (uint16_t)((cell[i] & 0x4000) | (uint32_t)(a * 127 + 0.5f) | (uint32_t)(p1 * 127 + 0.5f) << 7);
+        }
+        free(tmp);
+    }
+    free(wild); free(ground);
+    /* in the card's own memory: it is read for every patch */
     buffer_t st = make_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1);
     memcpy(st.map, b, bytes);
     g_gr_field_side = b[0];
@@ -5442,10 +5494,11 @@ static VkShaderModule ps_relief_variant(obj_t *ps, int tc)
    measures the whole in the frame of its biggest part. */
 #define VEH_NS 48
 typedef struct { float mv[16], bmin[3], bmax[3]; uint32_t count; int has_bb; int ns; float smp[VEH_NS][3]; } veh_part;
-static veh_part g_vp[128];
+#define VEH_MAX 384
+static veh_part g_vp[VEH_MAX];
 static int g_nvp;
 static uint32_t g_veh_seq;
-static struct { uint32_t vb, off, base, minv, nv; float bmin[3], bmax[3]; int ok; int ns; float smp[VEH_NS][3]; } g_bbc[256];
+static struct { uint32_t vb, off, base, minv, nv; float bmin[3], bmax[3]; int ok; int ns; float smp[VEH_NS][3]; } g_bbc[1024];
 
 /* bounding box of the draw's positions (float3 / float4 element, usage POSITION): cached */
 static int veh_bbox(const obj_t *decl, int indexed, int32_t base, uint32_t start, uint32_t count, uint32_t min_index, uint32_t num_vertices, float *bmin, float *bmax, int *ns, float (*smp)[3])
@@ -5462,7 +5515,7 @@ static int veh_bbox(const obj_t *decl, int indexed, int32_t base, uint32_t start
     if (!vb || !vb->cpu || stride < 12) return 0;
     uint32_t v0 = indexed ? (uint32_t)base + min_index : start, nv = indexed ? num_vertices : count;
     if (!nv) return 0;
-    uint32_t key = (stream_vb[stream] * 31u + v0 * 7u + nv + stream_off[stream]) & 255;
+    uint32_t key = (stream_vb[stream] * 31u + v0 * 7u + nv + stream_off[stream]) & 1023;
     if (g_bbc[key].ok && g_bbc[key].vb == stream_vb[stream] && g_bbc[key].off == stream_off[stream] && g_bbc[key].base == v0 && g_bbc[key].nv == nv) {
         memcpy(bmin, g_bbc[key].bmin, 12);
         memcpy(bmax, g_bbc[key].bmax, 12);
@@ -5499,7 +5552,7 @@ bad:
 static void veh_observe(uint32_t count, const obj_t *vs, const obj_t *decl, int indexed, int32_t base, uint32_t start, uint32_t min_index, uint32_t num_vertices)
 {
     if (g_veh_seq != g_frame_seq) { g_veh_seq = g_frame_seq; g_nvp = 0; }
-    if (g_nvp >= 128 || count < 60 || vs->ncon < 4 || g_cam_proj[0] == 0 || g_cam_proj[5] == 0) return;
+    if (g_nvp >= VEH_MAX || count < 60 || vs->ncon < 4 || g_cam_proj[0] == 0 || g_cam_proj[5] == 0) return;
     float proj_inv[16], wvp[16], mv[16];
     if (!mat4_inv(g_cam_proj, proj_inv)) return;
     /* the layout of the constants (columns or rows) differs between shaders: the right one gives an affine matrix */
@@ -5512,7 +5565,7 @@ static void veh_observe(uint32_t count, const obj_t *vs, const obj_t *decl, int 
     }
     if (!ok) return;
     float d = sqrtf(mv[12] * mv[12] + mv[13] * mv[13] + mv[14] * mv[14]);
-    if (mv[14] < 0.5f || d > 40.0f) return;
+    if (mv[14] < 0.5f || d > LOOK_OTHER_SEEN) return;
     if (getenv("HTA_VK_VEHPROBE") && g_last_frame % 40 == 0) fprintf(stderr, "vehprobe: frame %u tex %08x cls %d %s count %u dist %.1f z %.1f\n", g_last_frame, cur_tex[0], hd_tex_class(cur_tex[0]), hd_tex_name(cur_tex[0]) ? hd_tex_name(cur_tex[0]) : "-", count, d, mv[14]);
     veh_part *vp_ = &g_vp[g_nvp++];
     memcpy(vp_->mv, mv, sizeof mv);
@@ -5531,15 +5584,15 @@ static void veh_axis(const float *m, int k, float *o) /* row vectors: row k of t
     float l = sqrtf(veh_dot(m + 4 * k, m + 4 * k));
     for (int c = 0; c < 3; c++) o[c] = m[4 * k + c] / (l > 1e-6f ? l : 1.0f);
 }
-static void veh_grow(const veh_part *p)
+static void veh_grow(veh_t *v, const veh_part *p)
 {
     for (int corner = 0; corner < 8; corner++) { /* corners of the part's local box -> view space -> the body's frame */
         float lc[3] = {corner & 1 ? p->bmax[0] : p->bmin[0], corner & 2 ? p->bmax[1] : p->bmin[1], corner & 4 ? p->bmax[2] : p->bmin[2]}, pv[3];
-        for (int c = 0; c < 3; c++) pv[c] = lc[0] * p->mv[c] + lc[1] * p->mv[4 + c] + lc[2] * p->mv[8 + c] + p->mv[12 + c] - g_veh.org[c];
+        for (int c = 0; c < 3; c++) pv[c] = lc[0] * p->mv[c] + lc[1] * p->mv[4 + c] + lc[2] * p->mv[8 + c] + p->mv[12 + c] - v->org[c];
         for (int k = 0; k < 3; k++) {
-            float t = veh_dot(pv, g_veh.ax[k]);
-            if (t < g_veh.lo[k]) g_veh.lo[k] = t;
-            if (t > g_veh.hi[k]) g_veh.hi[k] = t;
+            float t = veh_dot(pv, v->ax[k]);
+            if (t < v->lo[k]) v->lo[k] = t;
+            if (t > v->hi[k]) v->hi[k] = t;
         }
     }
 }
@@ -5556,7 +5609,7 @@ static void veh_pick(const float *up)
         const float *m = g_vp[i].mv;
         float y[3];
         veh_axis(m, 1, y);
-        if (!g_vp[i].has_bb || g_vp[i].count < 100 || veh_dot(y, up) < 0.6f || fabsf(m[12]) > 2.0f) continue;
+        if (!g_vp[i].has_bb || g_vp[i].count < 100 || veh_dot(y, up) < 0.6f || fabsf(m[12]) > 2.0f || m[14] > 40.0f) continue;
         float sc = fabsf(m[12]) + 0.03f * m[14] + (zlast > 0 ? 0.15f * fabsf(m[14] - zlast) : 0);
         if (sc < bs) { bs = sc; best = i; }
     }
@@ -5580,7 +5633,7 @@ static void veh_pick(const float *up)
     veh_axis(g_vp[best].mv, 1, fy);
     const float *o = g_vp[best].mv + 12;
 #define VEH_NEAR(m, r) ((m[12] - o[0]) * (m[12] - o[0]) + (m[13] - o[1]) * (m[13] - o[1]) + (m[14] - o[2]) * (m[14] - o[2]) < (r) * (r))
-    int same[128];
+    int same[VEH_MAX];
     for (int i = 0; i < g_nvp; i++) { /* the parts that sit on the same frame: cab, bed, load */
         const float *m = g_vp[i].mv;
         float z[3], y[3];
@@ -5596,7 +5649,7 @@ static void veh_pick(const float *up)
         g_veh.lo[k] = 1e30f; g_veh.hi[k] = -1e30f;
     }
     memcpy(g_veh.org, g_vp[body].mv + 12, 12);
-    for (int i = 0; i < g_nvp; i++) if (same[i]) veh_grow(&g_vp[i]);
+    for (int i = 0; i < g_nvp; i++) if (same[i]) veh_grow(&g_veh, &g_vp[i]);
     float lo[3], hi[3];
     memcpy(lo, g_veh.lo, 12); memcpy(hi, g_veh.hi, 12);
     for (int i = 0; i < g_nvp; i++) { /* wheels, turret: turned about, but their origin is on the vehicle */
@@ -5604,7 +5657,115 @@ static void veh_pick(const float *up)
         float r[3] = {g_vp[i].mv[12] - g_veh.org[0], g_vp[i].mv[13] - g_veh.org[1], g_vp[i].mv[14] - g_veh.org[2]};
         int in = 1;
         for (int k = 0; k < 3; k++) { float t = veh_dot(r, g_veh.ax[k]); if (t < lo[k] - 0.7f || t > hi[k] + 0.7f) in = 0; }
-        if (in) veh_grow(&g_vp[i]);
+        if (in) veh_grow(&g_veh, &g_vp[i]);
+    }
+}
+
+/* The other vehicles: parts that sit on the same frame, followed from frame to frame in the world. The game draws the shine of their
+   lamps but no light; whoever has been driving lately gets a cone. */
+typedef struct { int used; uint32_t seen, moved; int drove; float pos[3], anchor[3], lamp[3], fw[3], half, ramp; } track_t;
+static track_t g_track[48];
+static void to_world(const float *v, int point, float *w)
+{
+    for (int j = 0; j < 3; j++) { w[j] = 0; for (int c = 0; c < 3; c++) w[j] += (v[c] - (point ? g_cam_view[12 + c] : 0)) * g_cam_view[j * 4 + c]; }
+}
+static float dist2(const float *a, const float *b) { float d[3] = {a[0] - b[0], a[1] - b[1], a[2] - b[2]}; return veh_dot(d, d); }
+static void veh_others(look_params *p, const float *up, const veh_t *own, float on)
+{
+    static int force = -1;
+    if (force < 0) force = getenv("HTA_VK_OTHERS_FORCE") != NULL; /* test aid: standing vehicles too */
+    char taken[VEH_MAX] = {0};
+    for (;;) {
+        int body = -1;
+        for (int i = 0; i < g_nvp; i++) {
+            float y[3];
+            if (taken[i] || !g_vp[i].has_bb || g_vp[i].count < 100) continue;
+            veh_axis(g_vp[i].mv, 1, y);
+            if (veh_dot(y, up) > 0.5f && (body < 0 || g_vp[i].count > g_vp[body].count)) body = i;
+        }
+        if (body < 0) break;
+        veh_t v;
+        memset(&v, 0, sizeof v);
+        for (int k = 0; k < 3; k++) { veh_axis(g_vp[body].mv, k, v.ax[k]); v.lo[k] = 1e30f; v.hi[k] = -1e30f; }
+        memcpy(v.org, g_vp[body].mv + 12, 12);
+        for (int i = 0; i < g_nvp; i++) {
+            if (taken[i] || dist2(g_vp[i].mv + 12, v.org) > 25.0f) continue;
+            float y[3], z[3];
+            veh_axis(g_vp[i].mv, 1, y); veh_axis(g_vp[i].mv, 2, z);
+            if (i != body && (!g_vp[i].has_bb || veh_dot(y, v.ax[1]) < 0.995f || veh_dot(z, v.ax[2]) < 0.995f)) continue;
+            taken[i] = 1;
+            veh_grow(&v, &g_vp[i]);
+        }
+        float len = v.hi[2] - v.lo[2], wid = v.hi[0] - v.lo[0];
+        if (len < 1.8f || len > 16.0f || wid < 1.0f || wid > 7.0f) continue; /* a wheel, a gun, a piece */
+        if (own) { /* the player's own parts */
+            float rel[3] = {v.org[0] - own->org[0], v.org[1] - own->org[1], v.org[2] - own->org[2]};
+            int in = 1;
+            for (int k = 0; k < 3; k++) { float t = veh_dot(rel, own->ax[k]); if (t < own->lo[k] - 0.7f || t > own->hi[k] + 0.7f) in = 0; }
+            if (in) continue;
+        }
+        float w[3], lamp[3];
+        to_world(v.org, 1, w);
+        track_t *t = NULL, *spare = NULL;
+        float best = 16.0f;
+        for (int i = 0; i < 48; i++) {
+            track_t *q = &g_track[i];
+            if (q->used && g_frame_seq - q->seen > 600) q->used = 0; /* long gone */
+            if (!q->used) { if (!spare) spare = q; continue; }
+            if (q->seen == g_frame_seq) continue;
+            float d2 = dist2(q->pos, w);
+            if (d2 < best) { best = d2; t = q; }
+        }
+        if (!t) {
+            if (!spare) continue;
+            t = spare;
+            memset(t, 0, sizeof *t);
+            t->used = 1;
+            memcpy(t->anchor, w, 12);
+        }
+        t->seen = g_frame_seq;
+        memcpy(t->pos, w, 12);
+        if (dist2(w, t->anchor) > 1.5f * 1.5f) { memcpy(t->anchor, w, 12); t->moved = g_frame_seq; t->drove = 1; }
+        float high = v.hi[1] - v.lo[1], lift = high * 0.4f < LOOK_HEAD_HEIGHT ? high * 0.4f : LOOK_HEAD_HEIGHT;
+        for (int c = 0; c < 3; c++)
+            lamp[c] = v.org[c] + v.ax[2][c] * (v.hi[2] - 0.1f) + v.ax[1][c] * (v.lo[1] + lift) + v.ax[0][c] * 0.5f * (v.lo[0] + v.hi[0]);
+        to_world(lamp, 1, t->lamp);
+        to_world(v.ax[2], 0, t->fw);
+        t->half = LOOK_HEAD_SIDE * wid;
+    }
+    /* the nearest ones that are lit */
+    int n = 0;
+    float far_[LOOK_OTHERS];
+    for (int i = 0; i < 48; i++) {
+        track_t *t = &g_track[i];
+        if (!t->used) continue;
+        int lit = t->seen == g_frame_seq && (force || (t->drove && g_frame_seq - t->moved < LOOK_OTHER_IDLE));
+        t->ramp += lit ? 1.0f / LOOK_HEAD_FADE_FRAMES : -1.0f / LOOK_HEAD_FADE_FRAMES;
+        t->ramp = t->ramp < 0 ? 0 : t->ramp > 1 ? 1 : t->ramp;
+        if (t->ramp <= 0) continue;
+        float pv[3], dv[3], d2 = 0;
+        for (int c = 0; c < 3; c++) {
+            pv[c] = g_cam_view[12 + c]; dv[c] = 0;
+            for (int j = 0; j < 3; j++) { pv[c] += t->lamp[j] * g_cam_view[j * 4 + c]; dv[c] += t->fw[j] * g_cam_view[j * 4 + c]; }
+            d2 += pv[c] * pv[c];
+        }
+        int at = n < LOOK_OTHERS ? n : -1;
+        if (at < 0) { int w = 0; for (int k = 1; k < LOOK_OTHERS; k++) if (far_[k] > far_[w]) w = k; if (d2 < far_[w]) at = w; }
+        else n++;
+        if (at < 0) continue;
+        far_[at] = d2;
+        float fade = 1.0f - smoothstep_f(0.7f * LOOK_OTHER_SEEN, LOOK_OTHER_SEEN, sqrtf(d2));
+        for (int c = 0; c < 3; c++) { p->opos[at][c] = pv[c]; p->odir[at][c] = dv[c] * cosf(LOOK_HEAD_PITCH) - up[c] * sinf(LOOK_HEAD_PITCH); }
+        p->opos[at][3] = LOOK_HEAD_GAIN * look_head_level() / 5.0f * on * t->ramp * fade;
+        p->odir[at][3] = t->half;
+    }
+    p->onum[0] = (float)n;
+    if (getenv("HTA_VK_HEADLOG") && (!g_live || g_last_frame % 90 == 0)) {
+        int tr = 0, dr = 0;
+        for (int i = 0; i < 48; i++) if (g_track[i].used) { tr++; dr += g_track[i].drove; }
+        fprintf(stderr, "others: frame %u parts %d followed %d drove %d lit %d", g_last_frame, g_nvp, tr, dr, n);
+        for (int i = 0; i < n; i++) fprintf(stderr, " [%.1f %.1f %.1f dir %.2f %.2f %.2f i %.2f]", p->opos[i][0], p->opos[i][1], p->opos[i][2], p->odir[i][0], p->odir[i][1], p->odir[i][2], p->opos[i][3]);
+        fprintf(stderr, "\n");
     }
 }
 
@@ -5701,6 +5862,7 @@ static int look_update(void)
                 p->vax[k][3] = 0.5f * (vh->hi[k] - vh->lo[k]) + LOOK_HEAD_MARGIN;
             }
         }
+        if (ramp > 0) veh_others(p, v, conf > 0 ? &keep : NULL, ramp);
         if (conf <= 0.0f) { p->head[0] = p->head[1] = p->head[3] = 0; }
         p->hcos[1] = conf;
         float wid = sd_hi - sd_lo, cs = 0.5f * (sd_hi + sd_lo);

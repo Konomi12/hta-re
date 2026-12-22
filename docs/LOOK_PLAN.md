@@ -285,3 +285,15 @@ gracza, jeśli mają większą część.
 - Trawa w dwóch rundach: źdźbła do 75 m (mapa 0,16 m/teksel), kępy 45–240 m (0,63 m/teksel, kratka 2 m). Razem ok. 0,7 ms na RTX 5080.
 - Reflektory: lampa o promieniu 0,42 m, 10 promieni na lampę z różnych wysokości; ziarno zmienia się co klatkę tylko przy DLSS.
 - Wyjście z programu przez `_exit`: wątek sterownika NVIDIA działał jeszcze po wyładowaniu biblioteki (sporadyczny SIGSEGV/SIGILL po zakończeniu pracy).
+
+### Trzecia tura uwag — v0.7.3
+
+- Gęstość trawy: płynna mapa 16 bitów na 2 m (`field_load`): rodzaj ziemi (`tile_grass`), dzikie rośliny z `grass.xml`, bit pola. Kolor terenu (średnia z 5 próbek)
+  tylko przerzedza. Koniec z twardym progiem na mapie 4 m/teksel.
+- Dzicz: kępy (`tussock`), miejsca zarośnięte / wydeptane / wyschnięte / zachwaszczone; pięć rodzajów źdźbeł (część całkowita `a.w`):
+  trawa, sucha, badyl z kłosem, chwast, położona. Brzeg drogi poszarpany szumem (od 3 m cofnięcia do 1,9 m wejścia na jezdnię).
+- Źdźbła tuż przed kamerą maleją do zera (1,5–5 m).
+- Światła innych aut (`veh_others`): części na wspólnej ramie śledzone w świecie, jeden stożek na auto, 5 promieni cienia, do 6 aut, do 140 m.
+  Świecą tylko auta, które jechały w ostatnich 1800 klatkach (wraki zostają ciemne). Auta poza kadrem gra nie rysuje, więc nie świecą.
+  Bez smug w mgle. Test: `HTA_VK_OTHERS_FORCE=1`, `HTA_VK_HEADLOG=1` (wiersze `others:`).
+- Do zrobienia: śmieci, złom i gruz na ziemi (osobne modele).
