@@ -8,6 +8,7 @@
  *
  * usage: hta_vk stream.bin out_dir [repo_root]
  */
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -56,6 +57,8 @@ typedef struct {
     int head;       /* L2: headlights 0..10 (0 off); lit when the sun is low */
     int sky;        /* L3: better sky 0..10 (0 off) */
     int grass;      /* L4: dense grass 0..10 (0 off) */
+    int flora;      /* L5: added bushes and trees 0..10 (0 off, 5 all of them, above: seen from farther) */
+    int air;        /* L5: dust, leaves, motes and birds 0..10 (0 off) */
 } hta_settings;
 static hta_settings g_set = {1, 0, 2, 0, 0, 0, 5, 0, 5, 6, 0, 0, 5, 0, 0, 0}; /* fog, grading and HD textures off until the settings are loaded: replays stay as before */
 #define FOG_DEFAULT 4
@@ -66,7 +69,12 @@ enum { GRADE_OFF, GRADE_NATURAL, GRADE_WARM, GRADE_COOL, GRADE_FILE, GRADE_COUNT
 #define HEAD_DEFAULT 5
 #define SKY_DEFAULT 5
 #define GRASS_DEFAULT 5
+#define FLORA_DEFAULT 5
+#define AIR_DEFAULT 5
 static int look_grass_level(void);
+static int look_flora_level(void);
+static int look_air_level(void);
+static float smoothstep_f(float a, float b, float x);
 static int look_sky_level(void);
 static int look_nrm_level(void);
 static void relief_prebuild(const char *sbase);
@@ -988,7 +996,7 @@ static void hd_init(void)
     g_hd_on = e ? atoi(e) != 0 : g_set.hdtex;
     int dump = getenv("HTA_VK_TEXDUMP") && atoi(getenv("HTA_VK_TEXDUMP"));
     int want = g_hd_on || dump;
-    g_hd_on = want || look_head_level() || look_grass_level(); /* those two only need to know which texture is which */
+    g_hd_on = want || look_head_level() || look_grass_level() || look_flora_level(); /* those only need to know which texture is which */
     if (!g_hd_on) return;
     g_hd_sync = getenv("HTA_VK_HDSYNC") != NULL; /* tests: wait for the replacements, same image every run */
     g_hd_limit = (size_t)(getenv("HTA_VK_HDTEX_MB") ? atoi(getenv("HTA_VK_HDTEX_MB")) : 3072) << 20;
@@ -1968,6 +1976,8 @@ static void settings_load(void)
     g_set.head = HEAD_DEFAULT;
     g_set.sky = SKY_DEFAULT;
     g_set.grass = GRASS_DEFAULT;
+    g_set.flora = FLORA_DEFAULT;
+    g_set.air = AIR_DEFAULT;
     char path[1024];
     settings_path(path, sizeof path);
     FILE *f = fopen(path, "r");
@@ -1993,6 +2003,8 @@ static void settings_load(void)
         else if (sscanf(line, "head=%d", &v) == 1) g_set.head = v < 0 ? 0 : v > 10 ? 10 : v;
         else if (sscanf(line, "sky=%d", &v) == 1) g_set.sky = v < 0 ? 0 : v > 10 ? 10 : v;
         else if (sscanf(line, "grass=%d", &v) == 1) g_set.grass = v < 0 ? 0 : v > 10 ? 10 : v;
+        else if (sscanf(line, "flora=%d", &v) == 1) g_set.flora = v < 0 ? 0 : v > 10 ? 10 : v;
+        else if (sscanf(line, "air=%d", &v) == 1) g_set.air = v < 0 ? 0 : v > 10 ? 10 : v;
         else if (sscanf(line, "grade_str=%d", &v) == 1) g_set.grade_str = v < 0 ? 0 : v > 10 ? 10 : v;
     }
     fclose(f);
@@ -2013,7 +2025,7 @@ static void settings_save(void)
     fprintf(f, "upscaler=%d\nquality=%d\nsharpness=%d\nvsync=%d\nfullscreen=%d\nfps_limit=%d\npad_sens=%d\n", g_set.upscaler, g_set.quality,
             g_set.sharpness, g_set.vsync, g_set.fullscreen, g_set.fps_limit, g_set.pad_sens);
     fprintf(f, "rt=%d\nrt_shadow=%d\nrt_ao=%d\nfog=%d\n", g_set.rt, g_set.rt_shadow, g_set.rt_ao, g_set.fog);
-    fprintf(f, "grade=%d\ngrade_str=%d\nhdtex=%d\nnrm=%d\nhead=%d\nsky=%d\ngrass=%d\n", g_set.grade, g_set.grade_str, g_set.hdtex, g_set.nrm, g_set.head, g_set.sky, g_set.grass);
+    fprintf(f, "grade=%d\ngrade_str=%d\nhdtex=%d\nnrm=%d\nhead=%d\nsky=%d\ngrass=%d\nflora=%d\nair=%d\n", g_set.grade, g_set.grade_str, g_set.hdtex, g_set.nrm, g_set.head, g_set.sky, g_set.grass, g_set.flora, g_set.air);
     if (ow) fprintf(f, "output_w=%d\noutput_h=%d\nrender_w=%d\nrender_h=%d\n", ow, oh, (int)(ow * k_scale[g_set.quality]) & ~1,
                     (int)(oh * k_scale[g_set.quality]) & ~1);
     fclose(f);
@@ -2577,7 +2589,7 @@ static void rt_capture_draw(int32_t rt[4], uint32_t pt, int indexed, int32_t bas
         }
     }
     uint32_t gcls = 0;
-    if (look_grass_level() && !ffp_v) {
+    if ((look_grass_level() || look_flora_level()) && !ffp_v) {
         int c0 = cur_tex[0] ? hd_tex_class(cur_tex[0]) : 0, c1 = cur_tex[1] ? hd_tex_class(cur_tex[1]) : 0;
         if (c0 == 5 || c1 == 5) gcls = 2;
         else if (rs[14] && !rs[27] && (c0 == 7 || c1 == 2 || c1 == 4 || c1 == 6 || c1 == 8)) { /* the opaque layer of a terrain tile */
@@ -2862,7 +2874,7 @@ static void rt_begin_frame(void)
     g_rt_on = g_rt_supported ? mode : 0;
     g_fog_on = fog_strength() > 0;
     g_rt_build = g_rt_supported && (g_rt_on || g_fog_on);
-    g_rt_geo = g_rt_supported && (g_rt_on || g_fog_on || look_grass_level());
+    g_rt_geo = g_rt_supported && (g_rt_on || g_fog_on || look_grass_level() || look_flora_level());
     g_grade_on = grade_style() != GRADE_OFF && grade_strength() > 0;
     g_scene_done = 0;
     g_rt_nsun = 0;
@@ -4534,12 +4546,16 @@ static void gr_begin(VkImageView cv, VkImageView dv, int clear, uint32_t w, uint
     vkCmdSetScissor(fcb, 0, 1, &sc);
 }
 
+static void field_load(const char *level);
+static void ecb_chunk(const uint8_t *d, size_t n, uint32_t want, const uint8_t **p, size_t *len);
+static buffer_t g_gr_field;
+#define GR_FCELL 2
+#include "fx_flora.h"
+
 /* How much grass belongs where, from the player's own game files: the tile grid (level.tile; a tile is centred on a grid point), the
    place of every wild plant and of every crop plant (grass.xml). 16 bits per GR_FCELL metres, smooth: bits 0-6 grass (kind of ground or
    wild plants, whichever says more), 7-13 wild plants alone, 14 ploughed field. word 0: cells per side (0: unknown level) */
-#define GR_FCELL 2
 #define GR_FMAX 4096u
-static buffer_t g_gr_field;
 static uint32_t g_gr_field_side;
 static void ecb_chunk(const uint8_t *d, size_t n, uint32_t want, const uint8_t **p, size_t *len) /* want 0: the largest */
 {
@@ -4585,6 +4601,7 @@ static void blur(float *a, float *tmp, uint32_t n, int r)
 static void field_load(const char *level)
 {
     static char cur[64] = "?";
+    if (getenv("HTA_VK_LEVEL")) level = getenv("HTA_VK_LEVEL"); /* test aid: read the files of another level */
     if (!strcmp(cur, level)) return;
     snprintf(cur, sizeof cur, "%s", level);
     size_t bytes = 4 + (size_t)GR_FMAX * GR_FMAX * 2;
@@ -4687,6 +4704,7 @@ static void field_load(const char *level)
     buffer_t st = make_buffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 1);
     memcpy(st.map, b, bytes);
     g_gr_field_side = b[0];
+    flora_load(level, cell, b[0]);
     free(b);
     VkCommandBuffer cb = begin_once();
     VkBufferCopy cp = {0, 0, bytes};
@@ -4843,6 +4861,8 @@ fin:
     if (timed) vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_lt_q, 3);
 }
 
+#include "fx_air.h"
+
 /* The 3D scene is complete: the HUD is about to be drawn or post-processing is about to read the back
    buffer. RT first (render resolution), then DLSS. Also called at the end of a frame without either. */
 static void scene_end(void)
@@ -4854,7 +4874,8 @@ static void scene_end(void)
     ckpt(fcb, CK_SCENE_END, (uint32_t)frame_draws);
     /* L4: the grass goes in after the sun shadows (the blades take the colour of the shadowed ground) and before the motion vectors */
     int grass_run = look_grass_level() && g_rt_geo && g_scene_depth_draws > 0 && g_cam_proj[11] == 1.0f && g_cam_proj[0] != 0 && g_cam_proj[5] != 0;
-    if ((g_rt_on >= 2 || g_fog_on) && !grass_run) mv_finish(); /* AO and fog need the motion vectors before DLSS */
+    int flora_run = look_flora_level() && g_scene_depth_draws > 0 && g_cam_proj[11] == 1.0f && g_cam_proj[0] != 0 && g_cam_proj[5] != 0, flora_done = 0;
+    if ((g_rt_on >= 2 || g_fog_on) && !grass_run && !flora_run) mv_finish(); /* AO and fog need the motion vectors before DLSS */
     int head_done = 0, sky_done = 0;
     if ((g_rt_geo || g_fog_on) && g_scene_depth_draws > 0) {
         if (g_cam_proj[11] == 1.0f && g_cam_proj[0] != 0 && g_cam_proj[5] != 0) { /* perspective camera */
@@ -4874,8 +4895,9 @@ static void scene_end(void)
                 rt_shadows(); /* RT mode 1 and 2 */
                 ckpt(fcb, CK_SHADOWS_DONE, 0);
             }
+            if (flora_run) { fx_flora(); flora_done = 1; } /* the grass then grows around the plants */
             if (grass_run) fx_grass();
-            if (grass_run && (g_rt_on >= 2 || g_fog_on)) mv_finish();
+            if ((grass_run || flora_run) && (g_rt_on >= 2 || g_fog_on)) mv_finish();
             if (g_rt_on >= 2) {
                 ckpt(fcb, CK_AO, 0);
                 rt_ao();
@@ -4890,9 +4912,11 @@ static void scene_end(void)
             }
         }
     }
+    if (flora_run && !flora_done) fx_flora();
     if (!sky_done && look_sky_level() && g_scene_depth_draws > 0 && g_cam_proj[11] == 1.0f && g_cam_proj[0] != 0 && g_cam_proj[5] != 0) fx_sky();
     if (!head_done && look_head_level() && g_scene_depth_draws > 0 && g_cam_proj[11] == 1.0f && g_cam_proj[0] != 0 && g_cam_proj[5] != 0) fx_headlight();
     if (look_any() && !g_rt_geo && !g_fog_on && !g_grade_on && g_scene_depth_draws > 0) { int votes; rt_pick_sun(&votes); } /* the look effects follow the sun too */
+    if (look_air_level() && g_scene_depth_draws > 0 && g_cam_proj[11] == 1.0f && g_cam_proj[0] != 0 && g_cam_proj[5] != 0) fx_air();
     if (g_grade_on && g_scene_depth_draws > 0) { /* after the fog, before DLSS and the HUD */
         int votes;
         if (!g_rt_geo && !g_fog_on) rt_pick_sun(&votes); /* otherwise picked above: the grading follows the sun */
@@ -4915,9 +4939,9 @@ static SDL_Renderer *g_menu_ren;
 static image_t g_menu_img;
 static buffer_t g_menu_stage;
 #define MENU_W 560
-#define MENU_H 521
-#define MENU_ITEMS 19
-enum { MI_UPSCALER, MI_QUALITY, MI_SHARPNESS, MI_VSYNC, MI_FULLSCREEN, MI_FPS, MI_PAD, MI_RT, MI_RT_SHADOW, MI_RT_AO, MI_FOG, MI_GRADE, MI_GRADE_STR, MI_HDTEX, MI_NRM, MI_HEAD, MI_SKY, MI_GRASS, MI_CLOSE };
+#define MENU_H 640
+#define MENU_ITEMS 21
+enum { MI_UPSCALER, MI_QUALITY, MI_SHARPNESS, MI_VSYNC, MI_FULLSCREEN, MI_FPS, MI_PAD, MI_RT, MI_RT_SHADOW, MI_RT_AO, MI_FOG, MI_GRADE, MI_GRADE_STR, MI_HDTEX, MI_NRM, MI_HEAD, MI_SKY, MI_GRASS, MI_FLORA, MI_AIR, MI_CLOSE };
 static char g_menu_line[MENU_ITEMS][96];
 
 static void menu_render(void)
@@ -4959,6 +4983,10 @@ static void menu_render(void)
     else snprintf(line[MI_SKY], 96, "Niebo: wyl.");
     if (g_set.grass) snprintf(line[MI_GRASS], 96, "Trawa: %d / 10", g_set.grass);
     else snprintf(line[MI_GRASS], 96, "Trawa: wyl.");
+    if (g_set.flora) snprintf(line[MI_FLORA], 96, "Krzaki i drzewa: %d / 10", g_set.flora);
+    else snprintf(line[MI_FLORA], 96, "Krzaki i drzewa: wyl.");
+    if (g_set.air) snprintf(line[MI_AIR], 96, "Kurz, liscie, ptaki: %d / 10", g_set.air);
+    else snprintf(line[MI_AIR], 96, "Kurz, liscie, ptaki: wyl.");
     snprintf(line[MI_CLOSE], 96, "Zamknij menu");
     for (int i = 0; i < MENU_ITEMS; i++) {
         if (i == g_menu_sel) SDL_SetRenderDrawColor(g_menu_ren, 255, 255, 255, 255);
@@ -5026,6 +5054,8 @@ static void menu_change(int dir) /* dir -1/+1 changes the selected value */
     case MI_GRADE_STR: g_set.grade_str += dir; if (g_set.grade_str < 0) g_set.grade_str = 0; if (g_set.grade_str > 10) g_set.grade_str = 10; break;
     case MI_HDTEX: g_set.hdtex = !g_set.hdtex; break; /* from the next start */
     case MI_NRM: g_set.nrm += dir; if (g_set.nrm < 0) g_set.nrm = 0; if (g_set.nrm > 10) g_set.nrm = 10; break; /* 0 -> on needs the maps: next start */
+    case MI_AIR: g_set.air += dir; if (g_set.air < 0) g_set.air = 0; if (g_set.air > 10) g_set.air = 10; break;
+    case MI_FLORA: g_set.flora += dir; if (g_set.flora < 0) g_set.flora = 0; if (g_set.flora > 10) g_set.flora = 10; break;
     case MI_GRASS: g_set.grass += dir; if (g_set.grass < 0) g_set.grass = 0; if (g_set.grass > 10) g_set.grass = 10; break;
     case MI_SKY: g_set.sky += dir; if (g_set.sky < 0) g_set.sky = 0; if (g_set.sky > 10) g_set.sky = 10; break;
     case MI_HEAD: g_set.head += dir; if (g_set.head < 0) g_set.head = 0; if (g_set.head > 10) g_set.head = 10; break;
@@ -5389,7 +5419,23 @@ static int look_grass_level(void)
     int v = env >= 0 ? env : g_set.grass;
     return v < 0 ? 0 : v > 10 ? 10 : v;
 }
-static int look_any(void) { return look_nrm_level() || look_head_level() || look_sky_level() || look_grass_level(); }
+/* added bushes and trees 0..10: the setting, overridden by HTA_VK_FLORA (tests) */
+static int look_flora_level(void)
+{
+    static int env = -2;
+    if (env == -2) env = getenv("HTA_VK_FLORA") ? atoi(getenv("HTA_VK_FLORA")) : -1;
+    int v = env >= 0 ? env : g_set.flora;
+    return v < 0 ? 0 : v > 10 ? 10 : v;
+}
+/* dust, leaves, motes, birds 0..10: the setting, overridden by HTA_VK_AIR (tests) */
+static int look_air_level(void)
+{
+    static int env = -2;
+    if (env == -2) env = getenv("HTA_VK_AIR") ? atoi(getenv("HTA_VK_AIR")) : -1;
+    int v = env >= 0 ? env : g_set.air;
+    return v < 0 ? 0 : v > 10 ? 10 : v;
+}
+static int look_any(void) { return look_air_level() || look_flora_level() || look_nrm_level() || look_head_level() || look_sky_level() || look_grass_level(); }
 
 static float g_look_head_on; /* 0..1: how much the headlights are lit (fades with the sun) */
 static float smoothstep_f(float a, float b, float x) { float t = (x - a) / (b - a); t = t < 0 ? 0 : t > 1 ? 1 : t; return t * t * (3 - 2 * t); }
@@ -5968,6 +6014,7 @@ static void draw(uint32_t pt, int indexed, int32_t base, uint32_t start, uint32_
     if ((look_head_level() || look_grass_level()) && !ffp_v && cur_ps && !g_post && !g_scene_done && cur_rt == backbuffer_id && g_pass_depth && rs[7] && rs[14] && !rs[27] &&
         (hd_tex_class(cur_tex[0]) == 1 || getenv("HTA_VK_VEHPROBE")))
         veh_observe(count, vs, decl, indexed, base, start, min_index, num_vertices);
+    if (look_flora_level() && !ffp_v && cur_ps && !g_post && !g_scene_done && cur_rt == backbuffer_id && g_pass_depth && rs[15] && hd_tex_class(cur_tex[0]) == 10) flora_observe();
     /* L1: opaque and cut-out scene draws whose texture has a normal map get the relief variant of their pixel shader */
     int nv = 0;
     obj_t *nrm_t = NULL;

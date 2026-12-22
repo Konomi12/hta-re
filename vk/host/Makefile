@@ -17,12 +17,12 @@ dlss_stub.o: dlss_stub.c
 	$(CC) -O2 -c -o $@ $<
 ../../out/ngx/libnvidia-ngx-dlss.so.310.9.16:
 	mkdir -p ../../out/ngx && cp $(DLSS_SDK)/lib/Linux_x86_64/rel/libnvidia-ngx-dlss.so.310.9.16 $@
-hta_vk: hta_vk.c fsr_con.c hdtex.c hdtex.h stream.h ring.h $(DLSS_OBJ) $(DLSS_SO)
+hta_vk: hta_vk.c fx_flora.h fx_air.h look_params.h fsr_con.c hdtex.c hdtex.h stream.h ring.h $(DLSS_OBJ) $(DLSS_SO)
 	$(CC) $(CFLAGS) -o $@ hta_vk.c fsr_con.c hdtex.c $(DLSS_OBJ) -I$(FSR) -lvulkan -lSDL3 -lm -lpng16 -lpthread $(DLSS_LIBS)
 clean:
 	rm -f hta_vk
 
-SPV = ../../out/ffp.vert.spv ../../out/ffp.frag.spv ../../out/flat.spv ../../out/fsr_easu.spv ../../out/fsr_rcas.spv ../../out/dlss_mv.spv ../../out/rt_points.spv ../../out/rt_xform.spv ../../out/rt_vis.spv ../../out/rt_shadow.spv ../../out/rt_ao.spv ../../out/rt_ao_accum.spv ../../out/rt_ao_apply.spv ../../out/fx_fog.spv ../../out/fx_fog_nort.spv ../../out/fx_fog_accum.spv ../../out/fx_fog_apply.spv ../../out/fx_grade.spv ../../out/fx_headlight.spv ../../out/fx_headlight_nort.spv ../../out/fx_sky.spv ../../out/fx_sky_nort.spv ../../out/fx_grass_gen.spv ../../out/grass.vert.spv ../../out/grass.frag.spv ../../out/grass_mask.vert.spv ../../out/grass_mask.frag.spv
+SPV = ../../out/ffp.vert.spv ../../out/ffp.frag.spv ../../out/flat.spv ../../out/fsr_easu.spv ../../out/fsr_rcas.spv ../../out/dlss_mv.spv ../../out/rt_points.spv ../../out/rt_xform.spv ../../out/rt_vis.spv ../../out/rt_shadow.spv ../../out/rt_ao.spv ../../out/rt_ao_accum.spv ../../out/rt_ao_apply.spv ../../out/fx_fog.spv ../../out/fx_fog_nort.spv ../../out/fx_fog_accum.spv ../../out/fx_fog_apply.spv ../../out/fx_grade.spv ../../out/fx_headlight.spv ../../out/fx_headlight_nort.spv ../../out/fx_sky.spv ../../out/fx_sky_nort.spv ../../out/fx_grass_gen.spv ../../out/grass.vert.spv ../../out/grass.frag.spv ../../out/grass_mask.vert.spv ../../out/grass_mask.frag.spv ../../out/flora.vert.spv ../../out/flora.frag.spv ../../out/flora_shade.vert.spv ../../out/flora_shade.frag.spv ../../out/air.vert.spv ../../out/air.frag.spv
 shaders: $(SPV)
 ../../out/%.spv: %
 	glslc --target-env=vulkan1.3 -o $@ $<
@@ -76,4 +76,10 @@ shaders: $(SPV)
 ../../out/grass_mask.vert.spv: grass_mask.vert
 	glslc --target-env=vulkan1.3 -O -o $@ $<
 ../../out/grass_mask.frag.spv: grass_mask.frag
+	glslc --target-env=vulkan1.3 -O -o $@ $<
+
+../../out/flora%.spv: flora% flora_common.glsl
+	glslc --target-env=vulkan1.3 -O -o $@ $<
+
+../../out/air%.spv: air%
 	glslc --target-env=vulkan1.3 -O -o $@ $<

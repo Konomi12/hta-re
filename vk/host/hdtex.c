@@ -213,6 +213,8 @@ static void veh_load(const char *root)
                   : strstr(base, "ground_fall") || strstr(last, "region2/grass_3.") ? 8 /* ploughed fields: only crops */
                   : strstr(base, "grass") ? 2 : strstr(base, "ground") ? 6 /* soil: grass where the colour map is green */ : 4;
         else if (!strncmp(last, "maps/", 5)) cls = 9; /* the colour map of a level; the name kept is the level's folder */
+        else if (!strncmp(last, "models/textures/nature/", 23) && (strstr(base, "tree") || strstr(base, "dub") || strstr(base, "elka") || strstr(base, "sosna") || strstr(base, "listv")))
+            cls = 10; /* trees: their draws carry the colour of plants at this time of day */
         else if (strstr(last, "models/roads/")) cls = 5; /* L4: road strips */
         else if (strstr(last, "/dribs/") && (strstr(base, "grass") || strstr(base, "fern"))) cls = 3;   /* L4: the game's own blade textures */
         if (!cls) continue;
