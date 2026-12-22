@@ -62,6 +62,8 @@ static void fx_air(void)
     end_pass();
     rt_barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    int timed = g_lt_on > 0 && g_lt_q && getenv("HTA_VK_AIRCOST"); /* timed as the headlight pass (other effects off) */
+    if (timed) { vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_lt_q, 2); g_lt_head = 1; }
     VkImageView dview = rt_depth_view(di);
     to_layout(fcb, di, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     to_layout(fcb, &color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -94,4 +96,5 @@ static void fx_air(void)
         vkCmdDraw(fcb, d[i].verts, d[i].count, 0, 0);
     }
     vkCmdEndRendering(fcb);
+    if (timed) vkCmdWriteTimestamp2(fcb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_lt_q, 3);
 }
