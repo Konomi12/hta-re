@@ -297,3 +297,15 @@ gracza, jeśli mają większą część.
   Świecą tylko auta, które jechały w ostatnich 1800 klatkach (wraki zostają ciemne). Auta poza kadrem gra nie rysuje, więc nie świecą.
   Bez smug w mgle. Test: `HTA_VK_OTHERS_FORCE=1`, `HTA_VK_HEADLOG=1` (wiersze `others:`).
 - Do zrobienia: śmieci, złom i gruz na ziemi (osobne modele).
+
+## Czwarta tura — v0.7.4 (rośliny w oddali, powietrze, kępki)
+
+Tylko rzeczy wizualne; wraków i złomu nie dodajemy, bo logika gry by ich nie widziała.
+
+- **Krzaki i drzewa** (`fx_flora.h`, `flora*.vert/frag`; `flora=0..10`, `HTA_VK_FLORA`): modele `.gam` regionu z kopii gracza, miejsca liczone raz
+  na poziom z `displace.bin`, `water.raw`, `levelroads.xml`, `world.xml`, `static_obstacles.xml` i mapy pokrycia trawy. Bez kolizji, więc drzewa
+  stoją co najmniej 32 m od osi drogi. Kolor i mgła są brane z rysowań drzew przez samą grę (`flora_observe`).
+  Testy: `HTA_VK_FLORALOG`, `HTA_VK_FLORADUMP=plik`, `HTA_VK_FLORATIME`, `HTA_VK_LEVEL=r2m1` (dane innego poziomu).
+- **Powietrze** (`fx_air.h`, `air.vert/frag`; `air=0..10`, `HTA_VK_AIR`): kurz, liście, pyłki, ptaki. Bezstanowe; bez wektorów ruchu.
+- **Trawa** rośnie kępkami po 8 źdźbeł z jednego miejsca.
+- Niezrobione: mgiełka w dolinach, słup dymu na horyzoncie.
